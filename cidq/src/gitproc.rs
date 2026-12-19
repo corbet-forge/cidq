@@ -82,3 +82,102 @@ impl Git {
         self.run(args) == 0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn code_of_is_the_code_or_128_plus_the_signal() {
+        assert_eq!(code_of(ExitStatus::from_raw(0)), 0);
+        assert_eq!(code_of(ExitStatus::from_raw(1 << 8)), 1);
+        assert_eq!(code_of(ExitStatus::from_raw(3 << 8)), 3);
+        assert_eq!(code_of(ExitStatus::from_raw(9)), 128 + 9);
+        assert_eq!(code_of(ExitStatus::from_raw(15)), 128 + 15);
+    }
+
+    #[test]
+    fn git_in_dir_names_its_directory_and_env_keeps_its_environment() {
+        let git = Git::in_dir(Path::new("/some/dir"))
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C");
+        assert_eq!(git.dir.as_deref(), Some(Path::new("/some/dir")));
+        assert_eq!(
+            git.env,
+            vec![
+                ("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()),
+                ("LC_ALL".to_owned(), "C".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_command_runs_git_in_its_directory_with_its_environment() {
+        let git = Git::in_dir(Path::new("/some/dir")).env("GIT_TERMINAL_PROMPT", "0");
+        let command = git.command(&["status", "--short"]);
+        assert_eq!(command.get_program(), OsStr::new("git"));
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            vec![OsStr::new("status"), OsStr::new("--short")]
+        );
+        assert_eq!(command.get_current_dir(), Some(Path::new("/some/dir")));
+        assert!(command
+            .get_envs()
+            .any(|(name, value)| name == OsStr::new("GIT_TERMINAL_PROMPT")
+                && value == Some(OsStr::new("0"))));
+    }
+
+    fn scratch() -> (tempfile::TempDir, Git) {
+        let dir = tempfile::tempdir().unwrap();
+        let ceiling = dir.path().parent().unwrap().to_owned();
+        let git = Git::in_dir(dir.path()).env("GIT_CEILING_DIRECTORIES", ceiling.to_str().unwrap());
+        (dir, git)
+    }
+
+    #[test]
+    fn run_and_run_quiet_report_gits_own_exit_code() {
+        let (_dir, git) = scratch();
+        assert_eq!(git.run(&["--version"]), 0);
+        assert_eq!(git.run_quiet(&["--version"]), 0);
+        assert_eq!(git.run_quiet(&["rev-parse", "--git-dir"]), 128);
+        assert_eq!(git.run(&["no-such-subcommand-of-git"]), 1);
+        assert_eq!(git.run_quiet(&["no-such-subcommand-of-git"]), 1);
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_entered_is_exit_code_127() {
+        let git = Git::in_dir(Path::new("/nonexistent/cidq/test/dir"));
+        assert_eq!(git.run(&["--version"]), 127);
+        assert_eq!(git.run_quiet(&["--version"]), 127);
+        assert_eq!(git.capture(&["--version"]), (127, String::new()));
+        assert!(!git.succeeds(&["--version"]));
+    }
+
+    #[test]
+    fn capture_returns_the_code_and_the_standard_output() {
+        let (dir, git) = scratch();
+        let (code, out) = git.capture(&["--version"]);
+        assert_eq!(code, 0);
+        assert!(out.starts_with("git version "), "{out}");
+        assert_eq!(
+            git.capture(&["rev-parse", "--git-dir"]),
+            (128, String::new())
+        );
+        assert_eq!(git.run_quiet(&["init", "--quiet"]), 0);
+        assert_eq!(
+            git.capture(&["rev-parse", "--git-dir"]),
+            (0, ".git\n".to_owned())
+        );
+        assert!(dir.path().join(".git").is_dir());
+    }
+
+    #[test]
+    fn succeeds_is_true_only_for_exit_code_zero() {
+        let (_dir, git) = scratch();
+        assert!(git.succeeds(&["--version"]));
+        assert!(!git.succeeds(&["rev-parse", "--git-dir"]));
+        assert!(!git.succeeds(&["no-such-subcommand-of-git"]));
+    }
+}

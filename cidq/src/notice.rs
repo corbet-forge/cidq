@@ -81,3 +81,82 @@ pub fn remote_main_moved() -> String {
 pub fn remote_not_on_main(rc: i32, sha: &str) -> String {
     format!("{LAND_REMOTE}: the unit ended ({rc}) and {sha} is not on main")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_lines_of_land_are_prefixed_and_worded_as_the_wrapper_reads_them() {
+        let sha = "a".repeat(40);
+        assert_eq!(land_not_a_commit(), "queue-land: not a full commit id");
+        assert_eq!(land_usage(), "queue-land: usage: queue-land <sha40>");
+        assert_eq!(
+            land_alternate(),
+            "queue-land: the local copy's objects are this fetch's alternate"
+        );
+        assert_eq!(
+            land_not_a_batch_tip("abc"),
+            "queue-land: abc is not the tip of a queue-batch ref"
+        );
+        assert_eq!(
+            land_already_part("abc"),
+            "queue-land: abc is already part of main"
+        );
+        assert_eq!(
+            land_tree_was_green("t1", "c1"),
+            "queue-land: tree t1 was green at c1"
+        );
+        assert_eq!(
+            land_not_success("ci.yml", "abc", "failure"),
+            "queue-land: the ci.yml runs on abc are 'failure', not success"
+        );
+        assert_eq!(
+            land_main_moved("abc"),
+            "queue-land: main moved; abc is not a fast-forward of it"
+        );
+        assert_eq!(
+            land_main_moved_during_push(),
+            "queue-land: main moved during the push"
+        );
+        assert_eq!(land_push_refused(), "queue-land: the push was refused");
+        assert_eq!(land_done(&sha), format!("queue-land: main is now {sha}"));
+    }
+
+    #[test]
+    fn the_lines_of_land_remote_are_prefixed_with_its_own_name() {
+        assert_eq!(
+            remote_not_a_commit(),
+            "queue-land-remote: not a full commit id"
+        );
+        assert_eq!(
+            remote_usage(),
+            "queue-land-remote: usage: queue-land-remote <sha40>"
+        );
+        assert_eq!(
+            remote_part_of_main("abc"),
+            "queue-land-remote: abc is part of main"
+        );
+        assert_eq!(remote_main_moved(), "queue-land-remote: main moved");
+        assert_eq!(
+            remote_not_on_main(3, "abc"),
+            "queue-land-remote: the unit ended (3) and abc is not on main"
+        );
+    }
+
+    #[test]
+    fn the_shared_lines_name_the_prefix_of_the_program_that_says_them() {
+        assert_eq!(
+            missing_variable("queue-land", "QUEUE_FORGE"),
+            "queue-land: QUEUE_FORGE: parameter null or not set"
+        );
+        assert_eq!(
+            no_workflow("queue-land-remote"),
+            "queue-land-remote: QUEUE_CI_WORKFLOWS: names no workflow, so every batch would be green"
+        );
+        assert_eq!(
+            unit_without_sha("queue-land"),
+            "queue-land: QUEUE_LAND_UNIT: must contain {sha}"
+        );
+    }
+}

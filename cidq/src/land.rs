@@ -635,4 +635,73 @@ mod tests {
             EnvError::UnitWithoutSha
         );
     }
+
+    #[test]
+    fn a_refused_environment_prints_the_line_of_its_reason_with_the_subcommands_prefix() {
+        assert_eq!(
+            EnvError::Missing("QUEUE_FORGE").line("queue-land"),
+            "queue-land: QUEUE_FORGE: parameter null or not set"
+        );
+        assert_eq!(
+            EnvError::NoWorkflow.line("queue-land-remote"),
+            "queue-land-remote: QUEUE_CI_WORKFLOWS: names no workflow, so every batch would be green"
+        );
+        assert_eq!(
+            EnvError::UnitWithoutSha.line("queue-land"),
+            "queue-land: QUEUE_LAND_UNIT: must contain {sha}"
+        );
+    }
+
+    fn land_env(known_hosts: Option<&str>) -> LandEnv {
+        let get = |name: &str| -> Option<String> {
+            match name {
+                "QUEUE_KEY_FILE" => Some("/keys/deploy".to_owned()),
+                "QUEUE_KNOWN_HOSTS" => known_hosts.map(str::to_owned),
+                "QUEUE_FORGE" | "QUEUE_REPO" | "QUEUE_READ_TOKEN" | "QUEUE_SSH_URL" => {
+                    Some("x".to_owned())
+                }
+                _ => None,
+            }
+        };
+        LandEnv::read(&get).unwrap()
+    }
+
+    #[test]
+    fn ssh_uses_only_the_deploy_key_and_never_asks() {
+        let work = Path::new("/scratch/tmp.work");
+        assert_eq!(
+            ssh_command(&land_env(None), work),
+            "ssh -i /keys/deploy -o IdentitiesOnly=yes -o BatchMode=yes \
+             -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/scratch/tmp.work/known_hosts"
+        );
+        assert_eq!(
+            ssh_command(&land_env(Some("/etc/pinned_hosts")), work),
+            "ssh -i /keys/deploy -o IdentitiesOnly=yes -o BatchMode=yes \
+             -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/pinned_hosts"
+        );
+    }
+
+    #[test]
+    fn a_directory_is_usable_only_when_it_can_be_read_and_entered() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let mode = |bits: u32| {
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(bits)).unwrap();
+            usable_dir(&sub)
+        };
+        assert!(mode(0o700));
+        let enforced = {
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+            std::fs::read_dir(&sub).is_err()
+        };
+        if enforced {
+            assert!(!mode(0o300), "write and enter without read");
+            assert!(!mode(0o400), "read without enter");
+            assert!(!mode(0o000));
+        }
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!usable_dir(&dir.path().join("missing")));
+    }
 }

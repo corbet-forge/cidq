@@ -135,3 +135,189 @@ fn reason(status: u64) -> &'static str {
         _ => "500 Internal Server Error",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn listing_script() -> (String, Value) {
+        let sha = "a".repeat(40);
+        let ids: Vec<Value> = (1..=5).map(|id| json!({"id": id})).collect();
+        let mut runs = serde_json::Map::new();
+        runs.insert(sha.clone(), Value::Array(ids));
+        (sha, json!({"runs": runs}))
+    }
+
+    fn ids(listing: &Value) -> Vec<u64> {
+        listing["workflow_runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_u64().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_missing_or_wrong_token_is_refused_and_token_or_bearer_is_accepted() {
+        let script = json!({"token": "s3cret"});
+        let path = "/api/v1/repos/o/r/actions/runs";
+        for auth in ["", "s3cret", "token wrong", "Bearer wrong"] {
+            assert_eq!(answer(&script, "GET", path, auth).0, "401 Unauthorized");
+        }
+        for auth in ["token s3cret", "Bearer s3cret"] {
+            assert_eq!(answer(&script, "GET", path, auth).0, "200 OK");
+        }
+    }
+
+    #[test]
+    fn only_a_get_to_an_actions_runs_path_is_a_listing() {
+        let (sha, script) = listing_script();
+        let target = format!("/api/v1/repos/o/r/actions/runs?head_sha={sha}");
+        let (status, body) = answer(&script, "GET", &target, "");
+        assert_eq!(status, "200 OK");
+        let listing: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(listing["total_count"], 5);
+        assert_eq!(ids(&listing), [1, 2, 3, 4, 5]);
+        assert_eq!(answer(&script, "POST", &target, "").0, "404 Not Found");
+        assert_eq!(
+            answer(&script, "GET", "/api/v1/repos/o/r/issues", "").0,
+            "404 Not Found"
+        );
+        assert_eq!(
+            answer(&script, "GET", "/api/v1/repos/o/r/actions/runsx", "").0,
+            "404 Not Found"
+        );
+    }
+
+    #[test]
+    fn paging_slices_by_page_and_limit_and_no_page_lists_every_run() {
+        let (sha, script) = listing_script();
+        let page = |page: usize, limit: usize| {
+            let target =
+                format!("/api/v1/repos/o/r/actions/runs?head_sha={sha}&page={page}&limit={limit}");
+            let (status, body) = answer(&script, "GET", &target, "");
+            assert_eq!(status, "200 OK");
+            let listing: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(listing["total_count"], 5);
+            ids(&listing)
+        };
+        assert_eq!(page(1, 1), [1]);
+        assert_eq!(page(2, 1), [2]);
+        assert_eq!(page(2, 2), [3, 4]);
+        assert_eq!(page(3, 2), [5]);
+        let target = format!("/api/v1/repos/o/r/actions/runs?head_sha={sha}&limit=2");
+        let (status, body) = answer(&script, "GET", &target, "");
+        assert_eq!(status, "200 OK");
+        let listing: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(ids(&listing), [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn reason_names_the_http_statuses_it_maps() {
+        assert_eq!(reason(200), "200 OK");
+        assert_eq!(reason(401), "401 Unauthorized");
+        assert_eq!(reason(403), "403 Forbidden");
+        assert_eq!(reason(404), "404 Not Found");
+        assert_eq!(reason(500), "500 Internal Server Error");
+        assert_eq!(reason(502), "502 Bad Gateway");
+        assert_eq!(reason(418), "500 Internal Server Error");
+    }
+
+    fn round_trip(script: &Value, request: &str) -> (String, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("requests.log");
+        let log_name = log.to_string_lossy().into_owned();
+        let script = script.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            serve(stream, &script, &log_name).unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(request.as_bytes()).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        server.join().unwrap();
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        (response, logged)
+    }
+
+    #[test]
+    fn serve_answers_a_request_and_logs_its_credentials_and_target() {
+        let sha = "a".repeat(40);
+        let script = json!({"token": "s3cret", "runs": {}});
+        let target = format!("/api/v1/repos/o/r/actions/runs?head_sha={sha}");
+        let request =
+            format!("GET {target} HTTP/1.1\r\nHost: forge\r\nAuthorization: token s3cret\r\n\r\n");
+        let (response, logged) = round_trip(&script, &request);
+        assert_eq!(logged, format!("GET {target}\ttoken s3cret\n"));
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.contains("Content-Type: application/json;charset=utf-8\r\n"));
+        assert!(response.contains("Connection: close\r\n"));
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(response.contains(&format!("Content-Length: {}\r\n", body.len())));
+        let listing: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(listing["total_count"], 0);
+        assert_eq!(listing["workflow_runs"], json!([]));
+    }
+
+    #[test]
+    fn serve_waits_for_the_body_the_request_declares() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let log_name = dir
+            .path()
+            .join("requests.log")
+            .to_string_lossy()
+            .into_owned();
+        let script = json!({});
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            serve(stream, &script, &log_name).unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        client
+            .write_all(b"POST /x HTTP/1.1\r\nHost: forge\r\nContent-Length: 4\r\n\r\n")
+            .unwrap();
+        let mut first = [0u8; 1];
+        let early = client.read(&mut first);
+        assert!(
+            matches!(
+                early,
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut
+            ),
+            "serve answered before the declared body arrived: {early:?}"
+        );
+        client.write_all(b"body").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        server.join().unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "{response}"
+        );
+    }
+
+    #[test]
+    fn the_fakeforge_program_runs_from_child_script_child_log_child_port() {
+        if std::env::var_os("FAKEFORGE_MAIN_CHILD").is_some() {
+            main();
+        }
+    }
+}

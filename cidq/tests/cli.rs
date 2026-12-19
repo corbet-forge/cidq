@@ -1,0 +1,99 @@
+use std::process::{Command, Output};
+
+const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40>";
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_cidq"))
+        .args(args)
+        .env_clear()
+        .output()
+        .unwrap()
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8(out.stdout.clone()).unwrap()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8(out.stderr.clone()).unwrap()
+}
+
+#[test]
+fn version_prints_the_package_version_on_stdout() {
+    for flag in ["--version", "-V"] {
+        let out = run(&[flag]);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(
+            stdout(&out),
+            format!("cidq {}\n", env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(stderr(&out), "");
+    }
+}
+
+#[test]
+fn help_prints_the_usage_on_stdout() {
+    for flag in ["--help", "-h", "help"] {
+        let out = run(&[flag]);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(stdout(&out), format!("{USAGE}\n"));
+        assert_eq!(stderr(&out), "");
+    }
+}
+
+#[test]
+fn no_or_unknown_command_prints_the_usage_on_stderr_and_exits_two() {
+    for args in [&[][..], &["bogus"][..], &["land-remote-typo"][..]] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(stdout(&out), "", "{args:?}");
+        assert_eq!(stderr(&out), format!("{USAGE}\n"), "{args:?}");
+    }
+}
+
+#[test]
+fn an_extra_argument_is_usage_and_exits_two() {
+    let sha = "a".repeat(40);
+    for subcommand in ["land", "land-remote"] {
+        let out = run(&[subcommand, &sha, "extra"]);
+        assert_eq!(out.status.code(), Some(2), "{subcommand}");
+        assert_eq!(stdout(&out), "", "{subcommand}");
+        assert_eq!(stderr(&out), format!("{USAGE}\n"), "{subcommand}");
+    }
+}
+
+#[test]
+fn a_missing_commit_prints_the_subcommands_usage_and_exits_one() {
+    for (subcommand, line) in [
+        ("land", "queue-land: usage: queue-land <sha40>\n"),
+        (
+            "land-remote",
+            "queue-land-remote: usage: queue-land-remote <sha40>\n",
+        ),
+    ] {
+        let out = run(&[subcommand]);
+        assert_eq!(out.status.code(), Some(1), "{subcommand}");
+        assert_eq!(stdout(&out), "", "{subcommand}");
+        assert_eq!(stderr(&out), line, "{subcommand}");
+    }
+}
+
+#[test]
+fn a_valid_commit_reaches_each_subcommand() {
+    let sha = "a".repeat(40);
+    for (subcommand, line) in [
+        (
+            "land",
+            "queue-land: QUEUE_FORGE: parameter null or not set\n",
+        ),
+        (
+            "land-remote",
+            "queue-land-remote: QUEUE_SYSTEMCTL: parameter null or not set\n",
+        ),
+    ] {
+        let out = run(&[subcommand, &sha]);
+        assert_eq!(out.status.code(), Some(1), "{subcommand}");
+        assert_eq!(stdout(&out), "", "{subcommand}");
+        assert_eq!(stderr(&out), line, "{subcommand}");
+    }
+}
