@@ -25,7 +25,7 @@ required-features = ["testing"]
 testing = []
 
 [dependencies]
-cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", rev = "d360a46b91ad19459d6c87812e92ed74219ec0f2" }
+cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", rev = "356b25d0e8561879507e85daaeca1cdd7ef0d7f4" }
 rustix = { version = "1.1", features = ["fs"] }
 serde_json = "1"
 signal-hook = "0.4.6"
