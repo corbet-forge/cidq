@@ -186,9 +186,15 @@ impl Forge {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        // Owned from here on, so a panic while waiting for the port still kills the child.
+        let mut forge = Self {
+            child,
+            dir,
+            port: 0,
+        };
         let deadline = Instant::now() + Duration::from_secs(10);
-        let port = loop {
-            if let Ok(text) = std::fs::read_to_string(dir.join("child_port")) {
+        forge.port = loop {
+            if let Ok(text) = std::fs::read_to_string(forge.dir.join("child_port")) {
                 if let Ok(port) = text.trim().parse() {
                     break port;
                 }
@@ -196,7 +202,7 @@ impl Forge {
             assert!(Instant::now() < deadline, "the fake forge wrote no port");
             std::thread::sleep(Duration::from_millis(10));
         };
-        Self { child, dir, port }
+        forge
     }
 
     fn url(&self) -> String {
@@ -926,6 +932,7 @@ fn land_remote(fx: &Fixture, sha: &str, systemctl: &Path, extra: &[(&str, &str)]
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("LC_ALL", "C")
         .env("QUEUE_SYSTEMCTL", systemctl)
         .env("QUEUE_LAND_UNIT", "queue-land@{sha}.service")
