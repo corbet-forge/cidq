@@ -1,0 +1,1076 @@
+//! `cidq land` and `cidq land-remote` against a real local bare git remote, the scripted fake forge and a fake service
+//! manager. Every test names an outcome: the exit code, the lines said, and which refs exist in the origin afterwards.
+#[path = "../src/bin/fakeforge.rs"]
+#[allow(dead_code)]
+mod fakeforge;
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const REPO: &str = "Example-Org/Example-Repo";
+const TOKEN: &str = "tok";
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@invalid")
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+}
+
+/// A bare origin with main (c1, c2, c3) and the batch refs a queue run leaves.
+struct Fixture {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    origin: PathBuf,
+    /// An ancestor of main, the tip of `queue-batch/10511699-1`.
+    c2: String,
+    /// The tip of main.
+    c3: String,
+    /// A batch on top of main, the tip of `queue-batch/10511700-6` and `-7`.
+    b1: String,
+    /// A second batch on top of main: `queue-batch/10511701-1`.
+    b2: String,
+    /// A batch on top of c2, so main has moved on since: `queue-batch/10511702-1`.
+    stale: String,
+    /// A commit on top of main that is on no branch the queue reads.
+    moved: String,
+    tree_b2: String,
+    /// A commit with b2's tree under `refs/verdicts/<tree of b2>`.
+    v2: String,
+    /// A commit with the tree of `stale` under `refs/verdicts/<tree of b1>`.
+    vwrong: String,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let origin = root.join("origin.git");
+        let work = root.join("work");
+        std::fs::create_dir(root.join("tmp")).unwrap();
+        git_in(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+        git_in(&root, &["init", "-q", "-b", "main", "work"]);
+        let commit = |name: &str| {
+            std::fs::write(work.join(name), name).unwrap();
+            git_in(&work, &["add", "-A"]);
+            git_in(&work, &["commit", "-q", "-m", name]);
+            git_in(&work, &["rev-parse", "HEAD"])
+        };
+        commit("c1");
+        let c2 = commit("c2");
+        let c3 = commit("c3");
+        let on_top = |base: &str, name: &str| {
+            git_in(&work, &["checkout", "-q", "-B", name, base]);
+            commit(name)
+        };
+        let b1 = on_top(&c3, "b1");
+        let b2 = on_top(&c3, "b2");
+        let stale = on_top(&c2, "stale");
+        let moved = on_top(&c3, "moved");
+        let tree_of = |c: &str| git_in(&work, &["rev-parse", &format!("{c}^{{tree}}")]);
+        let (tree_b1, tree_b2, tree_stale) = (tree_of(&b1), tree_of(&b2), tree_of(&stale));
+        let v2 = git_in(
+            &work,
+            &["commit-tree", &tree_b2, "-p", &c3, "-m", "checked"],
+        );
+        let vwrong = git_in(
+            &work,
+            &["commit-tree", &tree_stale, "-p", &c3, "-m", "other"],
+        );
+        let url = origin.to_str().unwrap();
+        let push = |pairs: Vec<String>| {
+            let mut args = vec!["push", "-q", url];
+            args.extend(pairs.iter().map(String::as_str));
+            git_in(&work, &args);
+        };
+        push(vec![
+            format!("{c3}:refs/heads/main"),
+            format!("{b1}:refs/heads/queue-batch/10511700-6"),
+            format!("{b1}:refs/heads/queue-batch/10511700-7"),
+            format!("{b2}:refs/heads/queue-batch/10511701-1"),
+            format!("{stale}:refs/heads/queue-batch/10511702-1"),
+            format!("{c2}:refs/heads/queue-batch/10511699-1"),
+            format!("{moved}:refs/heads/elsewhere"),
+            format!("{v2}:refs/verdicts/{tree_b2}"),
+            format!("{vwrong}:refs/verdicts/{tree_b1}"),
+        ]);
+        Self {
+            _dir: dir,
+            root,
+            origin,
+            c2,
+            c3,
+            b1,
+            b2,
+            stale,
+            moved,
+            tree_b2,
+            v2,
+            vwrong,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("file://{}", self.origin.display())
+    }
+
+    fn main_tip(&self) -> String {
+        git_in(&self.origin, &["rev-parse", "refs/heads/main"])
+    }
+
+    fn refs(&self) -> String {
+        git_in(
+            &self.origin,
+            &["for-each-ref", "--format=%(refname) %(objectname)"],
+        )
+    }
+
+    fn hook(&self, name: &str, body: &str) {
+        let dir = self.origin.join("hooks");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn scratch_leftovers(&self) -> Vec<String> {
+        std::fs::read_dir(self.root.join("tmp"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+}
+
+/// The scripted fake forge, run as its own process.
+struct Forge {
+    child: Child,
+    dir: PathBuf,
+    port: u16,
+}
+
+impl Forge {
+    fn start(parent: &Path, script: &Value) -> Self {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = parent.join(format!("forge{n}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("child_script"), script.to_string()).unwrap();
+        // The test binary is its own fake forge: the test named by these three file names runs the program's `main`.
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["child_script", "child_log", "child_port"])
+            .current_dir(&dir)
+            .env("FAKEFORGE_MAIN_CHILD", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let port = loop {
+            if let Ok(text) = std::fs::read_to_string(dir.join("child_port")) {
+                if let Ok(port) = text.trim().parse() {
+                    break port;
+                }
+            }
+            assert!(Instant::now() < deadline, "the fake forge wrote no port");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        Self { child, dir, port }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// The requests the forge received, one `METHOD target<TAB>credential` line each.
+    fn requests(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("child_log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+impl Drop for Forge {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn run_json(id: u64, workflow: &str, status: &str, git_ref: &str, sha: &str) -> Value {
+    json!({
+        "id": id, "title": "ci", "workflow_id": workflow, "index_in_repo": id,
+        "prettyref": git_ref, "is_ref_deleted": false, "commit_sha": sha, "event": "push",
+        "trigger_event": "push", "status": status, "created": "2026-12-18T11:11:21Z",
+        "updated": "2026-12-18T11:11:31Z", "html_url": "https://forge.example/o/r/actions/runs/1"
+    })
+}
+
+const BATCH: &str = "queue-batch/10511700-6";
+
+fn script(runs: &[(&str, Vec<Value>)]) -> Value {
+    let mut table = serde_json::Map::new();
+    for (sha, list) in runs {
+        table.insert((*sha).to_owned(), Value::Array(list.clone()));
+    }
+    json!({"token": TOKEN, "runs": table})
+}
+
+struct Outcome {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+fn cidq(
+    fx: &Fixture,
+    forge_url: &str,
+    subcommand: &str,
+    sha: &str,
+    extra: &[(&str, &str)],
+) -> Outcome {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cidq"));
+    command
+        .args([subcommand, sha])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("TMPDIR", fx.root.join("tmp"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("LC_ALL", "C")
+        .env("QUEUE_FORGE", forge_url)
+        .env("QUEUE_REPO", REPO)
+        .env("QUEUE_READ_TOKEN", TOKEN)
+        .env("QUEUE_KEY_FILE", "/dev/null")
+        .env("QUEUE_SSH_URL", fx.url());
+    for (name, value) in extra {
+        command.env(name, value);
+    }
+    let out = command.output().unwrap();
+    Outcome {
+        code: out.status.code(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8(out.stderr).unwrap(),
+    }
+}
+
+/// Run `cidq land` against a fake forge scripted with `runs`; the scratch directory must be gone afterwards.
+fn land(fx: &Fixture, forge: &Forge, sha: &str, extra: &[(&str, &str)]) -> Outcome {
+    let outcome = cidq(fx, &forge.url(), "land", sha, extra);
+    assert_eq!(fx.scratch_leftovers(), Vec::<String>::new());
+    outcome
+}
+
+fn start(fx: &Fixture, runs: &[(&str, Vec<Value>)]) -> Forge {
+    Forge::start(&fx.root, &script(runs))
+}
+
+fn ok_run(sha: &str) -> Vec<Value> {
+    vec![run_json(1, "ci.yml", "success", BATCH, sha)]
+}
+
+#[test]
+fn a_green_batch_tip_is_landed_by_fast_forward() {
+    let fx = Fixture::new();
+    let forge = start(&fx, &[(&fx.b1, ok_run(&fx.b1))]);
+    let before = fx.refs();
+    let out = land(&fx, &forge, &fx.b1, &[]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout, format!("queue-land: main is now {}\n", fx.b1));
+    assert_eq!(out.stderr, "");
+    assert_eq!(fx.main_tip(), fx.b1);
+    let expected = before.replace(
+        &format!("refs/heads/main {}", fx.c3),
+        &format!("refs/heads/main {}", fx.b1),
+    );
+    assert_eq!(fx.refs(), expected, "only main moves");
+    let requests = forge.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(
+        requests[0].starts_with(&format!(
+            "GET /api/v1/repos/{REPO}/actions/runs?head_sha={}",
+            fx.b1
+        )),
+        "{requests:?}"
+    );
+    assert!(
+        requests[0].ends_with(&format!("\tBearer {TOKEN}"))
+            || requests[0].ends_with(&format!("\ttoken {TOKEN}"))
+    );
+}
+
+#[test]
+fn a_commit_that_is_the_tip_of_no_batch_is_refused_without_asking_the_forge() {
+    let fx = Fixture::new();
+    let forge = start(&fx, &[]);
+    let before = fx.refs();
+    for sha in [&fx.moved, &fx.c3, &"0".repeat(40)] {
+        let out = land(&fx, &forge, sha, &[]);
+        assert_eq!(out.code, Some(1), "{sha}");
+        assert_eq!(out.stdout, "");
+        assert_eq!(
+            out.stderr,
+            format!("queue-land: {sha} is not the tip of a queue-batch ref\n")
+        );
+    }
+    assert_eq!(forge.requests(), Vec::<String>::new());
+    assert_eq!(fx.refs(), before);
+}
+
+#[test]
+fn a_batch_that_is_already_part_of_main_is_done_without_a_landing() {
+    let fx = Fixture::new();
+    let forge = start(&fx, &[]);
+    let before = fx.refs();
+    let out = land(&fx, &forge, &fx.c2, &[]);
+    assert_eq!(out.code, Some(0));
+    assert_eq!(
+        out.stdout,
+        format!("queue-land: {} is already part of main\n", fx.c2)
+    );
+    assert_eq!(out.stderr, "");
+    assert_eq!(forge.requests(), Vec::<String>::new());
+    assert_eq!(fx.refs(), before);
+}
+
+#[test]
+fn a_batch_without_a_success_for_every_wanted_workflow_is_not_landed() {
+    let fx = Fixture::new();
+    let before = fx.refs();
+    let cases: [(&str, Vec<Value>); 4] = [
+        (
+            "failed",
+            vec![run_json(1, "ci.yml", "failure", BATCH, &fx.b1)],
+        ),
+        (
+            "running",
+            vec![run_json(1, "ci.yml", "running", BATCH, &fx.b1)],
+        ),
+        ("no runs", vec![]),
+        (
+            "another workflow only",
+            vec![run_json(1, "other.yml", "success", BATCH, &fx.b1)],
+        ),
+    ];
+    for (name, runs) in cases {
+        let forge = start(&fx, &[(&fx.b1, runs)]);
+        let out = land(&fx, &forge, &fx.b1, &[]);
+        assert_eq!(out.code, Some(1), "{name}");
+        assert_eq!(out.stdout, "", "{name}");
+        assert_eq!(
+            out.stderr,
+            format!(
+                "queue-land: the ci.yml runs on {} are 'not green', not success\n",
+                fx.b1
+            ),
+            "{name}"
+        );
+        assert_eq!(fx.refs(), before, "{name}");
+    }
+}
+
+#[test]
+fn every_workflow_the_setting_names_must_be_green() {
+    let fx = Fixture::new();
+    let only_ci = start(&fx, &[(&fx.b1, ok_run(&fx.b1))]);
+    let out = land(
+        &fx,
+        &only_ci,
+        &fx.b1,
+        &[("QUEUE_CI_WORKFLOWS", "ci.yml render.yml")],
+    );
+    assert_eq!(out.code, Some(1));
+    assert_eq!(
+        out.stderr,
+        format!(
+            "queue-land: the ci.yml render.yml runs on {} are 'not green', not success\n",
+            fx.b1
+        )
+    );
+    assert_eq!(fx.main_tip(), fx.c3);
+    drop(only_ci);
+    let both = start(
+        &fx,
+        &[(
+            &fx.b1,
+            vec![
+                run_json(1, "ci.yml", "success", BATCH, &fx.b1),
+                run_json(2, "render.yml", "success", BATCH, &fx.b1),
+            ],
+        )],
+    );
+    let out = land(
+        &fx,
+        &both,
+        &fx.b1,
+        &[("QUEUE_CI_WORKFLOWS", "ci.yml render.yml")],
+    );
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(fx.main_tip(), fx.b1);
+}
+
+#[test]
+fn a_forge_that_does_not_answer_a_listing_makes_the_verdict_unreadable() {
+    let fx = Fixture::new();
+    let forge = Forge::start(
+        &fx.root,
+        &json!({"token": TOKEN, "runs_status": 500, "runs_body": "boom"}),
+    );
+    let out = land(&fx, &forge, &fx.b1, &[]);
+    assert_eq!(out.code, Some(1));
+    assert!(
+        out.stderr
+            .starts_with(&format!("queue-land: reading the runs of {}: ", fx.b1)),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.ends_with(&format!(
+            "queue-land: the ci.yml runs on {} are 'unreadable', not success\n",
+            fx.b1
+        )),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(fx.main_tip(), fx.c3);
+}
+
+#[test]
+fn a_wrong_read_token_is_an_unreadable_verdict_not_a_landing() {
+    let fx = Fixture::new();
+    let forge = Forge::start(&fx.root, &script(&[(&fx.b1, ok_run(&fx.b1))]));
+    let out = land(&fx, &forge, &fx.b1, &[("QUEUE_READ_TOKEN", "wrong")]);
+    assert_eq!(out.code, Some(1));
+    assert!(
+        out.stderr.contains("'unreadable', not success"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(fx.main_tip(), fx.c3);
+}
+
+#[test]
+fn only_the_runs_of_the_batch_refs_of_that_commit_count() {
+    let fx = Fixture::new();
+    let before = fx.refs();
+    let not_this_commit = vec![run_json(1, "ci.yml", "success", BATCH, &fx.b2)];
+    let other_ref = vec![run_json(
+        1,
+        "ci.yml",
+        "success",
+        "queue-batch/10511701-1",
+        &fx.b1,
+    )];
+    let held_ref = vec![run_json(1, "ci.yml", "success", "hold/worker", &fx.b1)];
+    for (name, runs) in [
+        ("another commit", not_this_commit),
+        ("another batch ref", other_ref),
+        ("a hold ref", held_ref),
+    ] {
+        let forge = start(&fx, &[(&fx.b1, runs)]);
+        let out = land(&fx, &forge, &fx.b1, &[]);
+        assert_eq!(out.code, Some(1), "{name}");
+        assert!(out.stderr.contains("'not green'"), "{name}: {}", out.stderr);
+        assert_eq!(fx.refs(), before, "{name}");
+    }
+    for batch in ["queue-batch/10511700-6", "queue-batch/10511700-7"] {
+        let forge = start(
+            &fx,
+            &[(
+                &fx.b1,
+                vec![run_json(1, "ci.yml", "success", batch, &fx.b1)],
+            )],
+        );
+        let out = land(&fx, &forge, &fx.b1, &[]);
+        assert_eq!(out.code, Some(0), "{batch}: {}", out.stderr);
+        git_in(&fx.origin, &["update-ref", "refs/heads/main", &fx.c3]);
+    }
+}
+
+#[test]
+fn a_tree_that_was_green_under_another_commit_is_landed() {
+    let fx = Fixture::new();
+    let forge = start(
+        &fx,
+        &[
+            (&fx.b2, vec![]),
+            (
+                &fx.v2,
+                vec![run_json(1, "ci.yml", "success", "main", &fx.v2)],
+            ),
+        ],
+    );
+    let out = land(&fx, &forge, &fx.b2, &[]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(
+        out.stdout,
+        format!(
+            "queue-land: tree {} was green at {}\nqueue-land: main is now {}\n",
+            fx.tree_b2, fx.v2, fx.b2
+        )
+    );
+    assert_eq!(fx.main_tip(), fx.b2);
+    let asked: Vec<String> = forge.requests();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked[0].contains(&format!("head_sha={}", fx.b2)));
+    assert!(asked[1].contains(&format!("head_sha={}", fx.v2)));
+}
+
+#[test]
+fn a_verdict_whose_commit_has_another_tree_does_not_count() {
+    let fx = Fixture::new();
+    let forge = start(
+        &fx,
+        &[
+            (&fx.b1, vec![]),
+            (
+                &fx.vwrong,
+                vec![run_json(1, "ci.yml", "success", "main", &fx.vwrong)],
+            ),
+        ],
+    );
+    let out = land(&fx, &forge, &fx.b1, &[]);
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("'not green'"), "{}", out.stderr);
+    assert_eq!(fx.main_tip(), fx.c3);
+}
+
+#[test]
+fn a_verdict_of_the_same_tree_that_was_not_green_does_not_count() {
+    let fx = Fixture::new();
+    let forge = start(
+        &fx,
+        &[
+            (&fx.b2, vec![]),
+            (
+                &fx.v2,
+                vec![run_json(1, "ci.yml", "failure", "main", &fx.v2)],
+            ),
+        ],
+    );
+    let out = land(&fx, &forge, &fx.b2, &[]);
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("'not green'"), "{}", out.stderr);
+    assert!(!out.stdout.contains("was green"), "{}", out.stdout);
+    assert_eq!(fx.main_tip(), fx.c3);
+}
+
+#[test]
+fn a_batch_that_is_not_a_fast_forward_of_main_is_refused_with_code_three() {
+    let fx = Fixture::new();
+    let forge = start(
+        &fx,
+        &[(
+            &fx.stale,
+            vec![run_json(
+                1,
+                "ci.yml",
+                "success",
+                "queue-batch/10511702-1",
+                &fx.stale,
+            )],
+        )],
+    );
+    let out = land(&fx, &forge, &fx.stale, &[]);
+    assert_eq!(out.code, Some(3));
+    assert_eq!(out.stdout, "");
+    assert_eq!(
+        out.stderr,
+        format!(
+            "queue-land: main moved; {} is not a fast-forward of it\n",
+            fx.stale
+        )
+    );
+    assert_eq!(fx.main_tip(), fx.c3);
+}
+
+#[test]
+fn a_green_check_comes_before_the_fast_forward_check() {
+    let fx = Fixture::new();
+    let forge = start(
+        &fx,
+        &[(
+            &fx.stale,
+            vec![run_json(
+                1,
+                "ci.yml",
+                "failure",
+                "queue-batch/10511702-1",
+                &fx.stale,
+            )],
+        )],
+    );
+    let out = land(&fx, &forge, &fx.stale, &[]);
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("'not green'"), "{}", out.stderr);
+}
+
+#[test]
+fn a_refused_push_with_main_unchanged_is_code_one() {
+    let fx = Fixture::new();
+    fx.hook("pre-receive", "echo no >&2\nexit 1");
+    let forge = start(&fx, &[(&fx.b1, ok_run(&fx.b1))]);
+    let out = land(&fx, &forge, &fx.b1, &[]);
+    assert_eq!(out.code, Some(1));
+    assert_eq!(out.stdout, "");
+    assert!(
+        out.stderr.ends_with("queue-land: the push was refused\n"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(fx.main_tip(), fx.c3);
+}
+
+#[test]
+fn a_main_that_moved_while_the_push_failed_is_code_three() {
+    let fx = Fixture::new();
+    fx.hook(
+        "pre-receive",
+        &format!(
+            "env -u GIT_QUARANTINE_PATH git update-ref refs/heads/main {}\nexit 1",
+            fx.moved
+        ),
+    );
+    let forge = start(&fx, &[(&fx.b1, ok_run(&fx.b1))]);
+    let out = land(&fx, &forge, &fx.b1, &[]);
+    assert_eq!(out.code, Some(3));
+    assert!(
+        out.stderr
+            .ends_with("queue-land: main moved during the push\n"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(fx.main_tip(), fx.moved);
+}
+
+#[test]
+fn a_fetch_that_fails_ends_the_run_with_gits_own_code() {
+    let fx = Fixture::new();
+    let forge = start(&fx, &[]);
+    let gone = format!("file://{}/gone.git", fx.root.display());
+    let out = land(&fx, &forge, &fx.b1, &[("QUEUE_SSH_URL", &gone)]);
+    assert_eq!(out.code, Some(128));
+    assert_eq!(out.stdout, "");
+    assert!(out.stderr.contains("gone.git"), "{}", out.stderr);
+    assert_eq!(forge.requests(), Vec::<String>::new());
+}
+
+#[test]
+fn a_repository_name_that_is_not_owner_slash_name_is_refused_before_the_forge_is_asked() {
+    let fx = Fixture::new();
+    let forge = start(&fx, &[(&fx.b1, ok_run(&fx.b1))]);
+    let out = land(&fx, &forge, &fx.b1, &[("QUEUE_REPO", "no-slash")]);
+    assert_eq!(out.code, Some(1));
+    assert_eq!(out.stdout, "");
+    assert!(out.stderr.starts_with("queue-land: "), "{}", out.stderr);
+    assert!(out.stderr.contains("no-slash"), "{}", out.stderr);
+    assert_eq!(forge.requests(), Vec::<String>::new());
+    assert_eq!(fx.main_tip(), fx.c3);
+}
+
+#[test]
+fn a_readable_local_copy_is_offered_as_alternate_objects_and_an_unreadable_one_is_not() {
+    let fx = Fixture::new();
+    let copies = fx.root.join("copies");
+    let objects = copies.join("example-org/example-repo.git/objects");
+    std::fs::create_dir_all(&objects).unwrap();
+    let forge = start(&fx, &[(&fx.b1, ok_run(&fx.b1))]);
+    let copy = copies.to_str().unwrap();
+    let out = land(&fx, &forge, &fx.b1, &[("QUEUE_GIT_COPY", copy)]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(
+        out.stdout,
+        format!(
+            "queue-land: the local copy's objects are this fetch's alternate\nqueue-land: main is now {}\n",
+            fx.b1
+        )
+    );
+
+    git_in(&fx.origin, &["update-ref", "refs/heads/main", &fx.c3]);
+    std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&objects).is_err() {
+        let out = land(&fx, &forge, &fx.b1, &[("QUEUE_GIT_COPY", copy)]);
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+        assert_eq!(out.stdout, format!("queue-land: main is now {}\n", fx.b1));
+    }
+    std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    git_in(&fx.origin, &["update-ref", "refs/heads/main", &fx.c3]);
+    let missing = fx.root.join("no-copies");
+    let out = land(
+        &fx,
+        &forge,
+        &fx.b1,
+        &[("QUEUE_GIT_COPY", missing.to_str().unwrap())],
+    );
+    assert_eq!(out.stdout, format!("queue-land: main is now {}\n", fx.b1));
+}
+
+#[test]
+fn a_terminated_land_removes_its_scratch_directory_and_exits_with_128_plus_the_signal() {
+    let fx = Fixture::new();
+    let bin = fx.root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let ssh = bin.join("ssh");
+    std::fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\necho $$ > {0}/ssh.pid\nexec sleep 60\n",
+            fx.root.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cidq"))
+        .args(["land", &fx.b1])
+        .env_clear()
+        .env("PATH", path)
+        .env("TMPDIR", fx.root.join("tmp"))
+        .env("QUEUE_FORGE", "http://127.0.0.1:9")
+        .env("QUEUE_REPO", REPO)
+        .env("QUEUE_READ_TOKEN", TOKEN)
+        .env("QUEUE_KEY_FILE", "/dev/null")
+        .env("QUEUE_SSH_URL", "ssh://git@forge.example/x.git")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let sleeper = loop {
+        if let Ok(text) = std::fs::read_to_string(fx.root.join("ssh.pid")) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                break pid;
+            }
+        }
+        assert!(Instant::now() < deadline, "the fetch never started");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        fx.scratch_leftovers().len(),
+        1,
+        "the scratch directory exists while the fetch runs"
+    );
+    let status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let ended = child.wait().unwrap();
+    let _ = Command::new("kill").arg(sleeper.to_string()).status();
+    assert_eq!(ended.code(), Some(143));
+    assert_eq!(fx.scratch_leftovers(), Vec::<String>::new());
+}
+
+/// A forge that answers every request with `respond(request line)` and keeps the requests (request line and headers).
+/// A request the raw forge saw: its request line and its headers (names in lower case).
+type Seen = (String, Vec<(String, String)>);
+
+struct RawForge {
+    port: u16,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl RawForge {
+    fn start(respond: impl Fn(&str) -> String + Send + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut start = String::new();
+                if reader.read_line(&mut start).is_err() {
+                    continue;
+                }
+                let mut headers = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((n, v)) = line.split_once(':') {
+                        headers.push((n.to_ascii_lowercase(), v.trim().to_owned()));
+                    }
+                }
+                let start = start.trim().to_owned();
+                let answer = respond(&start);
+                log.lock().unwrap().push((start, headers));
+                let mut stream: TcpStream = stream;
+                let _ = stream.write_all(answer.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        Self { port, seen }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn requests(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+fn http(status: &str, extra: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[test]
+fn the_queue_names_itself_to_the_forge_in_the_user_agent() {
+    let fx = Fixture::new();
+    let forge = RawForge::start(|_| http("200 OK", "", r#"{"total_count":0,"workflow_runs":[]}"#));
+    let out = cidq(&fx, &forge.url(), "land", &fx.b1, &[]);
+    assert_eq!(out.code, Some(1));
+    let seen = forge.requests();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let agent = seen[0]
+        .1
+        .iter()
+        .find(|(n, _)| n == "user-agent")
+        .map(|(_, v)| v.as_str());
+    assert_eq!(agent, Some(concat!("cidq/", env!("CARGO_PKG_VERSION"))));
+    let auth = seen[0]
+        .1
+        .iter()
+        .find(|(n, _)| n == "authorization")
+        .map(|(_, v)| v.as_str());
+    assert!(auth.is_some_and(|a| a.ends_with(TOKEN)), "{auth:?}");
+}
+
+#[test]
+fn a_redirect_from_the_forge_is_not_followed_and_the_verdict_is_unreadable() {
+    let fx = Fixture::new();
+    let elsewhere =
+        RawForge::start(|_| http("200 OK", "", r#"{"total_count":0,"workflow_runs":[]}"#));
+    let target = format!("{}/elsewhere", elsewhere.url());
+    let forge =
+        RawForge::start(move |_| http("302 Found", &format!("Location: {target}\r\n"), "{}"));
+    let out = cidq(&fx, &forge.url(), "land", &fx.b1, &[]);
+    assert_eq!(out.code, Some(1));
+    assert!(
+        out.stderr.contains("'unreadable', not success"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(forge.requests().len(), 1);
+    assert_eq!(elsewhere.requests().len(), 0, "the redirect was followed");
+    assert_eq!(fx.main_tip(), fx.c3);
+}
+
+/// A fake service manager: it records `start <unit>` and then does `body`, then ends with `rc`.
+fn systemctl(fx: &Fixture, body: &str, rc: i32) -> PathBuf {
+    let path = fx.root.join("systemctl");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> {}/systemctl.calls\n{body}\nexit {rc}\n",
+            fx.root.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn unit_calls(fx: &Fixture) -> Vec<String> {
+    std::fs::read_to_string(fx.root.join("systemctl.calls"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn land_remote(fx: &Fixture, sha: &str, systemctl: &Path, extra: &[(&str, &str)]) -> Outcome {
+    let checkout = fx.root.join("checkout");
+    if !checkout.exists() {
+        git_in(
+            &fx.root,
+            &["clone", "-q", fx.origin.to_str().unwrap(), "checkout"],
+        );
+    }
+    let log_dir = fx.root.join("log");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cidq"));
+    command
+        .args(["land-remote", sha])
+        .current_dir(&checkout)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("LC_ALL", "C")
+        .env("QUEUE_SYSTEMCTL", systemctl)
+        .env("QUEUE_LAND_UNIT", "queue-land@{sha}.service")
+        .env("QUEUE_LAND_LOG_DIR", &log_dir)
+        .env("QUEUE_TOKEN", TOKEN);
+    for (name, value) in extra {
+        command.env(name, value);
+    }
+    let out = command.output().unwrap();
+    Outcome {
+        code: out.status.code(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8(out.stderr).unwrap(),
+    }
+}
+
+fn set_main(fx: &Fixture, sha: &str) -> String {
+    format!(
+        "git --git-dir={} update-ref refs/heads/main {sha}",
+        fx.origin.display()
+    )
+}
+
+#[test]
+fn land_remote_starts_the_unit_of_the_commit_and_succeeds_when_main_holds_it() {
+    let fx = Fixture::new();
+    let unit = systemctl(&fx, &set_main(&fx, &fx.b1), 0);
+    let out = land_remote(&fx, &fx.b1, &unit, &[]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(
+        out.stdout,
+        format!("queue-land-remote: {} is part of main\n", fx.b1)
+    );
+    assert_eq!(
+        unit_calls(&fx),
+        [format!("start queue-land@{}.service", fx.b1)]
+    );
+}
+
+#[test]
+fn land_remote_does_not_trust_the_units_word_only_main() {
+    let fx = Fixture::new();
+    let unit = systemctl(&fx, "", 0);
+    let out = land_remote(&fx, &fx.b1, &unit, &[]);
+    assert_eq!(out.code, Some(1));
+    assert_eq!(
+        out.stderr,
+        format!(
+            "queue-land-remote: the unit ended (0) and {} is not on main\n",
+            fx.b1
+        )
+    );
+    let unit = systemctl(&fx, &set_main(&fx, &fx.b1), 5);
+    let out = land_remote(&fx, &fx.b1, &unit, &[]);
+    assert_eq!(
+        out.code,
+        Some(0),
+        "a failed unit that did land is a landing: {}",
+        out.stderr
+    );
+}
+
+#[test]
+fn land_remote_reports_the_exit_code_of_a_unit_that_failed() {
+    let fx = Fixture::new();
+    let unit = systemctl(&fx, "", 5);
+    let out = land_remote(&fx, &fx.b1, &unit, &[]);
+    assert_eq!(out.code, Some(1));
+    assert_eq!(
+        out.stderr,
+        format!(
+            "queue-land-remote: the unit ended (5) and {} is not on main\n",
+            fx.b1
+        )
+    );
+    let missing = fx.root.join("no-such-systemctl");
+    let out = land_remote(&fx, &fx.b1, &missing, &[]);
+    assert_eq!(out.code, Some(1));
+    assert!(
+        out.stderr.contains("the unit ended (127)"),
+        "{}",
+        out.stderr
+    );
+}
+
+#[test]
+fn land_remote_is_code_three_when_main_moved_away_from_the_batch() {
+    let fx = Fixture::new();
+    let unit = systemctl(&fx, &set_main(&fx, &fx.moved), 1);
+    let out = land_remote(&fx, &fx.b1, &unit, &[]);
+    assert_eq!(out.code, Some(3));
+    assert_eq!(out.stderr, "queue-land-remote: main moved\n");
+    assert_eq!(out.stdout, "");
+}
+
+#[test]
+fn land_remote_prints_the_last_twenty_lines_of_the_units_log() {
+    let fx = Fixture::new();
+    let unit = systemctl(&fx, &set_main(&fx, &fx.b1), 0);
+    std::fs::create_dir_all(fx.root.join("log")).unwrap();
+    let lines: String = (1..=25).map(|i| format!("l{i}\n")).collect();
+    std::fs::write(
+        fx.root
+            .join("log")
+            .join(format!("queue-land@{}.service.log", fx.b1)),
+        &lines,
+    )
+    .unwrap();
+    let out = land_remote(&fx, &fx.b1, &unit, &[]);
+    let tail: String = (6..=25).map(|i| format!("l{i}\n")).collect();
+    assert_eq!(
+        out.stdout,
+        format!("{tail}queue-land-remote: {} is part of main\n", fx.b1)
+    );
+}
+
+#[test]
+fn land_remote_that_cannot_fetch_main_ends_with_gits_code() {
+    let fx = Fixture::new();
+    let unit = systemctl(&fx, "", 0);
+    land_remote(&fx, &fx.b1, &unit, &[]);
+    let checkout = fx.root.join("checkout");
+    git_in(
+        &checkout,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("{}/gone.git", fx.root.display()),
+        ],
+    );
+    let out = land_remote(&fx, &fx.b1, &unit, &[]);
+    assert_eq!(out.code, Some(128));
+    assert_eq!(out.stdout, "");
+}
+
+#[test]
+fn land_remote_needs_the_token_that_reads_main_but_starts_the_unit_first() {
+    let fx = Fixture::new();
+    let unit = systemctl(&fx, "", 0);
+    let out = land_remote(&fx, &fx.b1, &unit, &[("QUEUE_TOKEN", "")]);
+    assert_eq!(out.code, Some(1));
+    assert_eq!(
+        out.stderr,
+        "queue-land-remote: QUEUE_TOKEN: parameter null or not set\n"
+    );
+    assert_eq!(unit_calls(&fx).len(), 1);
+}
