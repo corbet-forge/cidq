@@ -9,6 +9,9 @@ waits into a batch on a `queue-batch/**` ref, lets the forge's workflows judge i
 by fast-forward. The main branch is written by one place only, `cidq land`, which holds the deploy key and trusts nothing from
 its caller but a commit id.
 
+The workspace also holds `cfrgq`, the landing queue and read-only facts port of cfrg. It moved here from the cfrg repository
+with its history.
+
 This letter holds the packages of the queue, each in a directory of one Cargo workspace.
 
 | Package | Kind | What |
