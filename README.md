@@ -88,3 +88,7 @@ error, the exit code, every request the forge received, the refs of the reposito
 The header of the script lists what is compared and what is not, with the reason.
 
 CI is declared once, in `.ci/ccid.toml`.
+
+## Licence
+
+LGPL-3.0-only WITH LGPL-3.0-linking-exception (see `LICENSE` and `LICENSES/`).
