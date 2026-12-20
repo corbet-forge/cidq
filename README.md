@@ -68,6 +68,21 @@ forge itself, not from the unit's word: it fetches the main branch (`origin`, wi
 The first three have no defaults: unset or empty ends with exit 1 before anything is started, and so does a unit name without
 `{sha}`.
 
+## The queue lock (`cidq::lock`)
+
+At most one queue run works at a time: a run takes a lock ref `refs/queue-lock/<run id>` on the forge by a
+non-force push and ends at once when another active run holds it; a lock whose run is no longer running or
+waiting is stale and is removed by the next run. The holder's loop ([`queue_drain`](cidq/src/lock.rs)) re-reads
+the waiting refs before every round, hands over after 50 rounds or when the hold budget `QUEUE_HOLD_MAX` is
+spent, and gives up when the same refs fail again on the same picture. The protocol is byte-identical to the
+shell's (`queue-lock.sh`), so an old shell run and a new Rust run can overlap while the queue switches:
+`proof/lock.sh` holds one lock with each implementation against the other.
+
+One behaviour is kept on purpose and named here, unchanged: the waiting list is `fetch; waiting`, and in the
+shell a failing fetch ends the process substitution, so the list read is EMPTY and the drain says
+`the queue is empty`. The Rust [`Run::waiting`](cidq/src/lock.rs) keeps that: a failed fetch reads as an empty
+queue.
+
 ## Differences from the shell scripts this replaces
 
 The proof shows every other line, request and exit code equal. These differ on purpose, each with a scenario in `proof/run.sh`:

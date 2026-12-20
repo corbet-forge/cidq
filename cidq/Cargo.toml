@@ -21,6 +21,12 @@ name = "cidq-fakeforge"
 path = "src/bin/fakeforge.rs"
 required-features = ["testing"]
 
+# A one-step driver for `cidq::lock` (acquire / release / drain against one origin); for `proof/lock.sh` only.
+[[bin]]
+name = "cidq-lock-driver"
+path = "src/bin/cidq-lock-driver.rs"
+required-features = ["testing"]
+
 [features]
 # Builds the fake forge for the tests and the proof of this package. The `cidq` program itself is the same with or without it.
 testing = []

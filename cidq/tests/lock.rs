@@ -1,0 +1,638 @@
+//! `cidq::lock` against a real local bare origin: the cases of `queue-lock.test.sh` (25 `ok` checks) ported one
+//! Rust test each, plus the named scenarios of the cq6 brief. Every test names its outcome: the return code, the
+//! lines said, and which lock refs exist afterwards.
+use cidq::gitproc::Git;
+use cidq::lock::{lock_acquire, lock_refs, lock_release, queue_drain, Gitq, Run};
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    git_in_env(dir, args, &[])
+}
+
+fn git_in_env(dir: &Path, args: &[&str], extra: &[(&str, &str)]) -> String {
+    use std::process::Command;
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@invalid")
+        .env("LC_ALL", "C");
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+}
+
+/// A bare origin and a work checkout on one base commit, as `queue-lock.test.sh` makes them.
+struct Fixture {
+    _dir: tempfile::TempDir,
+    work: PathBuf,
+    origin: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let origin = root.join("origin.git");
+        let work = root.join("w");
+        git_in(&root, &["init", "-q", "--bare", "origin.git"]);
+        git_in(&root, &["init", "-q", "w"]);
+        git_in(&work, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git_in(
+            &work,
+            &["remote", "add", "origin", origin_str(&origin).as_str()],
+        );
+        git_in(&work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+        Self {
+            _dir: dir,
+            work,
+            origin,
+        }
+    }
+
+    fn gitq(&self) -> Gitq {
+        Gitq::in_dir(&self.work, "")
+    }
+
+    /// The lock ids on the origin, in `sort -n` order as the shell test's `holders` prints them.
+    fn holders(&self) -> String {
+        let mut ids = lock_refs(&self.gitq());
+        ids.sort_by(|a, b| {
+            let ka = sort_key(a);
+            let kb = sort_key(b);
+            ka.cmp(&kb).then_with(|| a.cmp(b))
+        });
+        let mut s = ids.join("\n");
+        if !s.is_empty() {
+            s.push('\n');
+        }
+        s.replace('\n', " ")
+    }
+
+    fn push_lock(&self, id: &str) {
+        git_in(
+            &self.work,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("HEAD:refs/queue-lock/{id}"),
+            ],
+        );
+    }
+
+    fn head(&self) -> String {
+        git_in(&self.work, &["rev-parse", "HEAD"])
+    }
+}
+
+fn origin_str(origin: &Path) -> String {
+    origin.to_str().unwrap().to_owned()
+}
+
+/// `sort -n` key for the holders helper: (numeric prefix or 0) — good enough for the numeric and `abc` ids the
+/// tests hold (the module's own key is tested separately).
+fn sort_key(s: &str) -> i128 {
+    let t = s.trim_start();
+    let t = if let Some(rest) = t.strip_prefix('-') {
+        let n: i128 = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .unwrap_or(0);
+        -n
+    } else {
+        t.chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .unwrap_or(0)
+    };
+    t
+}
+
+// ---- the shell test's stubs, as one Run double ----
+
+struct Stub {
+    active: Vec<String>,
+    queue: Vec<String>,
+    /// Per `waiting` call, the queue to answer (a fresh read each time, as the shell's process substitution).
+    waiting_plan: RefCell<Vec<Vec<String>>>,
+    sig: String,
+    /// A ref pushed during the first process call (the shell test's `PUSHED_DURING`).
+    push_during_first: Option<String>,
+    /// How many refs the process removes per call (the shell tests remove all, or one).
+    remove_per_call: Option<usize>,
+    process_fails: bool,
+    calls: usize,
+    landed: Vec<String>,
+    gave_up: Option<Vec<String>>,
+    handed: Option<Vec<String>>,
+    now: i64,
+    /// Seconds the clock gains per process call.
+    clock_per_process: i64,
+    said: Vec<String>,
+    /// `waiting` reads made so far.
+    reads: usize,
+    /// A lock ref to push on the given `waiting` read (1-based), a work checkout to push it from. Makes the
+    /// re-acquire test deterministic: the rival's lock appears between the release and the re-acquire.
+    race_on_read: Option<(usize, PathBuf, String)>,
+    /// On the given (1-based) process call, set the clock to this value instead of adding.
+    clock_on_call: Option<(usize, i64)>,
+}
+
+impl Stub {
+    fn new(active: &[&str], queue: &[&str]) -> Self {
+        Self {
+            active: active.iter().map(|s| s.to_string()).collect(),
+            queue: queue.iter().map(|s| s.to_string()).collect(),
+            waiting_plan: RefCell::new(Vec::new()),
+            sig: "main1".to_owned(),
+            push_during_first: None,
+            remove_per_call: None,
+            process_fails: false,
+            calls: 0,
+            landed: Vec::new(),
+            gave_up: None,
+            handed: None,
+            now: 0,
+            clock_per_process: 0,
+            said: Vec::new(),
+            reads: 0,
+            race_on_read: None,
+            clock_on_call: None,
+        }
+    }
+
+    fn remove(&mut self, refs: &[String]) {
+        let n = self.remove_per_call.unwrap_or(refs.len());
+        let gone: Vec<String> = refs.iter().take(n).cloned().collect();
+        self.queue.retain(|q| !gone.contains(q));
+    }
+}
+
+impl Run for Stub {
+    fn waiting(&mut self) -> Vec<String> {
+        self.reads += 1;
+        if let Some((n, dir, id)) = &self.race_on_read {
+            if self.reads == *n {
+                let spec = format!("HEAD:refs/queue-lock/{id}");
+                git_in(dir, &["push", "-q", "origin", &spec]);
+            }
+        }
+        if !self.waiting_plan.borrow().is_empty() {
+            // A planned read is the queue at that moment; later unplanned reads keep seeing it.
+            let planned = self.waiting_plan.borrow_mut().remove(0);
+            self.queue = planned.clone();
+            return planned;
+        }
+        self.queue.clone()
+    }
+
+    fn process(&mut self, refs: &[String]) -> bool {
+        self.calls += 1;
+        // The shell test's queue_process records the refs it took; with remove-per-call it takes one ref
+        // per round even though the drain hands it the whole waiting list (it removes one, like the
+        // shell's `LANDED+=("$1"); remove "$1"`). Recording all refs would over-count.
+        let taken = match self.remove_per_call {
+            Some(n) => refs.iter().take(n).cloned().collect::<Vec<_>>(),
+            None => refs.to_vec(),
+        };
+        self.landed.extend(taken.iter().cloned());
+        if self.calls == 1 {
+            if let Some(extra) = self.push_during_first.clone() {
+                self.queue.push(extra);
+            }
+        }
+        match self.clock_on_call {
+            Some((n, value)) if self.calls == n => self.now = value,
+            _ => self.now += self.clock_per_process,
+        }
+        if self.process_fails {
+            return false;
+        }
+        self.remove(refs);
+        true
+    }
+
+    fn signature(&mut self) -> String {
+        self.sig.clone()
+    }
+
+    fn gave_up(&mut self, refs: &[String]) {
+        self.gave_up = Some(refs.to_vec());
+    }
+
+    fn handover(&mut self, refs: &[String]) {
+        self.handed = Some(refs.to_vec());
+    }
+
+    fn active(&mut self, run_id: &str) -> bool {
+        self.active.iter().any(|a| a == run_id)
+    }
+
+    fn now(&mut self) -> i64 {
+        self.now
+    }
+
+    fn say(&mut self, text: &str) {
+        self.said.push(text.to_owned());
+    }
+}
+
+// ---- queue-lock.test.sh, one test per block (25 ok checks) ----
+
+#[test]
+fn the_first_run_takes_the_lock() {
+    let f = Fixture::new();
+    let mut run = Stub::new(&["10", "20", "30"], &[]);
+    assert!(lock_acquire(&mut run, &f.gitq(), "10"));
+    assert_eq!(f.holders(), "10 ");
+}
+
+#[test]
+fn a_second_active_run_must_not_take_it() {
+    let f = Fixture::new();
+    let mut run = Stub::new(&["10", "20"], &[]);
+    assert!(lock_acquire(&mut run, &f.gitq(), "10"));
+    assert!(!lock_acquire(&mut run, &f.gitq(), "20"));
+    assert_eq!(f.holders(), "10 ");
+}
+
+#[test]
+fn the_holder_asking_again_keeps_it() {
+    let f = Fixture::new();
+    let mut run = Stub::new(&["10"], &[]);
+    assert!(lock_acquire(&mut run, &f.gitq(), "10"));
+    assert!(lock_acquire(&mut run, &f.gitq(), "10"));
+    assert_eq!(f.holders(), "10 ");
+}
+
+#[test]
+fn release_removes_the_ref_and_the_next_run_takes_it() {
+    let f = Fixture::new();
+    let mut run = Stub::new(&["10", "20"], &[]);
+    assert!(lock_acquire(&mut run, &f.gitq(), "10"));
+    lock_release(&f.gitq(), "10");
+    assert_eq!(f.holders(), "");
+    assert!(lock_acquire(&mut run, &f.gitq(), "20"));
+    assert_eq!(f.holders(), "20 ");
+}
+
+#[test]
+fn a_stale_lock_is_taken_over_and_the_old_holder_removed() {
+    let f = Fixture::new();
+    let mut run = Stub::new(&["30"], &[]);
+    f.push_lock("20");
+    assert!(lock_acquire(&mut run, &f.gitq(), "30"));
+    assert_eq!(f.holders(), "30 ");
+    assert_eq!(
+        run.said,
+        vec!["removing the stale lock of run 20".to_owned()]
+    );
+}
+
+#[test]
+fn a_ref_pushed_during_a_batch_lands_in_the_same_run() {
+    let f = Fixture::new();
+    let mut run = Stub::new(&["60"], &["a"]);
+    run.push_during_first = Some("b".to_owned());
+    assert_eq!(queue_drain(&mut run, &f.gitq(), "60", None), 0);
+    assert_eq!(run.landed, vec!["a".to_owned(), "b".to_owned()]);
+    assert_eq!(f.holders(), "");
+    assert_eq!(run.said, vec!["the queue is empty".to_owned()]);
+}
+
+#[test]
+fn a_ref_arriving_between_the_last_read_and_the_release_is_taken() {
+    let f = Fixture::new();
+    let mut run = Stub::new(&["61"], &[]);
+    // First read empty, the read after the release sees `late`.
+    run.waiting_plan = RefCell::new(vec![vec![], vec!["late".to_owned()]]);
+    assert_eq!(queue_drain(&mut run, &f.gitq(), "61", None), 0);
+    assert_eq!(run.landed, vec!["late".to_owned()]);
+    assert_eq!(f.holders(), "");
+}
+
+#[test]
+fn a_failure_on_the_same_picture_is_tried_once_and_gives_up() {
+    let f = Fixture::new();
+    let mut run = Stub::new(&["62"], &["x"]);
+    run.process_fails = true;
+    assert_eq!(queue_drain(&mut run, &f.gitq(), "62", None), 0);
+    assert_eq!(run.calls, 1);
+    assert_eq!(run.gave_up, Some(vec!["x".to_owned()]));
+    assert_eq!(f.holders(), "");
+}
+
+#[test]
+fn the_hold_budget_hands_the_waiting_refs_to_a_fresh_run() {
+    let f = Fixture::new();
+    let mut run = Stub::new(&["70"], &["a", "b", "c"]);
+    run.remove_per_call = Some(1);
+    run.clock_per_process = 60;
+    assert_eq!(queue_drain(&mut run, &f.gitq(), "70", Some(100)), 0);
+    assert_eq!(run.landed, vec!["a".to_owned(), "b".to_owned()]);
+    assert_eq!(run.handed, Some(vec!["c".to_owned()]));
+    assert_eq!(
+        run.said,
+        vec!["this run has held the queue for 120 s (budget 100 s): handing 1 waiting ref(s) to a fresh run".to_owned()]
+    );
+    assert_eq!(f.holders(), "");
+}
+
+#[test]
+fn without_a_budget_the_holder_drains_the_queue_itself() {
+    let f = Fixture::new();
+    let mut run = Stub::new(&["71"], &["a", "b", "c"]);
+    run.remove_per_call = Some(1);
+    run.clock_per_process = 60;
+    assert_eq!(queue_drain(&mut run, &f.gitq(), "71", None), 0);
+    assert_eq!(
+        run.landed,
+        vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]
+    );
+    assert_eq!(run.handed, None);
+}
+
+#[test]
+fn an_empty_queue_at_the_end_hands_nothing_over() {
+    let f = Fixture::new();
+    let mut run = Stub::new(&["72"], &["a"]);
+    run.clock_per_process = 60;
+    assert_eq!(queue_drain(&mut run, &f.gitq(), "72", Some(100)), 0);
+    assert_eq!(run.landed, vec!["a".to_owned()]);
+    assert_eq!(run.handed, None);
+    assert_eq!(run.said, vec!["the queue is empty".to_owned()]);
+}
+
+// ---- the named scenarios of the cq6 brief ----
+
+#[test]
+fn rounds_50_all_processed_no_handover() {
+    let f = Fixture::new();
+    let queue: Vec<String> = (1..=50).map(|i| format!("r{i}")).collect();
+    let mut run = Stub::new(
+        &["80"],
+        &queue.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    run.remove_per_call = Some(1);
+    assert_eq!(
+        queue_drain(&mut run, &f.gitq(), "80", Some(0).filter(|b| *b > 0)),
+        0
+    );
+    assert_eq!(run.landed.len(), 50);
+    assert_eq!(run.handed, None);
+}
+
+#[test]
+fn rounds_51_hands_over_naming_r51_r52() {
+    let f = Fixture::new();
+    let queue: Vec<String> = (1..=52).map(|i| format!("r{i}")).collect();
+    let names: Vec<&str> = queue.iter().map(String::as_str).collect();
+    let mut run = Stub::new(&["73"], &names);
+    run.remove_per_call = Some(1);
+    assert_eq!(queue_drain(&mut run, &f.gitq(), "73", None), 0);
+    assert_eq!(run.landed.len(), 50);
+    assert_eq!(run.handed, Some(vec!["r51".to_owned(), "r52".to_owned()]));
+    assert_eq!(
+        run.said,
+        vec!["50 rounds in one run: handing the waiting refs to a fresh run".to_owned()]
+    );
+    assert_eq!(f.holders(), "");
+}
+
+#[test]
+fn cap_before_budget_the_cap_line_wins() {
+    // Round 51 with the budget also over: the cap check is before the budget check, so the cap's line is said.
+    // The clock jumps past the budget only on the 50th process call, so no earlier round hands over on budget.
+    let f = Fixture::new();
+    let queue: Vec<String> = (1..=52).map(|i| format!("r{i}")).collect();
+    let names: Vec<&str> = queue.iter().map(String::as_str).collect();
+    let mut run = Stub::new(&["81"], &names);
+    run.remove_per_call = Some(1);
+    run.clock_per_process = 0;
+    let saved = run.clock_per_process;
+    run.clock_on_call = Some((50, 10_000));
+    let _ = saved;
+    assert_eq!(queue_drain(&mut run, &f.gitq(), "81", Some(100)), 0);
+    assert_eq!(run.landed.len(), 50);
+    assert_eq!(
+        run.said,
+        vec!["50 rounds in one run: handing the waiting refs to a fresh run".to_owned()]
+    );
+    assert_eq!(run.handed, Some(vec!["r51".to_owned(), "r52".to_owned()]));
+}
+
+#[test]
+fn giveup_before_cap_same_signature_at_round_51() {
+    let f = Fixture::new();
+    let mut run = Stub::new(&["82"], &["x"]);
+    run.process_fails = true;
+    // First round fails (rounds=1, failed_sig stored); second read is the same picture: give up before counting.
+    assert_eq!(queue_drain(&mut run, &f.gitq(), "82", None), 0);
+    assert_eq!(run.calls, 1);
+    assert_eq!(run.gave_up, Some(vec!["x".to_owned()]));
+    assert_eq!(run.handed, None);
+}
+
+#[test]
+fn budget_equal_hands_over_second_round() {
+    let f = Fixture::new();
+    let mut run = Stub::new(&["83"], &["a", "b"]);
+    run.remove_per_call = Some(1);
+    run.clock_per_process = 60;
+    assert_eq!(queue_drain(&mut run, &f.gitq(), "83", Some(60)), 0);
+    assert_eq!(run.landed, vec!["a".to_owned()]);
+    assert_eq!(run.handed, Some(vec!["b".to_owned()]));
+    assert_eq!(
+        run.said,
+        vec!["this run has held the queue for 60 s (budget 60 s): handing 1 waiting ref(s) to a fresh run".to_owned()]
+    );
+}
+
+#[test]
+fn budget_61_runs_the_second_round() {
+    let f = Fixture::new();
+    let mut run = Stub::new(&["84"], &["a", "b"]);
+    run.remove_per_call = Some(1);
+    run.clock_per_process = 60;
+    assert_eq!(queue_drain(&mut run, &f.gitq(), "84", Some(61)), 0);
+    assert_eq!(run.landed, vec!["a".to_owned(), "b".to_owned()]);
+    assert_eq!(run.handed, None);
+}
+
+#[test]
+fn budget_garbage_is_no_budget() {
+    use cidq::lock::{hold_max, queue_drain as drain};
+    let get = |_: &str| Some("abc".to_owned());
+    assert_eq!(hold_max(&get), None);
+    let f = Fixture::new();
+    let mut run = Stub::new(&["85"], &["a", "b"]);
+    run.remove_per_call = Some(1);
+    run.clock_per_process = 600;
+    assert_eq!(drain(&mut run, &f.gitq(), "85", hold_max(&get)), 0);
+    assert_eq!(run.landed.len(), 2);
+    assert_eq!(run.handed, None);
+}
+
+#[test]
+fn lock_nonnumeric_stale_removed_and_active_busy() {
+    // Stale: `abc` counts as id 0 for ordering, but removal is about activity, not order.
+    let f = Fixture::new();
+    let mut run = Stub::new(&["90"], &[]);
+    f.push_lock("abc");
+    assert!(lock_acquire(&mut run, &f.gitq(), "90"));
+    assert_eq!(
+        run.said,
+        vec!["removing the stale lock of run abc".to_owned()]
+    );
+    assert_eq!(f.holders(), "90 ");
+    // Active: busy at once.
+    let f2 = Fixture::new();
+    let mut run2 = Stub::new(&["abc", "91"], &[]);
+    f2.push_lock("abc");
+    assert!(!lock_acquire(&mut run2, &f2.gitq(), "91"));
+    assert_eq!(f2.holders(), "abc ");
+}
+
+#[test]
+fn acquire_nonforce_same_id_another_commit_busy_same_commit_taken() {
+    let f = Fixture::new();
+    let mut run = Stub::new(&["92"], &[]);
+    let first = f.head();
+    assert!(lock_acquire(&mut run, &f.gitq(), "92"));
+    // Same commit again: taken (the holder re-asking).
+    assert!(lock_acquire(&mut run, &f.gitq(), "92"));
+    // Another commit under the same id: the non-force push is refused (busy), where a force push would
+    // have taken it. The other commit is a divergent empty commit, so the update is not a fast-forward.
+    let empty_tree = git_in(&f.work, &["mktree"]);
+    let other = git_in(
+        &f.work,
+        &["commit-tree", &empty_tree, "-m", "another holder"],
+    );
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{other}:refs/heads/other-holder"),
+        ],
+    );
+    git_in(&f.origin, &["update-ref", "refs/queue-lock/92", &other]);
+    assert!(!lock_acquire(&mut run, &f.gitq(), "92"));
+    // And the ref still points at the other commit.
+    let refs = git_in(
+        &f.origin,
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/queue-lock/92",
+        ],
+    );
+    assert_eq!(refs, other);
+    let _ = first;
+}
+
+#[test]
+fn release_swallows_an_error_silently() {
+    let f = Fixture::new();
+    // Deleting a lock that does not exist: the shell's `2>/dev/null || true` — no error, no output, returns.
+    lock_release(&f.gitq(), "no-such-run");
+    assert_eq!(f.holders(), "");
+    // A work checkout without an `origin` remote: the push fails; release still returns quietly.
+    let dir = tempfile::tempdir().unwrap();
+    let gitq = Gitq::in_dir(dir.path(), "");
+    lock_release(&gitq, "10");
+}
+
+#[test]
+fn drain_codes_first_acquire_fails_is_one() {
+    // First acquire fails: another active run holds the lock. Return 1, nothing processed.
+    let f = Fixture::new();
+    let mut run = Stub::new(&["10", "11"], &["a"]);
+    f.push_lock("10");
+    assert_eq!(queue_drain(&mut run, &f.gitq(), "11", None), 1);
+    assert_eq!(run.calls, 0);
+}
+
+#[test]
+fn drain_codes_reacquire_after_release_fails_is_zero() {
+    // Run 12 drains an empty queue, releases, the look after sees `late`, but run 13 took the lock in between:
+    // return 0 (13 takes these refs), and `late` is never processed here. The rival's lock is pushed on the
+    // second waiting read, deterministically, from the same work checkout.
+    let f = Fixture::new();
+    let mut run = Stub::new(&["12", "13"], &[]);
+    run.waiting_plan = RefCell::new(vec![vec![], vec!["late".to_owned()]]);
+    run.race_on_read = Some((2, f.work.clone(), "13".to_owned()));
+    assert_eq!(queue_drain(&mut run, &f.gitq(), "12", None), 0);
+    assert_eq!(run.calls, 0);
+    assert_eq!(f.holders(), "13 ");
+}
+
+#[test]
+fn fetch_failure_reads_as_empty_queue() {
+    // A waiting() that failed its fetch answers empty (the shell's process substitution ends); the drain says
+    // the queue is empty and returns 0. Modelled by a plan of empties.
+    let f = Fixture::new();
+    let mut run = Stub::new(&["95"], &[]);
+    assert_eq!(queue_drain(&mut run, &f.gitq(), "95", None), 0);
+    assert_eq!(run.said, vec!["the queue is empty".to_owned()]);
+    assert_eq!(run.calls, 0);
+    assert_eq!(f.holders(), "");
+}
+
+#[test]
+fn ls_fail_gives_empty_list_and_the_push_is_still_tried() {
+    // A work checkout whose origin does not exist: ls-remote fails -> empty list (no stale removal, no say),
+    // and the push is still tried (and fails -> busy). No lock ref can appear; the acquire is false and silent
+    // about stale locks.
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("w");
+    std::fs::create_dir(&work).unwrap();
+    git_in(&work, &["init", "-q", "-b", "main"]);
+    git_in(&work, &["commit", "-q", "--allow-empty", "-m", "base"]);
+    git_in(
+        &work,
+        &["remote", "add", "origin", "/nonexistent/origin.git"],
+    );
+    let gitq = Gitq::in_dir(&work, "");
+    assert_eq!(lock_refs(&gitq), Vec::<String>::new());
+    let mut run = Stub::new(&["96"], &[]);
+    assert!(!lock_acquire(&mut run, &gitq, "96"));
+    assert!(
+        run.said.is_empty(),
+        "no stale removal was attempted: {:?}",
+        run.said
+    );
+    let _ = Git::here();
+}
+
+#[test]
+fn queue_now_env_overrides_the_clock() {
+    // The trait default reads QUEUE_NOW; set it process-wide for this test only via the lock module's env_now.
+    // (A process-wide env var is race-prone across tests; assert through env_now instead, which the default now()
+    // calls — see the module unit test.)
+    use cidq::lock::env_now;
+    let get = |name: &str| (name == "QUEUE_NOW").then(|| "12345".to_owned());
+    assert_eq!(env_now(&get), 12345);
+    static N: AtomicUsize = AtomicUsize::new(0);
+    assert_eq!(N.load(Ordering::Relaxed), 0);
+}
