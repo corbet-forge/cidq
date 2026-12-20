@@ -61,5 +61,11 @@ fn the_fakeforge_program_writes_its_port_and_serves() {
     stream.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     let logged = std::fs::read_to_string(dir.path().join("child_log")).unwrap();
-    assert_eq!(logged, format!("GET {target}\ttoken t\n"));
+    // the log line carries an epoch-ms stamp prefix (additive, for the break-glass proof)
+    let unstamped = logged
+        .lines()
+        .map(|l| l.split_once(' ').map(|(_, r)| r).unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(format!("{unstamped}\n"), format!("GET {target}\ttoken t\n"));
 }

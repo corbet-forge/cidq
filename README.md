@@ -16,7 +16,8 @@ This letter holds the packages of the queue, each in a directory of one Cargo wo
 
 | Package | Kind | What |
 |---|---|---|
-| `cidq` | library and binary | `cidq land <sha40>` and `cidq land-remote <sha40>` |
+| `cidq` | library and binary | `cidq land <sha40>`, `cidq land-remote <sha40>` |
+| `cidqglass` | library and binary | `queue-break-glass` (the one manual path to main; its own program, depending on neither `cidq` nor `cidf`) |
 
 ## `cidq land <sha40>`
 
@@ -83,9 +84,57 @@ shell a failing fetch ends the process substitution, so the list read is EMPTY a
 `the queue is empty`. The Rust [`Run::waiting`](cidq/src/lock.rs) keeps that: a failed fetch reads as an empty
 queue.
 
+## `queue-break-glass [--forge URL] [--repo OWNER/NAME] [--user NAME] [--token-sops FILE] [--log FILE] [--config FILE] -- COMMAND...`
+
+The one manual path to main when the queue cannot be used, as its own program (`cidqglass`, one binary
+`queue-break-glass`, depending on neither `cidq` nor `cidf`, so a broken queue cannot stop the emergency
+path). It reads the branch protection of `main`, adds the user to its push whitelist, runs the command with
+`QUEUE_BREAK_GLASS` set to its own pid, and restores the exact previous list on every path out — success,
+failure, a command that cannot be started, a TERM/HUP to the wrapper (main closes at once and the child
+keeps running, as the shell script), and even a panic in this program itself (a drop guard restores the
+whitelist; the release profile keeps `panic = "unwind"` for it). One line is logged before main is opened.
+
+No environment variable is required. Each setting is read from the flag, then the environment variable,
+then a declared JSON file (`--config FILE`, default `$XDG_CONFIG_HOME/queue-break-glass.json` or
+`~/.config/queue-break-glass.json`, keys `forge`, `repo`, `user`, `token_sops`, `log`; absent is fine,
+unreadable or invalid is exit 2), then derivation or a built-in default. The token file and the log have
+no built-in default: a host declares them (flag, variable or declared file), and a missing one is exit 2
+with one line naming the flag and the key, before the forge is asked anything, so a misconfigured host
+never leaves main open.
+
+An example declared file (placeholder paths; write your own):
+
+```json
+{
+  "token_sops": "/path/to/token.sops.yml",
+  "log": "/path/to/break-glass.log"
+}
+```
+
+| Setting | Flag | Variable | Default / derivation / where it comes from |
+|---|---|---|---|
+| forge | `--forge` | `QUEUE_FORGE` | `https://forge.corbet.ch` (the forge default the code already carries) |
+| repo | `--repo` | `QUEUE_BREAK_REPO` | derived from `git remote get-url origin` (https, `ssh://` and scp forms; last two path parts, `.git` removed); nothing derivable is exit 2 naming `--repo` |
+| user | `--user` | `QUEUE_BREAK_USER` | the token's own login, `GET /api/v1/user`; a failure is exit 1 before anything is opened |
+| token file | `--token-sops` | `QUEUE_BREAK_TOKEN_SOPS` | no default: only the flag, the variable or the `token_sops` key of the declared file; none of them is exit 2 naming `--token-sops` and `token_sops`. The token is `sops --decrypt --extract '["api_token"]' <file>` run as a process, never on a command line |
+| config file | `--config` | — | (see above) |
+| log | `--log` | `QUEUE_BREAK_LOG` | no default: only the flag, the variable or the `log` key of the declared file; none of them is exit 2 naming `--log` and `log` |
+
+`$HOME` unset (a clean environment) is taken from the passwd entry. The command's exit code is the program's
+(`128+n` when it died of signal n); usage, an unreadable declared file and a missing token file or log path are exit 2; a missing option value
+is exit 1. A consumer's pre-push hook lets a push to main pass when `QUEUE_BREAK_GLASS` names a live process
+whose command line contains `queue-break-glass` — the installed file name, kept unchanged, so the hook needs
+no change.
+
+A failed **closing** request is loud: the program prints that main is STILL OPEN for the user on the
+repository, names the previous whitelist as JSON to set back, and exits 3 whatever the command did. The
+manual closing request is a `PATCH` of `/api/v1/repos/<repo>/branch_protections/main` with
+`{"push_whitelist_usernames": <previous list>}` and the same token. SIGKILL cannot be caught: if the program
+is killed that way, main stays open and the same manual request closes it.
+
 ## Differences from the shell scripts this replaces
 
-The proof shows every other line, request and exit code equal. These differ on purpose, each with a scenario in `proof/run.sh`:
+The proof shows every other line, request and exit code equal. These differ on purpose, each with a scenario in the proof:
 
 | Input | Shell script | `cidq` |
 |---|---|---|
@@ -97,6 +146,17 @@ The proof shows every other line, request and exit code equal. These differ on p
 | a run the forge lists for another commit | counted | ignored |
 | the credential header | `Authorization: token <value>` | `Authorization: Bearer <value>` (the forge takes both) |
 | the unit stopped (TERM, INT, HUP) | the scratch directory removed by the shell's exit trap | the same, by a signal handler; exit 128 plus the signal |
+| `queue-break-glass` stopped by TERM or HUP to its pid alone | the whitelist restored at once, the child left running, exit 143 / 129 | the same: main closes at once and the child keeps running (`term-wrapper`, `hup-wrapper`) |
+| `queue-break-glass` stopped by INT to its pid alone | nothing happens until the child ends, then the close, exit is the child's | the same (`int-wrapper`) |
+| `queue-break-glass` stopped by INT or TERM to its whole group | the child dies too, close at once, killed by the signal (group INT exited 0 in the shell) | the same, except group INT exits 130 after the restore (`int-group`, `term-group`) |
+| TERM to the command alone | close at once, exit 143 | the same (`child-term`) |
+| a failed closing request | only curl's error line, no `closed` line, main left open, curl's 22 replaces the command's code | a `main is STILL OPEN \u2026` line naming the previous list as JSON, exit 3 whatever the command did (`stillopen_close_fails_command_7`, `stillopen_close_fails_command_0`) |
+| a failed opening request | closes anyway, ends 22 | closes anyway, ends 1 (`open-refused_exits_1`) |
+| repo and user | baked-in defaults in the script | derived (`cleanenv`); one extra read, `GET /api/v1/user`, in the request sequence |
+| the log file | a path fixed in the script | declared, never defaulted: `--log`, `QUEUE_BREAK_LOG` or the declared file's `log`; missing is exit 2 before the forge |
+| the token | read from a fixed secrets file by `sops` | read through the declared token file (`--token-sops`, `QUEUE_BREAK_TOKEN_SOPS` or the declared file; no built-in default); never in the child's environment |
+| a command that cannot be started | bash's line naming the script and its line | `queue-break-glass: <name>: command not found` (127) or `Is a directory` / `Permission denied` (126) |
+| a `--repo`/`--user` without a value | exit 1, bash's unbound-variable line naming the script | exit 1, `queue-break-glass: $2: unbound variable` |
 
 ## Proof
 
@@ -104,6 +164,11 @@ The proof shows every other line, request and exit code equal. These differ on p
 forge (`cidq-fakeforge`, built with `--features testing`) and a local bare repository, and compares standard output, standard
 error, the exit code, every request the forge received, the refs of the repository afterwards and the objects the fetch offered.
 The header of the script lists what is compared and what is not, with the reason.
+
+`proof/breakglass.sh` does the same for `queue-break-glass` (41 scenarios, including `cleanenv`, `stillopen`, the
+signal set, `hook-compat` and the `bgq` queue-down set): standard output, the exit code, every request the forge received
+(method, path, credential and, for a whitelist patch, the body), the log line, and, for the signals, the request log's own
+timestamps. The differences on purpose are the rows of the table above, each with a named scenario.
 
 CI is declared once, in `.ci/ccid.toml`.
 

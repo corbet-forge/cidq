@@ -14,9 +14,16 @@
 //! | `runs` | an object from a commit id to the list of run objects the listing of that commit answers |
 //! | `runs_status` | when set, every listing of runs answers this status with the body of `runs_body` (default empty) |
 //! | `runs_body` | the raw body for `runs_status` |
+//! | `protection` | the branch protection rule the single-rule endpoints answer (`GET` returns it, `PATCH` answers 200) |
+//! | `protection_status` | when set, the `GET` of the protection answers this status with the body of `protection_body` |
+//! | `protection_body` | the raw body for `protection_status` |
+//! | `patch_status` | when set, every `PATCH` answers this status (default 200) |
+//! | `patch_fail_after` | when set, the first `patch_fail_after` `PATCH`es answer 200 and later ones answer `patch_status` (so an open can succeed and the close fail) |
 //!
 //! A listing honours `page` and `limit` when it is sent: page N holds runs (N-1)*`limit` up to N*`limit`; without
-//! `page` the whole table answers, as a Forgejo 17 does. Every other path answers 404. The server listens on a free port of
+//! `page` the whole table answers, as a Forgejo 17 does. The single-rule protection endpoints answer from
+//! `protection` (`GET /repos/<o>/<n>/branch_protections/<rule>`), and a `PATCH` to one logs three more lines: the
+//! body between a line with only `BODY` and a line with only `END`. Every other path answers 404. The server listens on a free port of
 //! 127.0.0.1, writes the port to PORTFILE and runs until it is killed. One line is logged per request:
 //! `METHOD PATH?QUERY` and, after a tab, the value of the `Authorization` header.
 use serde_json::{json, Value};
@@ -39,6 +46,9 @@ fn main() {
         let _ = serve(stream, &script, log);
     }
 }
+
+/// How many `PATCH` requests the forge has answered so far (for `patch_fail_after`).
+static PATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn serve(stream: TcpStream, script: &Value, log: &str) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -66,8 +76,18 @@ fn serve(stream: TcpStream, script: &Value, log: &str) -> std::io::Result<()> {
     let mut parts = start.split_whitespace();
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let mut file = OpenOptions::new().create(true).append(true).open(log)?;
-    writeln!(file, "{method} {target}\t{auth}")?;
-    let (status, text) = answer(script, method, target, &auth);
+    let stamp = stamp_prefix(script);
+    writeln!(file, "{stamp}{method} {target}\t{auth}")?;
+    // A PATCH to a protection rule logs its body between markers, so a proof can compare it byte for byte.
+    if method == "PATCH" && is_protection_path(target) {
+        writeln!(file, "BODY")?;
+        file.write_all(&body)?;
+        if !body.ends_with(b"\n") {
+            writeln!(file)?;
+        }
+        writeln!(file, "END")?;
+    }
+    let (status, text) = answer(script, method, target, &auth, &body);
     let mut out = stream;
     write!(
         out,
@@ -77,7 +97,36 @@ fn serve(stream: TcpStream, script: &Value, log: &str) -> std::io::Result<()> {
     out.flush()
 }
 
-fn answer(script: &Value, method: &str, target: &str, auth: &str) -> (&'static str, String) {
+/// The timestamp prefix for one log line: `<epoch-ms> `, or empty when the script sets `stamp: false`.
+fn stamp_prefix(script: &Value) -> String {
+    if script.get("stamp").and_then(Value::as_bool) == Some(false) {
+        return String::new();
+    }
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("{ms} ")
+}
+
+/// Whether `target` names one protection rule: `/repos/<o>/<n>/branch_protections/<rule>`.
+fn is_protection_path(target: &str) -> bool {
+    let (path, _) = target.split_once('?').unwrap_or((target, ""));
+    let segments: Vec<&str> = path.split('/').collect();
+    segments.len() == 8
+        && segments[0].is_empty()
+        && segments[3] == "repos"
+        && segments[6] == "branch_protections"
+        && !segments[7].is_empty()
+}
+
+fn answer(
+    script: &Value,
+    method: &str,
+    target: &str,
+    auth: &str,
+    _request_body: &[u8],
+) -> (&'static str, String) {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if let Some(token) = script.get("token").and_then(Value::as_str) {
         if auth != format!("token {token}") && auth != format!("Bearer {token}") {
@@ -86,6 +135,19 @@ fn answer(script: &Value, method: &str, target: &str, auth: &str) -> (&'static s
                 json!({"message": "token is required"}).to_string(),
             );
         }
+    }
+    // The queue-down set: every actions path fails (additive, for the break-glass proof).
+    if script.get("actions_down").and_then(Value::as_bool) == Some(true)
+        && path.contains("/actions/")
+    {
+        return ("500 Internal Server Error", "queue down".to_owned());
+    }
+    if method == "GET" && path.ends_with("/api/v1/user") {
+        if let Some(status) = script.get("user_status").and_then(Value::as_u64) {
+            return (reason(status), "boom".to_owned());
+        }
+        let login = script.get("user").and_then(Value::as_str).unwrap_or("bob");
+        return ("200 OK", json!({"login": login}).to_string());
     }
     if method == "GET" && path.ends_with("/actions/runs") {
         if let Some(status) = script.get("runs_status").and_then(Value::as_u64) {
@@ -120,6 +182,49 @@ fn answer(script: &Value, method: &str, target: &str, auth: &str) -> (&'static s
             "200 OK",
             json!({"total_count": all.len(), "workflow_runs": shown}).to_string(),
         );
+    }
+    if is_protection_path(target) {
+        if method == "GET" {
+            if let Some(status) = script.get("protection_status").and_then(Value::as_u64) {
+                let body = script
+                    .get("protection_body")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                return (reason(status), body.to_owned());
+            }
+            let rule = script.get("protection").cloned().unwrap_or_else(|| {
+                json!({"branch_name": "main", "rule_name": "main", "push_whitelist_usernames": []})
+            });
+            return ("200 OK", rule.to_string());
+        }
+        if method == "PATCH" {
+            let n = PATCHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if script.get("patch_fail_first").and_then(Value::as_bool) == Some(true) && n == 1 {
+                let status = script
+                    .get("patch_status")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(500);
+                return (reason(status), "boom".to_owned());
+            }
+            if let Some(after) = script.get("patch_fail_after").and_then(Value::as_u64) {
+                if n > after {
+                    let status = script
+                        .get("patch_status")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(500);
+                    return (reason(status), "boom".to_owned());
+                }
+            }
+            if let Some(status) = script.get("patch_status").and_then(Value::as_u64) {
+                // `patch_fail_after` was handled above: with it, the early PATCHes succeed.
+                if script.get("patch_fail_after").is_none()
+                    && script.get("patch_fail_first").is_none()
+                {
+                    return (reason(status), "boom".to_owned());
+                }
+            }
+            return ("200 OK", "{}".to_owned());
+        }
     }
     ("404 Not Found", json!({"message": "not found"}).to_string())
 }
@@ -163,10 +268,13 @@ mod tests {
         let script = json!({"token": "s3cret"});
         let path = "/api/v1/repos/o/r/actions/runs";
         for auth in ["", "s3cret", "token wrong", "Bearer wrong"] {
-            assert_eq!(answer(&script, "GET", path, auth).0, "401 Unauthorized");
+            assert_eq!(
+                answer(&script, "GET", path, auth, b"").0,
+                "401 Unauthorized"
+            );
         }
         for auth in ["token s3cret", "Bearer s3cret"] {
-            assert_eq!(answer(&script, "GET", path, auth).0, "200 OK");
+            assert_eq!(answer(&script, "GET", path, auth, b"").0, "200 OK");
         }
     }
 
@@ -174,18 +282,18 @@ mod tests {
     fn only_a_get_to_an_actions_runs_path_is_a_listing() {
         let (sha, script) = listing_script();
         let target = format!("/api/v1/repos/o/r/actions/runs?head_sha={sha}");
-        let (status, body) = answer(&script, "GET", &target, "");
+        let (status, body) = answer(&script, "GET", &target, "", b"");
         assert_eq!(status, "200 OK");
         let listing: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(listing["total_count"], 5);
         assert_eq!(ids(&listing), [1, 2, 3, 4, 5]);
-        assert_eq!(answer(&script, "POST", &target, "").0, "404 Not Found");
+        assert_eq!(answer(&script, "POST", &target, "", b"").0, "404 Not Found");
         assert_eq!(
-            answer(&script, "GET", "/api/v1/repos/o/r/issues", "").0,
+            answer(&script, "GET", "/api/v1/repos/o/r/issues", "", b"").0,
             "404 Not Found"
         );
         assert_eq!(
-            answer(&script, "GET", "/api/v1/repos/o/r/actions/runsx", "").0,
+            answer(&script, "GET", "/api/v1/repos/o/r/actions/runsx", "", b"").0,
             "404 Not Found"
         );
     }
@@ -196,7 +304,7 @@ mod tests {
         let page = |page: usize, limit: usize| {
             let target =
                 format!("/api/v1/repos/o/r/actions/runs?head_sha={sha}&page={page}&limit={limit}");
-            let (status, body) = answer(&script, "GET", &target, "");
+            let (status, body) = answer(&script, "GET", &target, "", b"");
             assert_eq!(status, "200 OK");
             let listing: Value = serde_json::from_str(&body).unwrap();
             assert_eq!(listing["total_count"], 5);
@@ -207,10 +315,86 @@ mod tests {
         assert_eq!(page(2, 2), [3, 4]);
         assert_eq!(page(3, 2), [5]);
         let target = format!("/api/v1/repos/o/r/actions/runs?head_sha={sha}&limit=2");
-        let (status, body) = answer(&script, "GET", &target, "");
+        let (status, body) = answer(&script, "GET", &target, "", b"");
         assert_eq!(status, "200 OK");
         let listing: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(ids(&listing), [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_protection_rule_is_read_and_a_patch_logs_its_body() {
+        PATCHES.store(0, std::sync::atomic::Ordering::SeqCst);
+        let script = json!({
+            "token": "tok",
+            "protection": {"rule_name": "main", "push_whitelist_usernames": ["ann"]},
+            "patch_fail_after": 1,
+            "patch_status": 500
+        });
+        let get_path = "/api/v1/repos/O/N/branch_protections/main";
+        let (status, body) = answer(&script, "GET", get_path, "token tok", b"");
+        assert_eq!(status, "200 OK");
+        let rule: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(rule["push_whitelist_usernames"], json!(["ann"]));
+        // the list endpoint is not the single rule
+        assert_eq!(
+            answer(
+                &script,
+                "GET",
+                "/api/v1/repos/O/N/branch_protections",
+                "token tok",
+                b""
+            )
+            .0,
+            "404 Not Found"
+        );
+        // the first PATCH succeeds, the second fails (patch_fail_after)
+        assert_eq!(
+            answer(&script, "PATCH", get_path, "token tok", b"{}").0,
+            "200 OK"
+        );
+        assert_eq!(
+            answer(&script, "PATCH", get_path, "token tok", b"{}").0,
+            "500 Internal Server Error"
+        );
+        // a PATCH that arrives with a failing status from the start
+        let failing = json!({"patch_status": 500});
+        assert_eq!(
+            answer(&failing, "PATCH", get_path, "", b"{}").0,
+            "500 Internal Server Error"
+        );
+        // a failing GET carries its status and body
+        let bad_get = json!({"protection_status": 500, "protection_body": "boom"});
+        assert_eq!(
+            answer(&bad_get, "GET", get_path, "", b""),
+            ("500 Internal Server Error", "boom".to_owned())
+        );
+        // the path test itself
+        assert!(is_protection_path(
+            "/api/v1/repos/O/N/branch_protections/main"
+        ));
+        assert!(!is_protection_path("/api/v1/repos/O/N/branch_protections"));
+        assert!(!is_protection_path(
+            "/api/v1/repos/O/N/branch_protections/main/extra"
+        ));
+    }
+
+    #[test]
+    fn serve_logs_a_patch_body_between_markers() {
+        let script = json!({"token": "tok", "protection": {"push_whitelist_usernames": []}});
+        let body = "{\n  \"push_whitelist_usernames\": [\n    \"ann\"\n  ]\n}";
+        let request = format!(
+            "PATCH /api/v1/repos/O/N/branch_protections/main HTTP/1.1\r\nHost: forge\r\nAuthorization: token tok\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (response, logged) = round_trip(&script, &request);
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(
+            logged.contains(&format!(
+                "PATCH /api/v1/repos/O/N/branch_protections/main\ttoken tok\nBODY\n{body}\nEND\n"
+            )),
+            "{logged}"
+        );
     }
 
     #[test]
@@ -256,7 +440,16 @@ mod tests {
         let request =
             format!("GET {target} HTTP/1.1\r\nHost: forge\r\nAuthorization: token s3cret\r\n\r\n");
         let (response, logged) = round_trip(&script, &request);
-        assert_eq!(logged, format!("GET {target}\ttoken s3cret\n"));
+        // the log line is `<epoch-ms> METHOD TARGET\tcredential`
+        let unstamped: String = logged
+            .lines()
+            .map(|l| l.split_once(' ').map(|(_, rest)| rest).unwrap_or(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            format!("{unstamped}\n"),
+            format!("GET {target}\ttoken s3cret\n")
+        );
         assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
         assert!(response.contains("Content-Type: application/json;charset=utf-8\r\n"));
         assert!(response.contains("Connection: close\r\n"));

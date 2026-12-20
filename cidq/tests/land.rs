@@ -209,12 +209,18 @@ impl Forge {
         format!("http://127.0.0.1:{}", self.port)
     }
 
-    /// The requests the forge received, one `METHOD target<TAB>credential` line each.
+    /// The requests the forge received, one `METHOD target<TAB>credential` line each
+    /// (the log's `<epoch-ms> ` stamp prefix, an additive of the break-glass proof, is stripped).
     fn requests(&self) -> Vec<String> {
         std::fs::read_to_string(self.dir.join("child_log"))
             .unwrap_or_default()
             .lines()
-            .map(str::to_owned)
+            .map(|l| match l.split_once(' ') {
+                Some((h, r)) if !h.is_empty() && h.chars().all(|c| c.is_ascii_digit()) => {
+                    r.to_owned()
+                }
+                _ => l.to_owned(),
+            })
             .collect()
     }
 }
