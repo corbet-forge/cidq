@@ -1,6 +1,6 @@
 use std::process::{Command, Output};
 
-const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40>";
+const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40> | cidq waiting";
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cidq"))
@@ -96,4 +96,20 @@ fn a_valid_commit_reaches_each_subcommand() {
         assert_eq!(stdout(&out), "", "{subcommand}");
         assert_eq!(stderr(&out), line, "{subcommand}");
     }
+}
+
+#[test]
+fn waiting_with_an_extra_argument_is_usage_and_exits_two() {
+    let out = run(&["waiting", "extra"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(stderr(&out), format!("{USAGE}\n"));
+}
+
+#[test]
+fn waiting_reaches_the_subcommand_and_requires_queue_forge() {
+    let out = run(&["waiting"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(stderr(&out), "queue-wait: missing QUEUE_FORGE\n");
 }

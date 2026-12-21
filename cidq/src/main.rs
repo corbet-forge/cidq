@@ -1,8 +1,8 @@
-//! `cidq`: the landing queue. `cidq land <sha40>` and `cidq land-remote <sha40>`; see the README.
+//! `cidq`: the landing queue. `cidq land <sha40>`, `cidq land-remote <sha40>` and `cidq waiting`; see the README.
 use cidq::land;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40>";
+const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40> | cidq waiting";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -11,6 +11,11 @@ fn main() -> ExitCode {
         Some("land") if args.len() <= 2 => land::land(args.get(1).map(String::as_str), &env),
         Some("land-remote") if args.len() <= 2 => {
             land::land_remote(args.get(1).map(String::as_str), &env)
+        }
+        Some("waiting") if args.len() == 1 => {
+            let mut stdout = std::io::stdout().lock();
+            let mut stderr = std::io::stderr().lock();
+            cidqt::waiting::run(&env, &mut stdout, &mut stderr)
         }
         Some("--version" | "-V") => {
             println!("cidq {}", env!("CARGO_PKG_VERSION"));

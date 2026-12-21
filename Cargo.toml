@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["cidq", "cfrgq", "cidqglass"]
+members = ["cidq", "cfrgq", "cidqglass", "cidqt"]
 
 [workspace.package]
 edition = "2021"
