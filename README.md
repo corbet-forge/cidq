@@ -140,6 +140,8 @@ Every candidate is handed over, set aside, or logged in the state directory's `o
 
 On success the verdicts (`LAND …-samelines-…` lines, one per replayed commit) are appended to `QUEUE_QBATCH_VERDICTS_FILE` (committing that file stays the caller's step), the entry is pushed with `sh -c '<QUEUE_QBATCH_PUSH_CMD> "$1" "$2"' -- <tag> <tip>` in the work checkout, `refs` records `tag<TAB>tip<TAB>rc<TAB>names…`, and only `rc = 0` appends `name<TAB>tag` lines to `sent`.
 
+It needs git 2.45 or newer (`cherry-pick --empty=drop`).
+
 The check is `sh -c '<QUEUE_QBATCH_CHECK_CMD> "$1" "$2"' -- <work checkout> <tip>`, run in the work checkout with the entry checked out; exit `0` passes, and its output is kept in `<state>/check.<tag>.log`. Make it run what the queue's CI runs on the entry, as far as it can run here; a repository with generated files should include `cidq regen --check`.
 
 `--settle` takes in the queue's verdicts on a round that was handed over: an entry is landed when its tip is on `origin/main`, rejected when `queue-rejected/<lane>/<tag>` names it, waiting when `queue/<lane>/<tag>` does. While one waits nothing changes (exit `3`). Otherwise the chains of entries that did not land leave `sent`, a rejected entry counts against its chains, and the round is settled once.

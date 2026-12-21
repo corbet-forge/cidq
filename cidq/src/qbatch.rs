@@ -947,22 +947,37 @@ fn sh_two(
     command
 }
 
-/// Take `merge=union` out of the work checkout's own attributes, where an earlier version of
-/// this program wrote it: it lines two appended blocks up and loses lines.
-fn drop_union(git: &Git) {
+/// Keep `merge=union` away from the list files: it lines two appended blocks up and loses
+/// lines. The work checkout's own attributes lose what an earlier version of this program
+/// wrote there, and take back the merge of each list file from the repository's attributes,
+/// which they overrule.
+fn drop_union(git: &Git, hot: &[String]) {
     let (code, dir) = git.capture(&["rev-parse", "--absolute-git-dir"]);
     if code != 0 {
         return;
     }
     let path = Path::new(dir.trim()).join("info/attributes");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return;
-    };
-    let kept: String = text
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let ours: Vec<String> = hot
+        .iter()
+        .map(|suffix| {
+            let any = if suffix.contains('/') { "**/" } else { "*" };
+            format!("{any}{suffix} !merge")
+        })
+        .collect();
+    let mut kept: String = text
         .lines()
         .filter(|l| !l.split_whitespace().any(|a| a == "merge=union"))
+        .filter(|l| !ours.iter().any(|o| o == l))
         .map(|l| format!("{l}\n"))
         .collect();
+    for line in &ours {
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let _ = std::fs::write(&path, kept);
 }
 
@@ -1007,7 +1022,7 @@ fn prepare_work(
     if retry(retries, || git.run_quiet(&["fetch", "-q", "origin"])) != 0 {
         return Err(format!("cannot fetch in {}", work.display()));
     }
-    drop_union(&git);
+    drop_union(&git, &cfg.hot_suffixes);
     let (code, main) = git.capture(&["rev-parse", "origin/main"]);
     let main = main.trim().to_owned();
     if code != 0 || main.is_empty() {

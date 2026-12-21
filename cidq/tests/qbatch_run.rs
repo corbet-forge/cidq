@@ -846,8 +846,44 @@ fn appends_to_a_list_file_keep_every_line_without_union() {
     );
     assert_eq!(
         r.read(&r.work.join(".git/info/attributes")),
-        "*.bin binary\n"
+        "*.bin binary\n*release-permit.toml !merge\n*forge-state.json !merge\n"
     );
+}
+
+/// Cause 2 again: the repository itself may declare `union` for its list file; the replay
+/// still takes the reviewed blocks whole.
+#[test]
+fn a_union_attribute_of_the_repository_does_not_reach_list_files() {
+    let r = Round::new();
+    let union = format!("{HOT_TOML} merge=union\n");
+    move_main(&r, "seed", &[(HOT_TOML, LIST), (".gitattributes", &union)]);
+    let b = r.chain("chain-b", &[(HOT_TOML, &format!("{LIST}{}", stanza("b")))]);
+    let c = r.chain("chain-c", &[(HOT_TOML, &format!("{LIST}{}", stanza("c")))]);
+    r.summary(&[
+        ("chain-b".to_owned(), b, "alice"),
+        ("chain-c".to_owned(), c, "bob"),
+    ]);
+    assert_eq!(r.round("r1"), 0);
+    assert_eq!(r.names("sent"), vec!["chain-b", "chain-c"]);
+    r.land("hr1");
+    assert_eq!(
+        r.on_main(HOT_TOML),
+        format!("{LIST}{}{}", stanza("b"), stanza("c")).trim_end()
+    );
+}
+
+/// Settling a round that has not run marks nothing, so its verdicts are still taken in later.
+#[test]
+fn settling_a_round_that_handed_nothing_over_marks_nothing() {
+    let r = Round::new();
+    assert_eq!(r.settle("r1"), 0);
+    assert!(!r.state.join("settled").exists());
+    let a = r.chain("chain-a", &[("a.nix", "a\n")]);
+    r.summary(&[("chain-a".to_owned(), a, "alice")]);
+    assert_eq!(r.round("r1"), 0);
+    r.reject("gr1x1");
+    assert_eq!(r.settle("r1"), 0);
+    assert!(r.names("sent").is_empty());
 }
 
 /// Cause 3: a red entry's chains each go alone in the next round, the innocent ones land,

@@ -146,53 +146,55 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
             })
         })
         .collect();
+    // A round that handed nothing over (or has not run yet) is not marked settled.
+    if rows.is_empty() {
+        return Ok(format!("round {round}: nothing was handed over"));
+    }
     let git = Git::in_dir(&cfg.work);
     let (mut landed, mut rejected, mut waiting) = (HashSet::new(), Vec::new(), Vec::new());
-    if !rows.is_empty() {
-        if retry(&cfg.retry, || {
-            git.run(&[
-                "fetch",
-                "-q",
-                "origin",
-                "+refs/heads/main:refs/remotes/origin/main",
-            ])
-        }) != 0
+    if retry(&cfg.retry, || {
+        git.run(&[
+            "fetch",
+            "-q",
+            "origin",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ])
+    }) != 0
+    {
+        return Err((1, format!("cannot fetch in {}", cfg.work.display())));
+    }
+    let mut listing = String::new();
+    let queued = format!("refs/heads/queue/{}/*", cfg.lane);
+    let refused = format!("refs/heads/queue-rejected/{}/*", cfg.lane);
+    if retry(&cfg.retry, || {
+        let (code, out) = git.capture(&["ls-remote", "origin", &queued, &refused]);
+        listing = out;
+        code
+    }) != 0
+    {
+        return Err((1, "cannot list the queue's refs".to_owned()));
+    }
+    let refs: HashMap<&str, &str> = listing
+        .lines()
+        .filter_map(|l| l.split_once('\t').map(|(sha, name)| (name, sha)))
+        .collect();
+    for row in &rows {
+        let at = |kind: &str| {
+            let name = format!("refs/heads/{kind}/{}/{}", cfg.lane, row.tag);
+            refs.get(name.as_str()) == Some(&row.tip.as_str())
+        };
+        if git.run_silent(&[
+            "merge-base",
+            "--is-ancestor",
+            &row.tip,
+            "refs/remotes/origin/main",
+        ]) == 0
         {
-            return Err((1, format!("cannot fetch in {}", cfg.work.display())));
-        }
-        let mut listing = String::new();
-        let queued = format!("refs/heads/queue/{}/*", cfg.lane);
-        let refused = format!("refs/heads/queue-rejected/{}/*", cfg.lane);
-        if retry(&cfg.retry, || {
-            let (code, out) = git.capture(&["ls-remote", "origin", &queued, &refused]);
-            listing = out;
-            code
-        }) != 0
-        {
-            return Err((1, "cannot list the queue's refs".to_owned()));
-        }
-        let refs: HashMap<&str, &str> = listing
-            .lines()
-            .filter_map(|l| l.split_once('\t').map(|(sha, name)| (name, sha)))
-            .collect();
-        for row in &rows {
-            let at = |kind: &str| {
-                let name = format!("refs/heads/{kind}/{}/{}", cfg.lane, row.tag);
-                refs.get(name.as_str()) == Some(&row.tip.as_str())
-            };
-            if git.run_silent(&[
-                "merge-base",
-                "--is-ancestor",
-                &row.tip,
-                "refs/remotes/origin/main",
-            ]) == 0
-            {
-                landed.insert(row.tag.clone());
-            } else if at("queue-rejected") {
-                rejected.push(row.tag.clone());
-            } else if at("queue") {
-                waiting.push(row.tag.clone());
-            }
+            landed.insert(row.tag.clone());
+        } else if at("queue-rejected") {
+            rejected.push(row.tag.clone());
+        } else if at("queue") {
+            waiting.push(row.tag.clone());
         }
     }
     if !waiting.is_empty() {
