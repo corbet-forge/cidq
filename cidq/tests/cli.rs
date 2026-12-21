@@ -1,6 +1,6 @@
 use std::process::{Command, Output};
 
-const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40> | cidq waiting";
+const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40> | cidq waiting | cidq regen [--config <path>] [--list | --check]";
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cidq"))
@@ -104,6 +104,33 @@ fn waiting_with_an_extra_argument_is_usage_and_exits_two() {
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(stdout(&out), "");
     assert_eq!(stderr(&out), format!("{USAGE}\n"));
+}
+
+#[test]
+fn regen_without_a_config_names_the_config_flag_and_exits_two() {
+    let out = run(&["regen"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(
+        stderr(&out),
+        "regen-generated: no --config given and QUEUE_REGEN_CONFIG is unset\n"
+    );
+}
+
+#[test]
+fn regen_with_bad_flags_is_usage_and_exits_two() {
+    let usage_line = "regen-generated: usage: cidq regen [--config <path>] [--list | --check]\n";
+    for args in [
+        &["regen", "--list", "--check"][..],
+        &["regen", "--bogus"][..],
+        &["regen", "--config"][..],
+        &["regen", "extra"][..],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(stdout(&out), "", "{args:?}");
+        assert_eq!(stderr(&out), usage_line, "{args:?}");
+    }
 }
 
 #[test]
