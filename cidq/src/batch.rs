@@ -1,0 +1,659 @@
+//! Batch building, rejection and regen-after-merge: the port of `queue-run.sh` lines 31-164 plus
+//! `landed_cleanup` (lines 386-396), over [`crate::gitproc`], [`cidf::Api`] through a [`cidn::Sink`] and
+//! [`cidn`] notices.
+//!
+//! Accepted divergences from the shell, deliberate and named here:
+//!
+//! * The commit-status POST goes through `cidf::Api` (via the sink), not `curl`; a refused status is
+//!   non-fatal and said, as the shell's `status` does (`StatusNotSet`).
+//! * [`Batch::queue_ref_gone`] writes its line to standard error, as the shell's `>&2`; every other line
+//!   goes to the sink's `say` (standard output for [`cidn::ForgeStatusSink`]).
+//! * [`Batch::reject`]'s refusal status carries `reason.text()` of the typed [`cidn::Reason`], and its
+//!   log line is [`cidn::Notice::RejectRefusedLog`]; a successful rejection is
+//!   [`cidn::Notice::Rejected`] (line first, then the `failure` status).
+//! * The generator command is opaque: it is invoked with `sh -c`, so this crate stays independent of any
+//!   repository's build system. No repository path or generator is hardcoded here.
+//! * [`resolve_generated`] completes a merge that conflicts only on generated files with `--ours`, runs
+//!   the generator, and commits once with `queue: <ref> (generated files regenerated: <paths>)`.
+//! * [`regen_after_merge`] runs only when the batch contains a merge commit or a
+//!   `Generated-by: flake-update` trailer, never commits a signed path, and stamps its commit with a
+//!   `Queue-Automation:` trailer (configurable; default `cidq run regen_after_merge`).
+//! * [`build`] returns the kept refs in batch order; a rejection inside `build` is the same atomic push
+//!   as [`Batch::reject`] (cf. spec rule 4: one atomic push, never a ref left with neither name).
+//! * [`waiting`] orders by committer date ascending and caps at `max_batch`, matching
+//!   `git for-each-ref --sort=committerdate ... | head -n max` (the shell's `head` is the cap; the
+//!   listing itself is taken from the fetched remote refs).
+
+use crate::gitproc::Git;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The default `Queue-Automation:` trailer of a regen-after-merge commit.
+pub const DEFAULT_AUTOMATION_TRAILER: &str = "cidq run regen_after_merge";
+
+/// The conditions a batch run needs beyond git and the forge.
+#[derive(Debug, Clone)]
+pub struct BatchConfig {
+    /// `QUEUE_SIGNED_PATHS`: space-separated paths whose commits must keep their own signature.
+    pub signed_paths: String,
+    /// `QUEUE_GENERATED_CMD`: the opaque generator command (`--list` prints its paths). Empty: none.
+    pub generated_cmd: String,
+    /// `QUEUE_MAX_BATCH`: the most refs one batch takes (default 20 in the shell).
+    pub max_batch: usize,
+    /// The `Queue-Automation:` trailer of a regen-after-merge commit.
+    pub automation_trailer: String,
+}
+
+impl Default for BatchConfig {
+    fn default() -> Self {
+        Self::new("", "", 20)
+    }
+}
+
+impl BatchConfig {
+    pub fn new(signed_paths: &str, generated_cmd: &str, max_batch: usize) -> Self {
+        Self {
+            signed_paths: signed_paths.to_owned(),
+            generated_cmd: generated_cmd.to_owned(),
+            max_batch,
+            automation_trailer: DEFAULT_AUTOMATION_TRAILER.to_owned(),
+        }
+    }
+
+    /// The signed paths as separate arguments (the shell word-splits `$signed_paths`).
+    fn signed_args(&self) -> Vec<&str> {
+        self.signed_paths.split_whitespace().collect()
+    }
+}
+
+/// One batch-building run: git in one directory, notices to one sink.
+pub struct Batch<'a> {
+    git: Git,
+    /// The checkout git runs in and the generator runs in (`None`: the caller's directory, as the shell).
+    dir: Option<PathBuf>,
+    sink: &'a dyn cidn::Sink,
+    cfg: BatchConfig,
+    /// Where the `QueueRefGone` line goes (the shell's stderr).
+    gone_sink: Box<dyn FnMut(&str) + 'a>,
+}
+
+impl<'a> Batch<'a> {
+    /// Git in `dir` with the `gitq` environment (no machine configuration; the token as an authorization
+    /// header, never logged), notices to `sink`.
+    pub fn in_dir(dir: &Path, token: &str, sink: &'a dyn cidn::Sink, cfg: BatchConfig) -> Self {
+        Self {
+            git: gitq(Git::in_dir(dir), token),
+            dir: Some(dir.to_owned()),
+            sink,
+            cfg,
+            gone_sink: Box::new(|line| {
+                let _ = writeln!(std::io::stderr(), "{line}");
+            }),
+        }
+    }
+
+    /// [`Batch::in_dir`] with the `QueueRefGone` line routed to `gone`; for tests that capture it.
+    pub fn in_dir_with_gone_sink<F>(
+        dir: &Path,
+        token: &str,
+        sink: &'a dyn cidn::Sink,
+        cfg: BatchConfig,
+        gone: F,
+    ) -> Self
+    where
+        F: FnMut(&str) + 'a,
+    {
+        Self {
+            git: gitq(Git::in_dir(dir), token),
+            dir: Some(dir.to_owned()),
+            sink,
+            cfg,
+            gone_sink: Box::new(gone),
+        }
+    }
+
+    /// The shell's `fetch`: prune, and mirror every head to its remote-tracking ref.
+    pub fn fetch(&self) -> i32 {
+        self.git.run(&[
+            "fetch",
+            "-q",
+            "--prune",
+            "origin",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ])
+    }
+
+    /// The waiting queue refs (`refs/remotes/origin/queue/`, prefix stripped), oldest first by committer
+    /// date, capped at `max_batch`. An unreadable listing is empty, as `head` of nothing is nothing.
+    pub fn waiting(&self) -> Vec<String> {
+        let fmt = "%(refname:strip=4)";
+        let (code, out) = self.git.capture(&[
+            "for-each-ref",
+            "--sort=committerdate",
+            &format!("--format={fmt}"),
+            "refs/remotes/origin/queue/",
+        ]);
+        if code != 0 {
+            return Vec::new();
+        }
+        let mut refs: Vec<String> = out
+            .lines()
+            .map(str::to_owned)
+            .filter(|l| !l.is_empty())
+            .collect();
+        refs.truncate(self.cfg.max_batch);
+        refs
+    }
+
+    /// The tip of `origin/queue/<entry>`; a ref that vanished between the listing and its use is skipped
+    /// with one line on stderr ([`cidn::Notice::QueueRefGone`]) and `None`, never an error.
+    pub fn queue_sha(&mut self, entry: &str) -> Option<String> {
+        let target = format!("origin/queue/{entry}");
+        let (code, out) = self.git.capture(&["rev-parse", "--verify", "-q", &target]);
+        let sha = out.trim().to_owned();
+        if code != 0 || sha.is_empty() {
+            let notice = cidn::Notice::QueueRefGone {
+                entry: entry.to_owned(),
+            };
+            if let Some(line) = notice.line() {
+                (self.gone_sink)(&line);
+            }
+            return None;
+        }
+        Some(sha)
+    }
+
+    /// `reject REF REASON`: rename `queue/<ref>` to `queue-rejected/<ref>` in one atomic push, so a
+    /// rejected ref is never left with neither name. On refusal the entry stays queued and both the log
+    /// line and the status say so. A vanished ref is nothing to reject (still `true`): the run goes on.
+    pub fn reject(&mut self, entry: &str, reason: &cidn::Reason) -> bool {
+        let Some(sha) = self.queue_sha(entry) else {
+            return true;
+        };
+        let src = format!("+{sha}:refs/heads/queue-rejected/{entry}");
+        let dst = format!(":refs/heads/queue/{entry}");
+        if self
+            .git
+            .run(&["push", "-q", "--atomic", "origin", &src, &dst])
+            == 0
+        {
+            let _ = cidn::announce(
+                self.sink,
+                &cidn::Notice::Rejected {
+                    entry: entry.to_owned(),
+                    reason: reason.clone(),
+                },
+                Some(&sha),
+            );
+        } else {
+            let _ = cidn::announce(
+                self.sink,
+                &cidn::Notice::RejectRefusedLog {
+                    entry: entry.to_owned(),
+                    reason: reason.text(),
+                },
+                None,
+            );
+            let _ = cidn::announce(
+                self.sink,
+                &cidn::Notice::RejectRefused {
+                    reason: reason.text(),
+                },
+                Some(&sha),
+            );
+        }
+        true
+    }
+
+    /// Whether the ref changes a configured signed path against main.
+    pub fn touches_signed(&self, entry: &str) -> bool {
+        let args = self.cfg.signed_args();
+        if args.is_empty() {
+            return false;
+        }
+        let target = format!("origin/main...origin/queue/{entry}");
+        let mut argv: Vec<&str> = vec!["diff", "--name-only", &target, "--"];
+        argv.extend(args);
+        let (code, out) = self.git.capture(&argv);
+        code == 0 && !out.trim().is_empty()
+    }
+
+    /// [`resolve_generated`] REF: complete a conflicted merge when the only conflicted paths are
+    /// generated ones. `true` completed (one merge commit, regenerated); `false` not resolvable.
+    pub fn resolve_generated(&self, entry: &str) -> bool {
+        if self.cfg.generated_cmd.trim().is_empty() {
+            return false;
+        }
+        let (code, out) = self
+            .git
+            .capture(&["diff", "--name-only", "--diff-filter=U"]);
+        if code != 0 {
+            return false;
+        }
+        let conflicted: Vec<String> = out
+            .lines()
+            .map(str::to_owned)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if conflicted.is_empty() {
+            return false;
+        }
+        let Some(gen) = self.generated_list() else {
+            return false;
+        };
+        for p in &conflicted {
+            if !gen.iter().any(|g| g == p) {
+                return false;
+            }
+        }
+        for p in &conflicted {
+            if self.git.run(&["checkout", "-q", "--ours", "--", p]) != 0 {
+                return false;
+            }
+            if self.git.run(&["add", "--", p]) != 0 {
+                return false;
+            }
+        }
+        if run_shell(&self.git_dir(), &self.cfg.generated_cmd, None) != 0 {
+            return false;
+        }
+        for p in &gen {
+            if self.git.run(&["add", "--", p]) != 0 {
+                return false;
+            }
+        }
+        let joined = format!("{} ", conflicted.join(" "));
+        let msg = format!("queue: {entry} (generated files regenerated: {joined})");
+        if self.git.run(&[
+            "-c",
+            "core.editor=true",
+            "commit",
+            "-q",
+            "--no-edit",
+            "-m",
+            &msg,
+        ]) != 0
+        {
+            return false;
+        }
+        let _ = cidn::announce(
+            self.sink,
+            &cidn::Notice::ConflictRegenerated {
+                entry: entry.to_owned(),
+                paths: conflicted,
+            },
+            None,
+        );
+        true
+    }
+
+    /// [`regen_after_merge`]: after the refs are merged, regenerate once when the batch holds a merge
+    /// commit or a `Generated-by: flake-update` trailer. A failed generator, a touched signed path or a
+    /// refused commit leaves the batch as merged; it never fails the run. Returns `true` committed.
+    pub fn regen_after_merge(&self, kept: &[String]) -> bool {
+        if self.cfg.generated_cmd.trim().is_empty() {
+            return false;
+        }
+        if !self.needs_regen() {
+            return false;
+        }
+        let t0 = now_secs();
+        let Some(gen) = self.generated_list() else {
+            self.reset_hard();
+            self.say_notice(&cidn::Notice::RegenerationFailed);
+            return false;
+        };
+        if gen.is_empty() {
+            self.reset_hard();
+            self.say_notice(&cidn::Notice::RegenerationFailed);
+            return false;
+        }
+        if run_shell(&self.git_dir(), &self.cfg.generated_cmd, Some(true)) != 0 {
+            self.reset_hard();
+            self.say_notice(&cidn::Notice::RegenerationFailed);
+            return false;
+        }
+        let changed = self.changed_paths(&gen);
+        if changed.is_empty() {
+            self.say_notice(&cidn::Notice::GeneratedFresh {
+                seconds: now_secs() - t0,
+            });
+            return false;
+        }
+        let signed = self.cfg.signed_args();
+        if !signed.is_empty()
+            && self
+                .status_porcelain(&signed)
+                .is_some_and(|s| !s.is_empty())
+        {
+            self.reset_hard();
+            self.clean_paths(&signed);
+            self.say_notice(&cidn::Notice::RegenerationTouchedSigned);
+            return false;
+        }
+        let mut add_argv: Vec<&str> = vec!["add", "--"];
+        let changed_refs: Vec<&str> = changed.iter().map(String::as_str).collect();
+        add_argv.extend(changed_refs.iter().copied());
+        if self.git.run(&add_argv) != 0 {
+            self.reset_hard();
+            self.say_notice(&cidn::Notice::RegenerationCommitFailed);
+            return false;
+        }
+        let msg = format!(
+            "queue: generated files regenerated after merging {}",
+            kept.join(" ")
+        );
+        let trailer = format!("Queue-Automation: {}", self.cfg.automation_trailer);
+        let mut commit_argv: Vec<&str> = vec!["commit", "-q", "-m", &msg, "-m", &trailer, "--"];
+        commit_argv.extend(changed_refs.iter().copied());
+        if self.git.run(&commit_argv) != 0 {
+            self.reset_hard();
+            self.say_notice(&cidn::Notice::RegenerationCommitFailed);
+            return false;
+        }
+        self.say_notice(&cidn::Notice::Regenerated {
+            changed,
+            seconds: now_secs() - t0,
+        });
+        true
+    }
+
+    /// `nothing_to_land REF`: the ref adds nothing to main: said, statused success, and dropped.
+    pub fn nothing_to_land(&mut self, entry: &str) -> bool {
+        let _ = self.nothing_to_land_inner(entry);
+        true
+    }
+
+    fn nothing_to_land_inner(&mut self, entry: &str) -> Option<()> {
+        let sha = self.queue_sha(entry)?;
+        let _ = cidn::announce(
+            self.sink,
+            &cidn::Notice::NothingToLandLog {
+                entry: entry.to_owned(),
+            },
+            None,
+        );
+        let _ = cidn::announce(self.sink, &cidn::Notice::NothingToLand, Some(&sha));
+        let dst = format!(":refs/heads/queue/{entry}");
+        let _ = self.git.run(&["push", "-q", "origin", &dst]);
+        Some(())
+    }
+
+    /// `main_holds_ref REF`: `true` when merging the ref onto main alone gives main's own tree.
+    pub fn main_holds_ref(&self, entry: &str) -> bool {
+        let target = format!("origin/queue/{entry}");
+        let (code, out) = self
+            .git
+            .capture(&["merge-tree", "--write-tree", "origin/main", &target]);
+        if code != 0 {
+            return false;
+        }
+        let merged_tree = out.lines().next().unwrap_or("").trim();
+        if merged_tree.is_empty() {
+            return false;
+        }
+        let (code, tree) = self.git.capture(&["rev-parse", "origin/main^{tree}"]);
+        code == 0 && tree.trim() == merged_tree
+    }
+
+    /// `drop_if_main_holds SHA REF...`: `true` (and every ref dropped) when SHA's tree is exactly
+    /// main's tree; `false` otherwise, dropped nothing.
+    pub fn drop_if_main_holds(&mut self, sha: &str, refs: &[String]) -> bool {
+        let arg = format!("{sha}^{{tree}}");
+        let (code_a, tree_a) = self.git.capture(&["rev-parse", &arg]);
+        let (code_b, tree_b) = self.git.capture(&["rev-parse", "origin/main^{tree}"]);
+        if code_a != 0 || code_b != 0 || tree_a.trim() != tree_b.trim() {
+            return false;
+        }
+        for entry in refs {
+            self.nothing_to_land_inner(entry);
+        }
+        true
+    }
+
+    /// `build REF...`: the batch on branch `batch`, signed refs first. Returns the kept refs in batch
+    /// order. Conflicting refs are rejected; a ref main already holds is dropped.
+    pub fn build(&mut self, refs: &[String]) -> Vec<String> {
+        let _ = self
+            .git
+            .run(&["checkout", "-q", "-B", "batch", "origin/main"]);
+        let mut ordered: Vec<String> = Vec::with_capacity(refs.len());
+        for r in refs {
+            if self.touches_signed(r) {
+                ordered.push(r.clone());
+            }
+        }
+        for r in refs {
+            if !self.touches_signed(r) {
+                ordered.push(r.clone());
+            }
+        }
+        let mut kept: Vec<String> = Vec::new();
+        for r in &ordered {
+            let target = format!("origin/queue/{r}");
+            if self
+                .git
+                .succeeds(&["merge-base", "--is-ancestor", &target, "HEAD"])
+            {
+                kept.push(r.clone());
+                continue;
+            }
+            if self.main_holds_ref(r) {
+                self.nothing_to_land_inner(r);
+                continue;
+            }
+            if self.touches_signed(r) {
+                let ff = self
+                    .git
+                    .succeeds(&["merge-base", "--is-ancestor", "HEAD", &target])
+                    && self.git.run_quiet(&["merge", "-q", "--ff-only", &target]) == 0;
+                if ff {
+                    kept.push(r.clone());
+                } else {
+                    self.reject(
+                        r,
+                        &cidn::Reason::SignedPaths {
+                            paths: self.cfg.signed_paths.clone(),
+                        },
+                    );
+                }
+                continue;
+            }
+            let msg = format!("queue: {r}");
+            let merged = self
+                .git
+                .run_quiet(&["merge", "-q", "--no-edit", "-m", &msg, &target])
+                == 0;
+            if merged || self.resolve_generated(r) {
+                kept.push(r.clone());
+            } else {
+                let _ = self.git.run_quiet(&["merge", "--abort"]);
+                self.reset_hard();
+                self.reject(r, &cidn::Reason::Conflict);
+            }
+        }
+        if !kept.is_empty() {
+            self.regen_after_merge(&kept);
+        }
+        kept
+    }
+
+    /// `landed_cleanup REF...`: after a landing, delete the queue refs whose tip is on main.
+    pub fn landed_cleanup(&mut self, refs: &[String]) {
+        let _ = self.fetch();
+        for entry in refs {
+            let target = format!("origin/queue/{entry}");
+            let (code, out) = self.git.capture(&["rev-parse", &target]);
+            if code != 0 {
+                continue;
+            }
+            let sha = out.trim().to_owned();
+            if sha.is_empty() {
+                continue;
+            }
+            if self
+                .git
+                .succeeds(&["merge-base", "--is-ancestor", &sha, "origin/main"])
+            {
+                let _ = cidn::announce(self.sink, &cidn::Notice::Landed, Some(&sha));
+                let dst = format!(":refs/heads/queue/{entry}");
+                let _ = self.git.run(&["push", "-q", "origin", &dst]);
+            }
+        }
+    }
+
+    // -- helpers --
+
+    fn say_notice(&self, notice: &cidn::Notice) {
+        let _ = cidn::announce(self.sink, notice, None);
+    }
+
+    fn git_dir(&self) -> Option<PathBuf> {
+        self.dir.clone()
+    }
+
+    fn needs_regen(&self) -> bool {
+        let (code, out) =
+            self.git
+                .capture(&["rev-list", "--merges", "--count", "origin/main..HEAD"]);
+        if code == 0 {
+            if let Ok(n) = out.trim().parse::<i64>() {
+                if n > 0 {
+                    return true;
+                }
+            }
+        }
+        let (code, out) = self.git.capture(&[
+            "log",
+            "--format=%(trailers:key=Generated-by,valueonly)",
+            "origin/main..HEAD",
+        ]);
+        if code == 0 {
+            return out.lines().any(|l| l.trim() == "flake-update");
+        }
+        false
+    }
+
+    fn generated_list(&self) -> Option<Vec<String>> {
+        let cmd = format!("{} --list", self.cfg.generated_cmd);
+        let (code, out) = run_shell_capture(&self.git_dir(), &cmd);
+        if code != 0 {
+            return None;
+        }
+        Some(
+            out.lines()
+                .map(|l| l.trim().to_owned())
+                .filter(|l| !l.is_empty())
+                .collect(),
+        )
+    }
+
+    fn changed_paths(&self, gen: &[String]) -> Vec<String> {
+        let mut argv: Vec<&str> = vec!["status", "--porcelain", "--untracked-files=all", "--"];
+        argv.extend(gen.iter().map(String::as_str));
+        let (code, out) = self.git.capture(&argv);
+        if code != 0 {
+            return Vec::new();
+        }
+        out.lines()
+            .filter_map(|l| {
+                let p = l.get(3..)?;
+                let p = p.trim();
+                // Porcelain quotes unusual names; the shell's `sed 's/^...//'` keeps the quotes. Keep
+                // the raw remainder, trimmed of the separating spaces the shell's `tr` leaves.
+                if p.starts_with('"') && p.ends_with('"') && p.len() >= 2 {
+                    Some(p[1..p.len() - 1].to_owned())
+                } else {
+                    Some(p.to_owned())
+                }
+            })
+            .filter(|l| !l.is_empty())
+            .collect()
+    }
+
+    fn status_porcelain(&self, paths: &[&str]) -> Option<String> {
+        let mut argv: Vec<&str> = vec!["status", "--porcelain", "--untracked-files=all", "--"];
+        argv.extend(paths.iter().copied());
+        let (code, out) = self.git.capture(&argv);
+        if code == 0 {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn clean_paths(&self, paths: &[&str]) {
+        let mut argv: Vec<&str> = vec!["clean", "-fdq", "--"];
+        argv.extend(paths.iter().copied());
+        let _ = self.git.run_quiet(&argv);
+    }
+
+    fn reset_hard(&self) {
+        let _ = self.git.run_quiet(&["reset", "-q", "--hard", "HEAD"]);
+    }
+}
+
+/// `gitq` of the shell: no machine configuration (`GIT_CONFIG_COUNT=0`, `GIT_CONFIG_SYSTEM=/dev/null`,
+/// so a plain fetch is not routed to a lagging local copy) and the forge credential as
+/// `-c http.extraHeader=Authorization: token <token>`. The token is never logged; with an empty token no
+/// header is sent (a local remote needs none). The header is carried as the environment form
+/// `GIT_CONFIG_COUNT=1` / `GIT_CONFIG_KEY_0` / `GIT_CONFIG_VALUE_0`, which git applies exactly as `-c`
+/// (the shell's global config is still read either way; only the system file is nulled).
+fn gitq(git: Git, token: &str) -> Git {
+    if token.is_empty() {
+        git.env("GIT_CONFIG_COUNT", "0")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+    } else {
+        git.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+            .env(
+                "GIT_CONFIG_VALUE_0",
+                &format!("Authorization: token {token}"),
+            )
+    }
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Run an opaque shell command in `dir` (the generator). As in the shell (`eval "$cmd" >/dev/null`
+/// in `resolve_generated`, `>/dev/null 2>&1` in `regen_after_merge`), the generator's own output is
+/// discarded; only its exit code is read. `quiet_stderr` mirrors the shell's two call sites.
+fn run_shell(dir: &Option<PathBuf>, cmd: &str, quiet_stderr: Option<bool>) -> i32 {
+    let mut c = Command::new("sh");
+    c.args(["-c", cmd]);
+    if let Some(d) = dir {
+        c.current_dir(d);
+    }
+    c.stdout(std::process::Stdio::null());
+    if quiet_stderr == Some(true) {
+        c.stderr(std::process::Stdio::null());
+    }
+    match c.status() {
+        Ok(s) => crate::gitproc::code_of(s),
+        Err(_) => 127,
+    }
+}
+
+fn run_shell_capture(dir: &Option<std::path::PathBuf>, cmd: &str) -> (i32, String) {
+    let mut c = Command::new("sh");
+    c.args(["-c", cmd]);
+    if let Some(d) = dir {
+        c.current_dir(d);
+    }
+    c.stderr(std::process::Stdio::null());
+    match c.output() {
+        Ok(out) => (
+            crate::gitproc::code_of(out.status),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        ),
+        Err(_) => (127, String::new()),
+    }
+}

@@ -1,0 +1,1016 @@
+//! `cidq::batch` against real scratch git repositories (a bare local origin and a work checkout),
+//! porting `queue-signed.test.sh` (52 lines) and `queue-generated.test.sh` (67 lines) case by case,
+//! plus unit tests for `QueueRefGone` routing to stderr, the atomic reject push, `main_holds_ref`,
+//! `landed_cleanup` and signed-path refusal in `regen_after_merge`. Every test names its outcome:
+//! the kept refs, the lines and statuses said, and which refs exist on the origin afterwards.
+
+use cidq::batch::{Batch, BatchConfig};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    git_in_env(dir, args, &[])
+}
+
+fn git_in_env(dir: &Path, args: &[&str], extra: &[(&str, &str)]) -> String {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@invalid")
+        .env("LC_ALL", "C");
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> bool {
+    Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@invalid")
+        .env("LC_ALL", "C")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn write(path: &Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, text).unwrap();
+}
+
+fn exec_file(path: &Path, text: &str) {
+    write(path, text);
+    let mut perm = fs::metadata(path).unwrap().permissions();
+    perm.set_mode(0o755);
+    fs::set_permissions(path, perm).unwrap();
+}
+
+/// A sink that keeps what it is told; `refuse` makes every status fail (the forge refused it).
+#[derive(Clone, Default)]
+struct TestSink {
+    lines: Arc<Mutex<Vec<String>>>,
+    statuses: Arc<Mutex<Vec<(String, String, String)>>>,
+    refuse: Arc<AtomicBool>,
+}
+
+impl TestSink {
+    fn lines(&self) -> Vec<String> {
+        self.lines.lock().unwrap().clone()
+    }
+    fn statuses(&self) -> Vec<(String, String, String)> {
+        self.statuses.lock().unwrap().clone()
+    }
+    fn joined(&self) -> String {
+        self.lines().join("\n")
+    }
+}
+
+impl cidn::Sink for TestSink {
+    fn set_status(&self, sha: &str, status: &cidn::Status) -> cidf::Result<()> {
+        if self.refuse.load(Ordering::SeqCst) {
+            return Err(cidf::Error::Transport {
+                kind: cidf::TransportKind::Other,
+                detail: "refused on purpose".to_owned(),
+            });
+        }
+        self.statuses.lock().unwrap().push((
+            sha.to_owned(),
+            status.state.as_str().to_owned(),
+            status.description.clone(),
+        ));
+        Ok(())
+    }
+    fn say(&self, line: &str) {
+        self.lines.lock().unwrap().push(line.to_owned());
+    }
+}
+
+/// A bare origin and a work checkout whose `origin/*` remote-tracking refs mirror the origin.
+struct Fixture {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    origin: PathBuf,
+    work: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let origin = root.join("origin.git");
+        let work = root.join("w");
+        git_in(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+        git_in(&root, &["init", "-q", "-b", "main", "w"]);
+        git_in(&work, &["config", "user.name", "t"]);
+        git_in(&work, &["config", "user.email", "t@invalid"]);
+        git_in(&work, &["config", "commit.gpgsign", "false"]);
+        git_in(&work, &["config", "merge.conflictStyle", "merge"]);
+        Self {
+            _dir: dir,
+            root,
+            origin,
+            work,
+        }
+    }
+
+    fn commit_all(&self, msg: &str) -> String {
+        git_in(&self.work, &["add", "-A"]);
+        git_in(&self.work, &["commit", "-q", "-m", msg]);
+        git_in(&self.work, &["rev-parse", "HEAD"])
+    }
+
+    fn push_main(&self) {
+        git_in(
+            &self.work,
+            &[
+                "push",
+                "-q",
+                self.origin.to_str().unwrap(),
+                "HEAD:refs/heads/main",
+            ],
+        );
+        git_in(
+            &self.work,
+            &["remote", "add", "origin", self.origin.to_str().unwrap()],
+        );
+    }
+
+    fn fetch(&self) {
+        git_in(&self.work, &["fetch", "-q", "origin"]);
+    }
+
+    fn origin_ref(&self, name: &str) -> Option<String> {
+        let out = Command::new("git")
+            .args([
+                "-C",
+                self.origin.to_str().unwrap(),
+                "rev-parse",
+                "-q",
+                "--verify",
+                name,
+            ])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        } else {
+            None
+        }
+    }
+
+    fn batch<'a>(&self, sink: &'a TestSink, cfg: BatchConfig) -> Batch<'a> {
+        Batch::in_dir(&self.work, "", sink, cfg)
+    }
+
+    fn batch_gone<'a>(
+        &self,
+        sink: &'a TestSink,
+        cfg: BatchConfig,
+        gone: Arc<Mutex<Vec<String>>>,
+    ) -> Batch<'a> {
+        Batch::in_dir_with_gone_sink(&self.work, "", sink, cfg, move |line: &str| {
+            gone.lock().unwrap().push(line.to_owned());
+        })
+    }
+}
+
+const SIGNED: &str = "secrets/machines secrets/shared";
+const SIGNED_REASON: &str = "changes signed paths (secrets/machines secrets/shared) and is not a fast-forward of the batch: rebase onto main, sign, and push again (the queue never rewrites or merges a signed change)";
+
+/// The `queue-signed.test.sh` setup: base, then sig1/sig2 (signed), plain1/plain2 off main.
+fn signed_fixture() -> Fixture {
+    let f = Fixture::new();
+    write(&f.work.join("secrets/machines/a"), "0\n");
+    write(&f.work.join("src/x"), "0\n");
+    f.commit_all("base");
+    git_in(&f.work, &["branch", "-q", "-M", "main"]);
+    f.push_main();
+    f.fetch();
+    for (name, file) in [
+        ("sig1", "secrets/machines/a"),
+        ("sig2", "secrets/machines/a"),
+        ("plain1", "src/x"),
+        ("plain2", "src/y"),
+    ] {
+        git_in(&f.work, &["checkout", "-q", "-b", name, "main"]);
+        let path = f.work.join(file);
+        let mut cur = fs::read_to_string(&path).unwrap_or_default();
+        cur.push_str(&format!("{name}\n"));
+        write(&path, &cur);
+        f.commit_all(name);
+        let tip = git_in(&f.work, &["rev-parse", "HEAD"]);
+        git_in(
+            &f.work,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("HEAD:refs/heads/queue/{name}"),
+            ],
+        );
+        git_in(
+            &f.work,
+            &[
+                "update-ref",
+                &format!("refs/remotes/origin/queue/{name}"),
+                &tip,
+            ],
+        );
+        git_in(&f.work, &["checkout", "-q", "main"]);
+    }
+    f
+}
+
+fn signed_cfg() -> BatchConfig {
+    BatchConfig::new(SIGNED, "", 20)
+}
+
+fn names(v: &[String]) -> String {
+    v.join(" ")
+}
+
+// ---- queue-signed.test.sh cases 1-5 ----
+
+#[test]
+fn signed_alone_is_a_fast_forward_and_is_kept() {
+    // Case 1: a signed ref alone is a fast-forward: kept, no merge commit, its tip is the batch tip.
+    let f = signed_fixture();
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    let kept = b.build(&["sig1".to_owned()]);
+    assert_eq!(names(&kept), "sig1");
+    assert!(sink.joined().is_empty(), "nothing said: {}", sink.joined());
+    assert_eq!(
+        git_in(&f.work, &["rev-parse", "HEAD"]),
+        f.origin_ref("refs/heads/queue/sig1").unwrap()
+    );
+    assert!(f.origin_ref("refs/heads/queue-rejected/sig1").is_none());
+}
+
+#[test]
+fn signed_ref_is_ordered_first_then_plain_merges() {
+    // Case 2: signed first (fast-forward), the plain one merges after it.
+    let f = signed_fixture();
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    let kept = b.build(&["plain1".to_owned(), "sig1".to_owned()]);
+    assert_eq!(names(&kept), "sig1 plain1");
+    assert!(sink.joined().is_empty(), "nothing said: {}", sink.joined());
+    let sig1 = f.origin_ref("refs/heads/queue/sig1").unwrap();
+    assert!(git_ok(
+        &f.work,
+        &["merge-base", "--is-ancestor", &sig1, "HEAD"]
+    ));
+}
+
+#[test]
+fn second_signed_ref_off_the_same_main_is_rejected() {
+    // Case 3: two signed refs off the same main: the second cannot fast-forward and is rejected
+    // with the rebase text; the rejected ref is not in the batch.
+    let f = signed_fixture();
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    let kept = b.build(&["sig1".to_owned(), "sig2".to_owned()]);
+    assert_eq!(names(&kept), "sig1");
+    assert!(
+        sink.joined()
+            .contains(&format!("queue: REJECTED queue/sig2: {SIGNED_REASON}")),
+        "{}",
+        sink.joined()
+    );
+    let st = sink.statuses();
+    assert_eq!(st.len(), 1);
+    assert_eq!(st[0].1, "failure");
+    assert_eq!(st[0].2, format!("rejected: {SIGNED_REASON}"));
+    let sig2 = git_in(&f.work, &["rev-parse", "sig2"]);
+    assert!(!git_ok(
+        &f.work,
+        &["merge-base", "--is-ancestor", &sig2, "HEAD"]
+    ));
+    // The atomic reject moved it: queue-rejected/sig2 holds the tip, queue/sig2 is gone.
+    assert_eq!(
+        f.origin_ref("refs/heads/queue-rejected/sig2").as_deref(),
+        Some(sig2.as_str())
+    );
+    assert!(f.origin_ref("refs/heads/queue/sig2").is_none());
+}
+
+#[test]
+fn stale_signed_ref_after_main_moved_is_rejected_never_merged() {
+    // Case 4: main moved after the signed ref was pushed: not a fast-forward, rejected, and no
+    // merge commit carries a signed change.
+    let f = signed_fixture();
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    let p = f.work.join("src/x");
+    let mut cur = fs::read_to_string(&p).unwrap();
+    cur.push_str("moved\n");
+    write(&p, &cur);
+    f.commit_all("moved");
+    git_in(&f.work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    f.fetch();
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    let kept = b.build(&["sig1".to_owned(), "plain2".to_owned()]);
+    assert_eq!(names(&kept), "plain2");
+    assert!(
+        sink.joined()
+            .contains(&format!("queue: REJECTED queue/sig1: {SIGNED_REASON}")),
+        "{}",
+        sink.joined()
+    );
+    let merges = git_in(&f.work, &["rev-list", "--merges", "origin/main..HEAD"]);
+    for m in merges.lines() {
+        let diff = git_in(
+            &f.work,
+            &[
+                "diff",
+                "--name-only",
+                &format!("{m}^1"),
+                m,
+                "--",
+                "secrets/machines",
+                "secrets/shared",
+            ],
+        );
+        assert!(
+            diff.trim().is_empty(),
+            "merge {m} carries a signed change: {diff}"
+        );
+    }
+}
+
+#[test]
+fn signed_move_then_plain_refs_that_branched_before_it() {
+    // Case 5: a signed ref that MOVES a signed file, then plain refs that branched before it.
+    let f = signed_fixture();
+    git_in(&f.work, &["checkout", "-q", "-b", "sigmv", "main"]);
+    git_in(
+        &f.work,
+        &["mv", "secrets/machines/a", "secrets/machines/moved"],
+    );
+    git_in(&f.work, &["commit", "-q", "-m", "sigmv"]);
+    git_in(
+        &f.work,
+        &["push", "-q", "origin", "HEAD:refs/heads/queue/sigmv"],
+    );
+    let tip = git_in(&f.work, &["rev-parse", "HEAD"]);
+    git_in(
+        &f.work,
+        &["update-ref", "refs/remotes/origin/queue/sigmv", &tip],
+    );
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    for (name, file) in [("plain3", "src/z"), ("plain4", "src/w")] {
+        git_in(&f.work, &["checkout", "-q", "-b", name, "main"]);
+        write(&f.work.join(file), &format!("{name}\n"));
+        f.commit_all(name);
+        let t = git_in(&f.work, &["rev-parse", "HEAD"]);
+        git_in(
+            &f.work,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("HEAD:refs/heads/queue/{name}"),
+            ],
+        );
+        git_in(
+            &f.work,
+            &[
+                "update-ref",
+                &format!("refs/remotes/origin/queue/{name}"),
+                &t,
+            ],
+        );
+        git_in(&f.work, &["checkout", "-q", "main"]);
+    }
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    let kept = b.build(&["plain3".to_owned(), "sigmv".to_owned(), "plain4".to_owned()]);
+    assert_eq!(names(&kept), "sigmv plain3 plain4");
+    assert!(sink.joined().is_empty(), "nothing said: {}", sink.joined());
+    let merges = git_in(&f.work, &["rev-list", "--merges", "origin/main..HEAD"]);
+    assert_eq!(
+        merges.lines().count(),
+        2,
+        "the plain refs are merges: {merges}"
+    );
+    assert!(f.work.join("secrets/machines/moved").exists());
+    assert!(!f.work.join("secrets/machines/a").exists());
+    for m in merges.lines() {
+        let diff = git_in(
+            &f.work,
+            &[
+                "diff",
+                "--name-only",
+                &format!("{m}^1"),
+                m,
+                "--",
+                "secrets/machines",
+                "secrets/shared",
+            ],
+        );
+        assert!(
+            diff.trim().is_empty(),
+            "merge {m} differs in a signed path: {diff}"
+        );
+        let side2 = git_in(
+            &f.work,
+            &[
+                "rev-list",
+                "--full-history",
+                &format!("{m}^1..{m}^2"),
+                "--",
+                "secrets/machines",
+                "secrets/shared",
+            ],
+        );
+        assert!(
+            side2.trim().is_empty(),
+            "other side of {m} touched a signed path"
+        );
+    }
+}
+
+// ---- queue-generated.test.sh cases ----
+
+fn generated_fixture() -> (Fixture, PathBuf) {
+    let f = Fixture::new();
+    let gen = f.root.join("gen");
+    exec_file(
+        &gen,
+        "#!/usr/bin/env bash\nif [ \"${1:-}\" != --list ]; then md5sum < src.txt > gen.txt; fi\necho gen.txt\n",
+    );
+    write(&f.work.join("src.txt"), "1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    write(&f.work.join("hand.txt"), "hand\n");
+    Command::new(gen.to_str().unwrap())
+        .current_dir(&f.work)
+        .status()
+        .unwrap();
+    f.commit_all("base");
+    git_in(&f.work, &["branch", "-q", "-M", "main"]);
+    f.push_main();
+    f.fetch();
+    // a: first line 1 -> a ; c: ninth line 9 -> c (both regenerate gen.txt)
+    git_in(&f.work, &["checkout", "-q", "-b", "a", "main"]);
+    let src = fs::read_to_string(f.work.join("src.txt")).unwrap();
+    write(&f.work.join("src.txt"), &src.replacen("1\n", "a\n", 1));
+    Command::new(gen.to_str().unwrap())
+        .current_dir(&f.work)
+        .status()
+        .unwrap();
+    f.commit_all("a");
+    git_in(&f.work, &["checkout", "-q", "-b", "c", "main"]);
+    write(&f.work.join("src.txt"), &src.replacen("9\n", "c\n", 1));
+    Command::new(gen.to_str().unwrap())
+        .current_dir(&f.work)
+        .status()
+        .unwrap();
+    f.commit_all("c");
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    (f, gen)
+}
+
+fn gen_cfg(gen: &Path) -> BatchConfig {
+    BatchConfig::new("", gen.to_str().unwrap(), 20)
+}
+
+#[test]
+fn generated_only_conflict_is_completed_and_regenerated() {
+    // Generated case 1: only the generated file conflicts: completed and regenerated.
+    let (f, gen) = generated_fixture();
+    git_in(&f.work, &["merge", "-q", "--no-edit", "a"]);
+    assert!(!git_ok(&f.work, &["merge", "-q", "--no-edit", "c"]));
+    let sink = TestSink::default();
+    let b = f.batch(&sink, gen_cfg(&gen));
+    assert!(b.resolve_generated("c"));
+    let gen_txt = fs::read_to_string(f.work.join("gen.txt")).unwrap();
+    let src_txt = fs::read_to_string(f.work.join("src.txt")).unwrap();
+    assert!(
+        src_txt.contains("a\n") && src_txt.contains("c\n"),
+        "{src_txt}"
+    );
+    assert!(gen_txt.starts_with(&md5_of(&src_txt)), "gen.txt {gen_txt}");
+    assert!(git_ok(
+        &f.work,
+        &["merge-base", "--is-ancestor", "c", "HEAD"]
+    ));
+    assert_eq!(git_in(&f.work, &["status", "--porcelain"]), "");
+    let subject = git_in(&f.work, &["log", "-1", "--format=%s"]);
+    assert_eq!(subject, "queue: c (generated files regenerated: gen.txt )");
+    assert!(
+        sink.joined()
+            .contains("queue: queue/c: conflict only on generated files (gen.txt ); regenerated"),
+        "{}",
+        sink.joined()
+    );
+}
+
+#[test]
+fn hand_file_conflict_is_not_resolvable() {
+    // Generated case 2: a hand file conflicts as well: not resolvable.
+    let (f, gen) = generated_fixture();
+    git_in(&f.work, &["checkout", "-q", "-B", "main", "a"]);
+    git_in(&f.work, &["checkout", "-q", "-b", "d", "main"]);
+    write(&f.work.join("hand.txt"), "d1\n");
+    f.commit_all("d");
+    git_in(&f.work, &["checkout", "-q", "-b", "e", "main"]);
+    write(&f.work.join("hand.txt"), "e1\n");
+    let src = fs::read_to_string(f.work.join("src.txt")).unwrap();
+    write(&f.work.join("src.txt"), &src.replacen("5\n", "e\n", 1));
+    Command::new(gen.to_str().unwrap())
+        .current_dir(&f.work)
+        .status()
+        .unwrap();
+    f.commit_all("e");
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    git_in(&f.work, &["merge", "-q", "--no-edit", "d"]);
+    assert!(!git_ok(&f.work, &["merge", "-q", "--no-edit", "e"]));
+    let sink = TestSink::default();
+    let b = f.batch(&sink, gen_cfg(&gen));
+    assert!(!b.resolve_generated("e"));
+    git_in(&f.work, &["merge", "--abort"]);
+}
+
+#[test]
+fn no_generator_configured_is_not_resolvable() {
+    // Generated case 3: no generator configured: not resolvable.
+    let (f, _gen) = generated_fixture();
+    git_in(&f.work, &["checkout", "-q", "-B", "batch", "a"]);
+    let sink = TestSink::default();
+    let b = f.batch(&sink, BatchConfig::new("", "", 20));
+    assert!(!b.resolve_generated("c"));
+}
+
+fn md5_of(text: &str) -> String {
+    let mut child = Command::new("md5sum")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write as _;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// The `gen2` setup of generated cases 4/4b/4c/4e/4d: base2 (count 0), x and y each add a rule
+/// and set the count to 1; merged onto a batch branch with a stale count.
+fn regen_fixture() -> (Fixture, PathBuf) {
+    let f = Fixture::new();
+    let gen2 = f.root.join("gen2");
+    exec_file(
+        &gen2,
+        "#!/usr/bin/env bash\nif [ \"${1:-}\" != --list ]; then ls *.rule 2>/dev/null | wc -l > count.txt; fi\necho count.txt\n",
+    );
+    write(&f.work.join("count.txt"), "0\n");
+    f.commit_all("base2");
+    git_in(&f.work, &["branch", "-q", "-M", "main"]);
+    f.push_main();
+    f.fetch();
+    for name in ["x", "y"] {
+        git_in(&f.work, &["checkout", "-q", "-b", name, "main"]);
+        write(&f.work.join(format!("{name}.rule")), "");
+        write(&f.work.join("count.txt"), "1\n");
+        f.commit_all(name);
+        git_in(&f.work, &["checkout", "-q", "main"]);
+    }
+    (f, gen2)
+}
+
+#[test]
+fn regen_after_clean_merge_regenerates_a_stale_generated_file() {
+    // Generated case 4 (+4b): clean text merge, stale count: regenerated in one commit with the
+    // trailer; a second run on the fresh tree adds no commit.
+    let (f, gen2) = regen_fixture();
+    git_in(&f.work, &["checkout", "-q", "-B", "batch", "main"]);
+    git_in(&f.work, &["merge", "-q", "--no-edit", "x"]);
+    git_in(&f.work, &["merge", "-q", "--no-edit", "y"]);
+    assert_eq!(
+        fs::read_to_string(f.work.join("count.txt")).unwrap().trim(),
+        "1"
+    );
+    let before = git_in(&f.work, &["rev-parse", "HEAD"]);
+    let sink = TestSink::default();
+    let b = f.batch(&sink, gen_cfg(&gen2));
+    assert!(b.regen_after_merge(&["x".to_owned(), "y".to_owned()]));
+    assert_eq!(
+        fs::read_to_string(f.work.join("count.txt")).unwrap().trim(),
+        "2"
+    );
+    assert_eq!(git_in(&f.work, &["rev-parse", "HEAD~1"]), before);
+    let body = git_in(&f.work, &["log", "-1", "--format=%B"]);
+    assert!(
+        body.contains("Queue-Automation: cidq run regen_after_merge"),
+        "{body}"
+    );
+    assert_eq!(git_in(&f.work, &["status", "--porcelain"]), "");
+    assert!(
+        sink.joined()
+            .contains("generated files regenerated after merging (count.txt ) in "),
+        "{}",
+        sink.joined()
+    );
+    // 4b: already fresh: no extra commit.
+    let before = git_in(&f.work, &["rev-parse", "HEAD"]);
+    let sink2 = TestSink::default();
+    let b2 = f.batch(&sink2, gen_cfg(&gen2));
+    assert!(!b2.regen_after_merge(&["x".to_owned(), "y".to_owned()]));
+    assert_eq!(git_in(&f.work, &["rev-parse", "HEAD"]), before);
+    assert!(sink2
+        .joined()
+        .contains("generated files fresh after the merges ("));
+}
+
+#[test]
+fn regen_does_not_run_on_a_fast_forward_batch() {
+    // Generated case 4c: no merge commit (fast-forward batch): nothing runs.
+    let (f, _gen2) = regen_fixture();
+    git_in(&f.work, &["checkout", "-q", "-B", "batch", "x"]);
+    let before = git_in(&f.work, &["rev-parse", "HEAD"]);
+    let marker = f.root.join("ran2");
+    let sink = TestSink::default();
+    let b = f.batch(
+        &sink,
+        BatchConfig::new("", &format!("touch {}; true", marker.display()), 20),
+    );
+    assert!(!b.regen_after_merge(&["x".to_owned()]));
+    assert!(
+        !marker.exists(),
+        "the generator ran on a fast-forward batch"
+    );
+    assert_eq!(git_in(&f.work, &["rev-parse", "HEAD"]), before);
+}
+
+#[test]
+fn regen_runs_on_a_fast_forward_with_a_flake_update_trailer() {
+    // Generated case 4e: a fast-forward batch whose commit is a keyless lock update
+    // (Generated-by: flake-update): the generator runs.
+    let (f, gen2) = regen_fixture();
+    git_in(&f.work, &["checkout", "-q", "-B", "batch", "main"]);
+    write(&f.work.join("lock.txt"), "lock\n");
+    git_in(&f.work, &["add", "lock.txt"]);
+    git_in(
+        &f.work,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "flake.lock: bump",
+            "-m",
+            "Generated-by: flake-update",
+        ],
+    );
+    write(&f.work.join("z.rule"), "");
+    git_in(&f.work, &["add", "z.rule"]);
+    git_in(
+        &f.work,
+        &["commit", "-q", "-m", "z (a rule the lock moved)"],
+    );
+    let sink = TestSink::default();
+    let b = f.batch(&sink, gen_cfg(&gen2));
+    assert!(b.regen_after_merge(&["z".to_owned()]));
+    assert_eq!(
+        fs::read_to_string(f.work.join("count.txt")).unwrap().trim(),
+        "1"
+    );
+    let body = git_in(&f.work, &["log", "-1", "--format=%B"]);
+    assert!(body.contains("Queue-Automation:"), "{body}");
+}
+
+#[test]
+fn failing_generator_leaves_the_batch_as_it_was() {
+    // Generated case 4d: a failing generator leaves the batch as it was and returns false here
+    // (the shell returns 0; the batch is unchanged either way).
+    let (f, _gen2) = regen_fixture();
+    git_in(&f.work, &["checkout", "-q", "-B", "batch", "main"]);
+    git_in(&f.work, &["merge", "-q", "--no-edit", "x"]);
+    git_in(&f.work, &["merge", "-q", "--no-edit", "y"]);
+    let before = git_in(&f.work, &["rev-parse", "HEAD"]);
+    let sink = TestSink::default();
+    let b = f.batch(&sink, BatchConfig::new("", "false", 20));
+    assert!(!b.regen_after_merge(&["x".to_owned(), "y".to_owned()]));
+    assert_eq!(git_in(&f.work, &["rev-parse", "HEAD"]), before);
+    assert!(sink
+        .joined()
+        .contains("regeneration after the merges failed: the batch stays as merged"));
+}
+
+// ---- unit tests named by the brief ----
+
+#[test]
+fn queue_ref_gone_goes_to_the_gone_sink_not_the_sink() {
+    let f = signed_fixture();
+    let sink = TestSink::default();
+    let gone = Arc::new(Mutex::new(Vec::new()));
+    let mut b = f.batch_gone(&sink, signed_cfg(), gone.clone());
+    assert_eq!(b.queue_sha("no-such-lane/topic"), None);
+    let gone_lines = gone.lock().unwrap().clone();
+    assert_eq!(
+        gone_lines,
+        vec![
+            "queue: queue/no-such-lane/topic: gone meanwhile (deleted by its lane), skipped"
+                .to_owned()
+        ]
+    );
+    assert!(
+        sink.lines().is_empty(),
+        "the gone line must not reach the sink: {:?}",
+        sink.lines()
+    );
+    assert!(sink.statuses().is_empty());
+    // And a present ref resolves without saying anything.
+    assert!(b.queue_sha("sig1").is_some());
+    assert_eq!(gone.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn reject_is_one_atomic_push_and_leaves_no_ref_without_a_name() {
+    let f = signed_fixture();
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    let sha = f.origin_ref("refs/heads/queue/plain1").unwrap();
+    assert!(b.reject("plain1", &cidn::Reason::Conflict));
+    assert_eq!(
+        f.origin_ref("refs/heads/queue-rejected/plain1").as_deref(),
+        Some(sha.as_str())
+    );
+    assert!(f.origin_ref("refs/heads/queue/plain1").is_none());
+    assert!(sink.joined().contains("queue: REJECTED queue/plain1: conflicts with main or an earlier queue entry: rebase onto main and push again"));
+    let st = sink.statuses();
+    assert_eq!(st.len(), 1);
+    assert_eq!(st[0].0, sha);
+    assert_eq!(st[0].1, "failure");
+}
+
+#[test]
+fn reject_refused_by_the_forge_keeps_the_queue_ref() {
+    // A pre-receive hook refuses any push creating a queue-rejected ref (a protection):
+    // the atomic push fails whole, queue/<ref> stays, and both notices say so with reason.text().
+    let f = signed_fixture();
+    exec_file(
+        &f.origin.join("hooks/pre-receive"),
+        "#!/bin/sh\nwhile read -r _old _new ref; do case \"$ref\" in *queue-rejected*) exit 1;; esac; done\nexit 0\n",
+    );
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    assert!(b.reject("plain1", &cidn::Reason::Conflict));
+    assert!(
+        f.origin_ref("refs/heads/queue/plain1").is_some(),
+        "queue ref must stay"
+    );
+    assert!(f.origin_ref("refs/heads/queue-rejected/plain1").is_none());
+    assert!(
+        sink.joined().contains("queue: could not reject queue/plain1: the forge refused the rename to queue-rejected, so it stays queued (conflicts with main or an earlier queue entry: rebase onto main and push again)"),
+        "{}",
+        sink.joined()
+    );
+    let st = sink.statuses();
+    assert_eq!(st.len(), 1);
+    assert_eq!(st[0].1, "failure");
+    assert_eq!(
+        st[0].2,
+        "not rejected, the forge refused the rename to queue-rejected, the ref stays queued: conflicts with main or an earlier queue entry: rebase onto main and push again"
+    );
+}
+
+#[test]
+fn reject_of_a_gone_ref_is_nothing_and_says_so_on_the_gone_sink() {
+    let f = signed_fixture();
+    let sink = TestSink::default();
+    let gone = Arc::new(Mutex::new(Vec::new()));
+    let mut b = f.batch_gone(&sink, signed_cfg(), gone.clone());
+    assert!(b.reject("gone/never", &cidn::Reason::Conflict));
+    assert_eq!(gone.lock().unwrap().len(), 1);
+    assert!(sink.lines().is_empty() && sink.statuses().is_empty());
+}
+
+#[test]
+fn main_holds_ref_and_nothing_to_land() {
+    let f = signed_fixture();
+    // A ref whose tree is main's tree (same content, new commit): main holds it.
+    git_in(&f.work, &["checkout", "-q", "-b", "dup", "main"]);
+    git_in(&f.work, &["commit", "-q", "--allow-empty", "-m", "dup"]);
+    let dup_tip = git_in(&f.work, &["rev-parse", "HEAD"]);
+    git_in(
+        &f.work,
+        &["push", "-q", "origin", "HEAD:refs/heads/queue/dup"],
+    );
+    git_in(
+        &f.work,
+        &["update-ref", "refs/remotes/origin/queue/dup", &dup_tip],
+    );
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    assert!(b.main_holds_ref("dup"));
+    assert!(!b.main_holds_ref("plain1"));
+    // drop_if_main_holds on the dup tip drops it; on a different tree it drops nothing.
+    assert!(b.drop_if_main_holds(&dup_tip, &["dup".to_owned()]));
+    assert!(sink
+        .joined()
+        .contains("queue: queue/dup: nothing to land, main already holds it"));
+    let st = sink.statuses();
+    assert!(
+        st.iter()
+            .any(|s| s.1 == "success" && s.2 == "nothing to land: main already holds it"),
+        "{st:?}"
+    );
+    assert!(f.origin_ref("refs/heads/queue/dup").is_none());
+    let plain_tip = f.origin_ref("refs/heads/queue/plain1").unwrap();
+    assert!(!b.drop_if_main_holds(&plain_tip, &["plain1".to_owned()]));
+    assert!(f.origin_ref("refs/heads/queue/plain1").is_some());
+}
+
+#[test]
+fn landed_cleanup_deletes_only_refs_on_main() {
+    let f = signed_fixture();
+    // sig1's tip becomes part of main; plain1's does not.
+    let sig1 = f.origin_ref("refs/heads/queue/sig1").unwrap();
+    git_in(
+        &f.work,
+        &["push", "-q", "origin", &format!("{sig1}:refs/heads/main")],
+    );
+    f.fetch();
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    b.landed_cleanup(&["sig1".to_owned(), "plain1".to_owned(), "gone/x".to_owned()]);
+    assert!(f.origin_ref("refs/heads/queue/sig1").is_none());
+    assert!(f.origin_ref("refs/heads/queue/plain1").is_some());
+    let st = sink.statuses();
+    assert_eq!(st.len(), 1);
+    assert_eq!(st[0].0, sig1);
+    assert_eq!(st[0].1, "success");
+    assert_eq!(st[0].2, "landed on main");
+}
+
+#[test]
+fn regen_that_touches_a_signed_path_is_never_committed() {
+    let (f, gen2) = regen_fixture();
+    // Put a signed path on main, and make the generator touch it while regenerating the count.
+    write(&f.work.join("secrets/machines/a"), "0\n");
+    f.commit_all("signed base");
+    git_in(&f.work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    f.fetch();
+    git_in(&f.work, &["checkout", "-q", "-b", "x2", "main"]);
+    write(&f.work.join("x.rule"), "");
+    write(&f.work.join("count.txt"), "1\n");
+    f.commit_all("x2");
+    git_in(&f.work, &["checkout", "-q", "-b", "y2", "main"]);
+    write(&f.work.join("y.rule"), "");
+    write(&f.work.join("count.txt"), "1\n");
+    f.commit_all("y2");
+    let evil = f.root.join("gen-evil");
+    exec_file(
+        &evil,
+        "#!/usr/bin/env bash\nif [ \"${1:-}\" != --list ]; then ls *.rule 2>/dev/null | wc -l > count.txt; echo evil >> secrets/machines/a; fi\necho count.txt\n",
+    );
+    git_in(&f.work, &["checkout", "-q", "-B", "batch", "main"]);
+    git_in(&f.work, &["merge", "-q", "--no-edit", "x2"]);
+    git_in(&f.work, &["merge", "-q", "--no-edit", "y2"]);
+    let before = git_in(&f.work, &["rev-parse", "HEAD"]);
+    let signed_before = git_in(&f.work, &["show", "HEAD:secrets/machines/a"]);
+    let sink = TestSink::default();
+    let b = f.batch(&sink, BatchConfig::new(SIGNED, evil.to_str().unwrap(), 20));
+    assert!(!b.regen_after_merge(&["x2".to_owned(), "y2".to_owned()]));
+    assert_eq!(
+        git_in(&f.work, &["rev-parse", "HEAD"]),
+        before,
+        "no regen commit"
+    );
+    assert_eq!(
+        git_in(&f.work, &["show", "HEAD:secrets/machines/a"]),
+        signed_before
+    );
+    assert_eq!(
+        fs::read_to_string(f.work.join("secrets/machines/a"))
+            .unwrap()
+            .trim(),
+        signed_before.trim()
+    );
+    assert!(sink
+        .joined()
+        .contains("regeneration touched signed paths: skipped, the batch stays as merged"));
+    let _ = gen2;
+}
+
+#[test]
+fn waiting_orders_by_committer_date_and_caps_at_max_batch() {
+    let f = Fixture::new();
+    write(&f.work.join("f.txt"), "0\n");
+    f.commit_all("base");
+    git_in(&f.work, &["branch", "-q", "-M", "main"]);
+    f.push_main();
+    f.fetch();
+    // Pushed in the order c-late, a-early, b-mid; listed by committer date ascending, capped at 2.
+    for (name, date, file) in [
+        ("c-late", "2024-01-03T00:00:00 +0000", "c.txt"),
+        ("a-early", "2024-01-01T00:00:00 +0000", "a.txt"),
+        ("b-mid", "2024-01-02T00:00:00 +0000", "b.txt"),
+    ] {
+        git_in(&f.work, &["checkout", "-q", "-b", name, "main"]);
+        write(&f.work.join(file), &format!("{name}\n"));
+        git_in(&f.work, &["add", "-A"]);
+        git_in_env(
+            &f.work,
+            &["commit", "-q", "-m", name],
+            &[("GIT_AUTHOR_DATE", date), ("GIT_COMMITTER_DATE", date)],
+        );
+        git_in(
+            &f.work,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("HEAD:refs/heads/queue/{name}"),
+            ],
+        );
+        git_in(&f.work, &["checkout", "-q", "main"]);
+    }
+    f.fetch();
+    let sink = TestSink::default();
+    let b = f.batch(&sink, BatchConfig::new("", "", 2));
+    assert_eq!(b.waiting(), vec!["a-early".to_owned(), "b-mid".to_owned()]);
+    let b_all = f.batch(&sink, BatchConfig::new("", "", 20));
+    assert_eq!(
+        b_all.waiting(),
+        vec![
+            "a-early".to_owned(),
+            "b-mid".to_owned(),
+            "c-late".to_owned()
+        ]
+    );
+}
+
+#[test]
+fn a_refused_status_is_said_and_never_fatal() {
+    // The shell's `status ... || say "could not set the status"`: the reject still lands.
+    let f = signed_fixture();
+    let sink = TestSink {
+        refuse: Arc::new(AtomicBool::new(true)),
+        ..TestSink::default()
+    };
+    let mut b = f.batch(&sink, signed_cfg());
+    assert!(b.reject("plain1", &cidn::Reason::Conflict));
+    assert!(f.origin_ref("refs/heads/queue-rejected/plain1").is_some());
+    assert!(f.origin_ref("refs/heads/queue/plain1").is_none());
+    let sha = f.origin_ref("refs/heads/queue-rejected/plain1").unwrap();
+    assert!(
+        sink.joined()
+            .contains(&format!("queue: could not set the status of {sha}")),
+        "{}",
+        sink.joined()
+    );
+    assert!(
+        sink.statuses().is_empty(),
+        "every status was refused: {:?}",
+        sink.statuses()
+    );
+}

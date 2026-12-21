@@ -27,6 +27,12 @@ name = "cidq-lock-driver"
 path = "src/bin/cidq-lock-driver.rs"
 required-features = ["testing"]
 
+# A one-step driver for `cidq::batch` (build / reject / resolve / regen against one origin); for the differential proof only.
+[[bin]]
+name = "cidq-batch-driver"
+path = "src/bin/batch-driver.rs"
+required-features = ["testing"]
+
 [features]
 # Builds the fake forge for the tests and the proof of this package. The `cidq` program itself is the same with or without it.
 testing = []
