@@ -330,6 +330,7 @@ fn load_candidates_without_a_summary_reads_no_chains() {
         group: 6,
         hot_suffixes: vec!["release-permit.toml".to_owned()],
         sign: true,
+        ..Default::default()
     };
     assert!(load_candidates(&cfg, &HashSet::new(), &HashSet::new()).is_empty());
 }

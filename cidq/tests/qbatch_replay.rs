@@ -188,6 +188,7 @@ fn cfg(sign: bool) -> Config {
         group: 6,
         hot_suffixes: vec![HOT_TOML.to_owned(), "forge-state.json".to_owned()],
         sign,
+        ..Default::default()
     }
 }
 
@@ -469,6 +470,7 @@ fn a_loaded_candidate_replays_with_the_same_lines_proof() {
         group: 6,
         hot_suffixes: vec![HOT_TOML.to_owned(), "forge-state.json".to_owned()],
         sign: false,
+        ..Default::default()
     };
     let candidates = load_candidates(&loaded, &HashSet::new(), &HashSet::new());
     assert_eq!(candidates.len(), 1);

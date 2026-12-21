@@ -3,7 +3,7 @@
 use cidq::land;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40> | cidq run | cidq waiting | cidq regen [--config <path>] [--list | --check]";
+const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40> | cidq run | cidq waiting | cidq regen [--config <path>] [--list | --check] | cidq qbatch <round> [--dry-classify]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -23,6 +23,12 @@ fn main() -> ExitCode {
             let mut stdout = std::io::stdout().lock();
             let mut stderr = std::io::stderr().lock();
             cidqt::regen::run(&args[1..], &env, &mut stdout, &mut stderr)
+        }
+        Some("qbatch") if args.len() == 2 => {
+            cidq::qbatch::run(&env, &args[1], false, &cidq::qbatch::utc_now_label())
+        }
+        Some("qbatch") if args.len() == 3 && args[2] == "--dry-classify" => {
+            cidq::qbatch::run(&env, &args[1], true, &cidq::qbatch::utc_now_label())
         }
         Some("--version" | "-V") => {
             println!("cidq {}", env!("CARGO_PKG_VERSION"));

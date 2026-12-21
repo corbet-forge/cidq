@@ -1,6 +1,6 @@
-//! Planning of reviewed chains into queue entries: candidate loading and h/m/g classification,
-//! the pure half of the queue batching of reviewed changes (the stopgap's classification side).
-//! Slice 02 replays the plan onto the queue and proves the same lines; slice 03 groups and writes.
+//! Planning and running of reviewed chains into queue entries: candidate loading and h/m/g
+//! classification (slice 01), same-lines replay onto a work checkout (slice 02), and the
+//! `cidq qbatch <round>` driver that groups, locally checks, pushes and records (slice 03).
 //! This module only reads until it replays: replay never advances HEAD on failure.
 //!
 //! Thresholds are data, never literals in logic:
@@ -18,6 +18,24 @@
 //!   repository named in every verdict line of slice 02.
 //! * [`ReplayConfig::ipmi_trailer`] (`QUEUE_QBATCH_IPMI_TRAILER`, default
 //!   `Srv-Allow-Units: ^ipmi\-metrics\.service$`): the trailer an `ipmi` candidate's tip gains.
+//! * [`Config::state_dir`] (`QUEUE_QBATCH_STATE`, required for the slice-03 driver): the one
+//!   state directory (`log`, `out`, `refs`, `sent` live under it).
+//! * [`Config::work_dir`] (`QUEUE_QBATCH_WORK`, default `<state>/infra`): the checkout the
+//!   program clones when it is missing and owns by construction — the program never touches a
+//!   checkout it did not clone itself.
+//! * [`Config::push_cmd`] (`QUEUE_QBATCH_PUSH_CMD`, required unless `--dry-classify`): the
+//!   opaque hand-over command run as `sh -c` with `<cmd> "$1" "$2"` (tag, tip) in the work
+//!   checkout, the same idiom as `QUEUE_LAND_CMD` in `run.rs`.
+//! * [`Config::verdicts_file`] (`QUEUE_QBATCH_VERDICTS_FILE`, required): where verdict lines
+//!   for accepted chains are appended; the caller commits that file.
+//! * [`Config::runner_suite`] (`QUEUE_QBATCH_RUNNER_SUITE`, required unless `--dry-classify`):
+//!   the runner-suite binary (by path, never imported) whose `render` job must pass an entry.
+//! * [`Config::no_home_attr`] (`QUEUE_QBATCH_NO_HOME_ATTR`, default
+//!   `.#checks.x86_64-linux.no-home-in-names`): the nix attribute of the no-home-names check.
+//! * [`Config::clone_url`] (`QUEUE_QBATCH_CLONE_URL`): the clone source when the work checkout
+//!   is missing; unset derives `https://<QUEUE_FORGE>/<repo>.git` (tests name a local bare repo).
+//! * [`Config::forge`] (`QUEUE_FORGE`) and [`ReplayConfig::repo`] together derive that clone
+//!   URL; neither is ever a literal private host in this module.
 //!
 //! A chain is [`Kind::H`] when every changed file is a shared list file, [`Kind::M`] when some
 //! are, [`Kind::G`] when none are. [`Candidate::lines`] is the same-lines fingerprint of the
@@ -34,10 +52,28 @@
 //! one entry at a time and HEAD never advances on failure. [`prepare_union`] follows the stopgap:
 //! `.git/info/attributes` gains `merge=union` for every hot file present in the work checkout, so
 //! shared list files cannot conflict.
+//!
+//! The slice-03 driver ([`run`]) groups the candidates ([`group_entries`]): `h<round>` holds
+//! every list-only chain union-merged onto `origin/main`; `m<round>x<k>` holds `group` mixed
+//! chains per entry, stacked cumulatively on top of `h` (`x1`, `x2`, …); `g<round>x<k>` holds
+//! `group` other chains per entry, each entry independent on `origin/main`. An entry therefore
+//! holds at most `group` chains (default 6), so one red change rejects alone. Every candidate
+//! either lands in an entry, is excluded by `sent`/`skip`, or is logged in `out` with its
+//! reason — nothing waits unowned. The local check per entry (before hand-over) is the runner
+//! suite of the entry tip: its `render` job must pass and no other job may fail except
+//! `history`/`verify`, and the no-home-names check must pass. A failed entry logs every
+//! accepted name with `local check failed in <tag>` and its chains get no verdict lines and no
+//! `sent` lines. On success the verdict lines are appended to the caller's verdicts file, the
+//! entry is pushed with the opaque push command, the refs file records `tag<TAB>tip<TAB>rc`
+//! plus the names, and only `rc == 0` appends `name<TAB>tag` lines to the sent file. Exit `0`
+//! when the round completed (entries may individually fail, as in the stopgap), `1` on a fatal
+//! setup error, `2` on missing configuration.
 
 use crate::gitproc::Git;
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// How much of a chain's diff is shared list files: list-only, mixed, or other files only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,12 +112,66 @@ pub struct Config {
     pub hot_suffixes: Vec<String>,
     /// `QUEUE_QBATCH_SIGN` != `0` (default true; used by slice 02).
     pub sign: bool,
+    /// `QUEUE_QBATCH_STATE` (required for the slice-03 driver): the one state directory the
+    /// `log`, `out`, `refs` and `sent` files live under. Empty when unset; [`run`] refuses
+    /// an empty state directory with exit 2 naming the variable.
+    pub state_dir: PathBuf,
+    /// `QUEUE_QBATCH_WORK` (default `<state>/infra`): the work checkout this program owns by
+    /// construction — cloned when missing, never a checkout somebody else owns.
+    pub work_dir: PathBuf,
+    /// `QUEUE_QBATCH_PUSH_CMD` (required unless `--dry-classify`): the opaque hand-over
+    /// command, run as `sh -c '<cmd> "$1" "$2"' -- <tag> <tip>` in the work checkout.
+    pub push_cmd: String,
+    /// `QUEUE_QBATCH_VERDICTS_FILE` (required): where verdict lines of accepted chains are
+    /// appended; the caller commits this file.
+    pub verdicts_file: PathBuf,
+    /// `QUEUE_QBATCH_RUNNER_SUITE` (required unless `--dry-classify`): the runner-suite
+    /// binary, invoked by path, whose `render` job must pass every entry tip.
+    pub runner_suite: PathBuf,
+    /// `QUEUE_QBATCH_NO_HOME_ATTR` (default `.#checks.x86_64-linux.no-home-in-names`): the
+    /// attribute whose `nix build` is the no-home-names check of the local gate.
+    pub no_home_attr: String,
+    /// `QUEUE_QBATCH_CLONE_URL`: the clone source for a missing work checkout; empty derives
+    /// `https://<QUEUE_FORGE>/<repo>.git` in [`run`].
+    pub clone_url: String,
+    /// `QUEUE_FORGE`: the forge's web address, only used to derive the clone URL.
+    pub forge: String,
+}
+
+impl Default for Config {
+    /// The slice 01–02 tests build `Config` literals for the planning and replay halves; the
+    /// driver fields default to empty (no state directory, no push command) so those literals
+    /// keep reading only what they set. [`run`] still refuses the empty ones with exit 2.
+    fn default() -> Self {
+        Self {
+            chains_dir: PathBuf::new(),
+            source_dir_name: "infra-corbet-ch".to_owned(),
+            group: 6,
+            hot_suffixes: vec![
+                "release-permit.toml".to_owned(),
+                "forge-state.json".to_owned(),
+            ],
+            sign: true,
+            state_dir: PathBuf::new(),
+            work_dir: PathBuf::new(),
+            push_cmd: String::new(),
+            verdicts_file: PathBuf::new(),
+            runner_suite: PathBuf::new(),
+            no_home_attr: ".#checks.x86_64-linux.no-home-in-names".to_owned(),
+            clone_url: String::new(),
+            forge: String::new(),
+        }
+    }
 }
 
 impl Config {
     /// Read the environment through `get`. `QUEUE_QBATCH_CHAINS` is required; an unparseable
     /// `QUEUE_QBATCH_GROUP` falls back to the default, as [`crate::run::Config::from_env`]
-    /// does for its numbers.
+    /// does for its numbers — a group of 0 is raised to 1 in [`group_entries`], where the
+    /// chunk size matters. The slice-03 driver variables are read with their defaults here
+    /// (empty when unset, `<state>/infra` for the work dir, the declared attribute default);
+    /// [`run`] is the one that refuses a missing required variable with exit 2, so that
+    /// `--dry-classify` can run without a push command or a runner suite.
     pub fn from_env(get: &dyn Fn(&str) -> Option<String>) -> Result<Self, &'static str> {
         let chains = get("QUEUE_QBATCH_CHAINS").filter(|v| !v.is_empty());
         let chains_dir = PathBuf::from(chains.ok_or("QUEUE_QBATCH_CHAINS")?);
@@ -90,6 +180,7 @@ impl Config {
             .unwrap_or_else(|| "infra-corbet-ch".to_owned());
         let group = get("QUEUE_QBATCH_GROUP")
             .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|g| *g > 0)
             .unwrap_or(6);
         let hot_suffixes = match get("QUEUE_QBATCH_HOT")
             .map(|v| v.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
@@ -102,12 +193,36 @@ impl Config {
             ],
         };
         let sign = get("QUEUE_QBATCH_SIGN").is_none_or(|v| v.trim() != "0");
+        let non_empty = |name: &str| get(name).filter(|v| !v.trim().is_empty());
+        let state_dir = PathBuf::from(non_empty("QUEUE_QBATCH_STATE").unwrap_or_default());
+        let work_dir = match non_empty("QUEUE_QBATCH_WORK") {
+            Some(w) => PathBuf::from(w),
+            None if !state_dir.as_os_str().is_empty() => state_dir.join("infra"),
+            None => PathBuf::new(),
+        };
+        let push_cmd = non_empty("QUEUE_QBATCH_PUSH_CMD").unwrap_or_default();
+        let verdicts_file =
+            PathBuf::from(non_empty("QUEUE_QBATCH_VERDICTS_FILE").unwrap_or_default());
+        let runner_suite =
+            PathBuf::from(non_empty("QUEUE_QBATCH_RUNNER_SUITE").unwrap_or_default());
+        let no_home_attr = non_empty("QUEUE_QBATCH_NO_HOME_ATTR")
+            .unwrap_or_else(|| ".#checks.x86_64-linux.no-home-in-names".to_owned());
+        let clone_url = non_empty("QUEUE_QBATCH_CLONE_URL").unwrap_or_default();
+        let forge = non_empty("QUEUE_FORGE").unwrap_or_default();
         Ok(Self {
             chains_dir,
             source_dir_name,
             group,
             hot_suffixes,
             sign,
+            state_dir,
+            work_dir,
+            push_cmd,
+            verdicts_file,
+            runner_suite,
+            no_home_attr,
+            clone_url,
+            forge,
         })
     }
 }
@@ -525,4 +640,414 @@ pub fn replay_one(
         })
         .collect();
     Ok(Replayed { commits, verdicts })
+}
+
+/// One queue entry the driver built: its tag, its tip commit and the chain names it carries.
+/// The tag is what the push command, the refs file and the sent file all name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub tag: String,
+    pub tip: String,
+    pub names: Vec<String>,
+}
+
+/// Group the candidates of one round into entries, in driver order: the `h<round>` entry of
+/// every list-only chain, then the `m<round>x<k>` entries of the mixed chains (`group` per
+/// entry, stacked by the driver cumulatively on top of `h`), then the `g<round>x<k>` entries
+/// of the other chains (`group` per entry, independent on the main branch). Each result is
+/// `(tag, start_kind, names)` where `start_kind` is `"main"` for `h` and `g` (start on
+/// `origin/main`) and `"h"` for `m` (start on the previous entry's tip). An empty kind
+/// produces no entry; a `group` of 0 is taken as 1 so the chunking never stalls.
+pub fn group_entries(
+    cands: &[Candidate],
+    round: &str,
+    group: usize,
+) -> Vec<(String, String, Vec<String>)> {
+    let group = group.max(1);
+    let names_of = |kind: Kind| -> Vec<String> {
+        cands
+            .iter()
+            .filter(|c| c.kind == kind)
+            .map(|c| c.name.clone())
+            .collect()
+    };
+    let mut out: Vec<(String, String, Vec<String>)> = Vec::new();
+    let hot = names_of(Kind::H);
+    if !hot.is_empty() {
+        out.push((format!("h{round}"), "main".to_owned(), hot));
+    }
+    for (i, chunk) in names_of(Kind::M).chunks(group).enumerate() {
+        out.push((
+            format!("m{round}x{}", i + 1),
+            "h".to_owned(),
+            chunk.to_vec(),
+        ));
+    }
+    for (i, chunk) in names_of(Kind::G).chunks(group).enumerate() {
+        out.push((
+            format!("g{round}x{}", i + 1),
+            "main".to_owned(),
+            chunk.to_vec(),
+        ));
+    }
+    out
+}
+
+/// The UTC label (`YYYY-MM-DDTHH:MM:SSZ`) for the epoch second `ts`, by days-from-civil —
+/// the caller's preformatted label [`replay_one`] and [`run`] stamp into verdict lines, so
+/// this module needs no date library.
+pub fn utc_label(ts: i64) -> String {
+    let days = ts.div_euclid(86400);
+    let secs = ts.rem_euclid(86400);
+    let (h, mi, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+}
+
+/// [`utc_label`] of the current time: the label `cidq qbatch` stamps into its verdicts.
+pub fn utc_now_label() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    utc_label(secs)
+}
+
+fn read_names(path: &Path) -> HashSet<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text
+            .lines()
+            .map(|l| l.split('\t').next().unwrap_or("").trim().to_owned())
+            .filter(|n| !n.is_empty())
+            .collect(),
+        Err(_) => HashSet::new(),
+    }
+}
+
+fn append_text(path: &Path, text: &str) -> bool {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    let mut file = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    file.write_all(text.as_bytes()).is_ok()
+}
+
+/// The `out` reason of a [`ReplayError`]: the short word the stopgap logged next to the name.
+fn replay_reason(err: &ReplayError) -> String {
+    match err {
+        ReplayError::Conflict => "conflict".to_owned(),
+        ReplayError::LinesChanged => "lines changed".to_owned(),
+        ReplayError::ListBroken(path) => format!("broken list file {path}"),
+        ReplayError::Unsigned => "unsigned".to_owned(),
+        ReplayError::AmendFailed => "amend failed".to_owned(),
+        ReplayError::FetchFailed => "fetch failed".to_owned(),
+    }
+}
+
+/// Whether the runner-suite `output` fails an entry, by the stopgap's rule: a
+/// `runner-suite: job <name> exit [1-9]` line whose name is not `history`/`verify` is a
+/// failure, and `render exit 0` must be present.
+fn suite_failed(output: &str) -> bool {
+    let mut render_ok = false;
+    let mut bad = false;
+    for line in output.lines() {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        if w.len() >= 5 && w[0] == "runner-suite:" && w[1] == "job" && w[3] == "exit" {
+            if let Ok(n) = w[4].parse::<i32>() {
+                if w[2] == "render" && n == 0 {
+                    render_ok = true;
+                }
+                if n != 0 && w[2] != "history" && w[2] != "verify" {
+                    bad = true;
+                }
+            }
+        }
+    }
+    bad || !render_ok
+}
+
+/// `sh -c '<cmd> "$1" "$2"' -- <a> <b>` in `dir`, the exit code as the shell reports it
+/// (127 when `sh` cannot start) — the hand-over idiom of `QUEUE_LAND_CMD` in `run.rs`.
+fn sh_two(cmd: &str, a: &str, b: &str, dir: &Path) -> i32 {
+    match Command::new("sh")
+        .args(["-c", &format!("{cmd} \"$1\" \"$2\""), "--", a, b])
+        .current_dir(dir)
+        .status()
+    {
+        Ok(s) => crate::gitproc::code_of(s),
+        Err(_) => 127,
+    }
+}
+
+/// One whole `cidq qbatch <round>`: load the candidates, print and log the counts, group
+/// them into `h`/`m`/`g` entries, replay each entry in the work checkout it owns, run the
+/// local check (runner suite + no-home-names) on each entry tip, and hand the green entries
+/// to the landing queue through the push command, recording verdicts, refs and sent lines.
+///
+/// Configuration is read through `get` in a fixed order; the first missing required variable
+/// is named on standard error and is exit `2`: `QUEUE_QBATCH_STATE`, then
+/// `QUEUE_QBATCH_VERDICTS_FILE`, then whatever [`Config::from_env`] requires, then (unless
+/// `dry`) `QUEUE_QBATCH_PUSH_CMD` and `QUEUE_QBATCH_RUNNER_SUITE`. A fatal setup error
+/// (state directory, clone, fetch, main branch) is exit `1`. Otherwise the round completed
+/// and the exit is `0`, even when individual entries failed. With `dry` (`--dry-classify`)
+/// only the candidates load and the counts line prints and logs; no checkout is created and
+/// nothing is pushed.
+pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_label: &str) -> i32 {
+    let non_empty = |name: &str| get(name).filter(|v| !v.trim().is_empty());
+    let missing = |name: &str| -> i32 {
+        eprintln!("{}", crate::notice::missing_variable("queue-qbatch", name));
+        2
+    };
+    if non_empty("QUEUE_QBATCH_STATE").is_none() {
+        return missing("QUEUE_QBATCH_STATE");
+    }
+    if non_empty("QUEUE_QBATCH_VERDICTS_FILE").is_none() {
+        return missing("QUEUE_QBATCH_VERDICTS_FILE");
+    }
+    let cfg = match Config::from_env(get) {
+        Ok(c) => c,
+        Err(name) => return missing(name),
+    };
+    if !dry {
+        if cfg.push_cmd.is_empty() {
+            return missing("QUEUE_QBATCH_PUSH_CMD");
+        }
+        if cfg.runner_suite.as_os_str().is_empty() {
+            return missing("QUEUE_QBATCH_RUNNER_SUITE");
+        }
+    }
+    if std::fs::create_dir_all(&cfg.state_dir).is_err() {
+        eprintln!(
+            "queue-qbatch: cannot create the state directory {}",
+            cfg.state_dir.display()
+        );
+        return 1;
+    }
+    let log_path = cfg.state_dir.join("log");
+    let out_path = cfg.state_dir.join("out");
+    let refs_path = cfg.state_dir.join("refs");
+    let sent_path = cfg.state_dir.join("sent");
+    let say = |line: &str| {
+        println!("{line}");
+        let _ = append_text(&log_path, &format!("{line}\n"));
+    };
+
+    let sent = read_names(&sent_path);
+    let skip = read_names(&cfg.state_dir.join("skip"));
+    let candidates = load_candidates(&cfg, &sent, &skip);
+    let (mut nh, mut nm, mut ng) = (0usize, 0usize, 0usize);
+    for c in &candidates {
+        match c.kind {
+            Kind::H => nh += 1,
+            Kind::M => nm += 1,
+            Kind::G => ng += 1,
+        }
+    }
+    say(&format!(
+        "round {round}: h={nh} m={nm} g={ng} candidates={}",
+        candidates.len()
+    ));
+    if dry {
+        return 0;
+    }
+
+    // The work checkout: this program owns it by construction — cloned when its `.git` is
+    // missing, fetched hereafter. It never touches a checkout it did not clone itself.
+    let rcfg = ReplayConfig::from_env(get);
+    if !cfg.work_dir.join(".git").exists() {
+        let url = if !cfg.clone_url.is_empty() {
+            cfg.clone_url.clone()
+        } else if !cfg.forge.is_empty() {
+            format!(
+                "https://{}/{}.git",
+                cfg.forge.trim_end_matches('/'),
+                rcfg.repo
+            )
+        } else {
+            eprintln!(
+                "{}",
+                crate::notice::missing_variable("queue-qbatch", "QUEUE_QBATCH_CLONE_URL")
+            );
+            return 1;
+        };
+        if let Some(parent) = cfg.work_dir.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let url_s = url.clone();
+        let work_s = cfg.work_dir.to_string_lossy().into_owned();
+        if Git::here().run(&["clone", "-q", &url_s, &work_s]) != 0 {
+            eprintln!(
+                "queue-qbatch: cannot clone {url} into {}",
+                cfg.work_dir.display()
+            );
+            return 1;
+        }
+    }
+    let git = Git::in_dir(&cfg.work_dir);
+    // The committer identity of the work checkout, when the caller declares one; otherwise
+    // the checkout's own (or the operator's) configuration stands.
+    if let Some(name) = non_empty("QUEUE_GIT_NAME") {
+        let _ = git.run_quiet(&["config", "user.name", &name]);
+    }
+    if let Some(email) = non_empty("QUEUE_GIT_EMAIL") {
+        let _ = git.run_quiet(&["config", "user.email", &email]);
+    }
+    if git.run_quiet(&["fetch", "-q", "origin"]) != 0 {
+        eprintln!("queue-qbatch: cannot fetch in {}", cfg.work_dir.display());
+        return 1;
+    }
+    let (code, main_out) = git.capture(&["rev-parse", "origin/main"]);
+    let main_tip = main_out.trim().to_owned();
+    if code != 0 || main_tip.is_empty() {
+        eprintln!(
+            "queue-qbatch: origin/main does not resolve in {}",
+            cfg.work_dir.display()
+        );
+        return 1;
+    }
+
+    let by_name: std::collections::HashMap<&str, &Candidate> =
+        candidates.iter().map(|c| (c.name.as_str(), c)).collect();
+    let h_tag = format!("h{round}");
+    let mut h_tip: Option<String> = None;
+    let mut m_base: Option<String> = None;
+    for (tag, start_kind, names) in group_entries(&candidates, round, cfg.group) {
+        let start = if start_kind == "h" {
+            m_base
+                .clone()
+                .or_else(|| h_tip.clone())
+                .unwrap_or_else(|| main_tip.clone())
+        } else {
+            main_tip.clone()
+        };
+        let is_h = tag == h_tag;
+        let is_m = start_kind == "h";
+        if git.run_quiet(&["checkout", "-q", "-B", "work", &start]) != 0 {
+            for name in &names {
+                let _ = append_text(&out_path, &format!("{name}\tcheckout failed\n"));
+            }
+            say(&format!("{tag}: checkout failed"));
+            continue;
+        }
+        let _ = prepare_union(&git, &cfg.hot_suffixes);
+        let mut verdicts: Vec<String> = Vec::new();
+        let mut failed: Option<(String, String)> = None;
+        for name in &names {
+            let Some(cand) = by_name.get(name.as_str()) else {
+                continue;
+            };
+            match replay_one(&git, cand, &cfg, &rcfg, now_label) {
+                Ok(played) => verdicts.extend(played.verdicts),
+                Err(err) => {
+                    failed = Some((name.clone(), replay_reason(&err)));
+                    break;
+                }
+            }
+        }
+        if let Some((name, reason)) = &failed {
+            let _ = append_text(&out_path, &format!("{name}\t{reason}\n"));
+            let _ = git.run_quiet(&["reset", "-q", "--hard", &start]);
+            say(&format!("{tag}: abandoned ({name}: {reason})"));
+            continue;
+        }
+        let (code, head_out) = git.capture(&["rev-parse", "HEAD"]);
+        let tip = head_out.trim().to_owned();
+        if code != 0 || tip.is_empty() {
+            for name in &names {
+                let _ = append_text(&out_path, &format!("{name}\tlocal check failed in {tag}\n"));
+            }
+            say(&format!("{tag}: local check failed"));
+            continue;
+        }
+        let entry = Entry {
+            tag: tag.clone(),
+            tip: tip.clone(),
+            names: names.clone(),
+        };
+
+        // The local check: the runner suite of the entry tip (its `render` job green, no
+        // other job red but `history`/`verify`) and the no-home-names build.
+        let suite_ok = match Command::new(&cfg.runner_suite)
+            .args([cfg.work_dir.to_string_lossy().into_owned(), tip.clone()])
+            .current_dir(&cfg.work_dir)
+            .output()
+        {
+            Ok(out) => {
+                let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+                text.push_str(&String::from_utf8_lossy(&out.stderr));
+                !suite_failed(&text)
+            }
+            Err(_) => false,
+        };
+        let nix_ok = Command::new("nix")
+            .args([
+                "build",
+                "--no-link",
+                "--no-write-lock-file",
+                cfg.no_home_attr.as_str(),
+            ])
+            .current_dir(&cfg.work_dir)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !suite_ok || !nix_ok {
+            for name in &entry.names {
+                let _ = append_text(&out_path, &format!("{name}\tlocal check failed in {tag}\n"));
+            }
+            let _ = git.run_quiet(&["reset", "-q", "--hard", &start]);
+            say(&format!("{tag}: local check failed"));
+            continue;
+        }
+
+        // Hand-over and recording: verdicts first (the caller commits that file), then the
+        // opaque push, then the refs row; only a green push marks the names sent.
+        let mut verdict_text = String::new();
+        for v in &verdicts {
+            verdict_text.push_str(v);
+            verdict_text.push('\n');
+        }
+        let _ = append_text(&cfg.verdicts_file, &verdict_text);
+        let rc = sh_two(&cfg.push_cmd, &entry.tag, &entry.tip, &cfg.work_dir);
+        let mut refs_line = format!("{}\t{}\t{rc}", entry.tag, entry.tip);
+        for name in &entry.names {
+            refs_line.push('\t');
+            refs_line.push_str(name);
+        }
+        refs_line.push('\n');
+        let _ = append_text(&refs_path, &refs_line);
+        if rc == 0 {
+            let mut sent_text = String::new();
+            for name in &entry.names {
+                sent_text.push_str(&format!("{name}\t{}\n", entry.tag));
+            }
+            let _ = append_text(&sent_path, &sent_text);
+        }
+        say(&format!("{}: pushed {} rc={rc}", entry.tag, entry.tip));
+        if is_h {
+            h_tip = Some(entry.tip.clone());
+        } else if is_m {
+            m_base = Some(entry.tip.clone());
+        }
+        // `work` stays at this entry's tip, as the stopgap left it; the next entry starts
+        // from its own resolved start.
+    }
+    0
 }

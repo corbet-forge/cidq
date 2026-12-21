@@ -16,7 +16,7 @@ This letter holds the packages of the queue, each in a directory of one Cargo wo
 
 | Package | Kind | What |
 |---|---|---|
-| `cidq` | library and binary | `cidq land <sha40>`, `cidq land-remote <sha40>`, `cidq run`, `cidq waiting`, `cidq regen [--config <path>] [--list \| --check]` |
+| `cidq` | library and binary | `cidq land <sha40>`, `cidq land-remote <sha40>`, `cidq run`, `cidq waiting`, `cidq regen [--config <path>] [--list \| --check]`, `cidq qbatch <round> [--dry-classify]` |
 | `cidqt` | library | the library behind `cidq waiting` (its waiting-ref age probe) and `cidq regen` (its declared generated-file regeneration) |
 | `cidqglass` | library and binary | `queue-break-glass` (the one manual path to main; standalone, depending on neither `cidq` nor `cidf`) |
 | `cfrgq` | library | the landing queue and read-only facts port of `cfrg` |
@@ -113,6 +113,45 @@ string with arguments works.
 | `QUEUE_BATCH_MAX_AGE` | optional: seconds after which a stale batch ref is pruned; default `21600` |
 | `QUEUE_GIT_NAME`, `QUEUE_GIT_EMAIL` | optional: the identity of the batch merge commits; defaults are the repository's queue identity |
 | `QUEUE_AUTOMATION_TRAILER` | optional: the trailer `batch` stamps on its merge commits; default from `cidq::batch` |
+
+## `cidq qbatch <round> [--dry-classify]`
+
+One reviewed round of the queue: classify the reviewed chains (`h` list-only, `m` mixed, `g` other), replay them into small queue entries in a work checkout the program owns, locally check each entry, and hand the green entries to the landing queue (`cidq run` owns landing; this command only pushes entries to it). An entry holds at most `QUEUE_QBATCH_GROUP` chains (default 6), so one red change rejects alone. Every candidate either lands in an entry, is excluded by the state directory's `sent`/`skip` lists, or is logged in the state directory's `out` file with its reason — nothing waits unowned.
+
+Entry shape, for round `r1`:
+
+| Tag | Holds | Starts on |
+|---|---|---|
+| `h<r1>` | every list-only chain, union-merged | `origin/main` |
+| `m<r1>x<k>` | `group` mixed chains per entry, `x1`, `x2`, … | stacked cumulatively on top of `h` |
+| `g<r1>x<k>` | `group` other chains per entry, `x1`, `x2`, … | `origin/main` (each entry independent) |
+
+The local check of an entry (before hand-over) is its tip's runner suite: the `render` job must pass and no other job may fail except `history`/`verify`, and the no-home-names check (`nix build --no-link --no-write-lock-file <no_home_attr>`) must pass. A failed entry logs every accepted name with `local check failed in <tag>`; its chains get no verdict lines and no `sent` lines. A candidate whose replay conflicts is logged with its reason and its entry is abandoned; the round still exits `0`.
+
+On success the verdicts (`LAND …-samelines-…` lines, one per replayed commit) are appended to `QUEUE_QBATCH_VERDICTS_FILE` — committing that file stays the caller's step — the entry is pushed with `sh -c '<QUEUE_QBATCH_PUSH_CMD> "$1" "$2"' -- <tag> <tip>` in the work checkout, `refs` records `tag<TAB>tip<TAB>rc<TAB>names…`, and only `rc = 0` appends `name<TAB>tag` lines to `sent`. The state directory holds `log` (candidate counts per kind, per-entry local-check outcome and push rc), `out`, `refs`, `sent` and an optional `skip`. With `--dry-classify` only the candidates load and the counts line prints and logs; no checkout is created and nothing is pushed.
+
+| Variable | Meaning |
+|---|---|
+| `QUEUE_QBATCH_CHAINS` | required: where the chains and their `SUMMARY.tsv` live |
+| `QUEUE_QBATCH_STATE` | required: the one state directory (`log`, `out`, `refs`, `sent`) |
+| `QUEUE_QBATCH_VERDICTS_FILE` | required: where verdict lines of accepted chains are appended |
+| `QUEUE_QBATCH_PUSH_CMD` | required unless `--dry-classify`: the hand-over command run as `<it> <tag> <tip>` |
+| `QUEUE_QBATCH_RUNNER_SUITE` | required unless `--dry-classify`: the runner-suite binary, invoked by path |
+| `QUEUE_QBATCH_WORK` | optional: the work checkout; default `<state>/infra` |
+| `QUEUE_QBATCH_CLONE_URL` | optional: clone source when the work checkout is missing; derived from `QUEUE_FORGE` and `QUEUE_QBATCH_REPO` |
+| `QUEUE_QBATCH_GROUP` | optional: chains per entry; default `6` |
+| `QUEUE_QBATCH_HOT` | optional: the shared list files, space-separated; default `release-permit.toml forge-state.json` |
+| `QUEUE_QBATCH_SOURCE_DIR` | optional: a chain's source checkout name inside its directory; default `infra-corbet-ch` |
+| `QUEUE_QBATCH_SIGN` | optional: `0` turns the replay's signing off; default on |
+| `QUEUE_QBATCH_REPO` | optional: the repository named in verdict lines; default `corbet-infra/infra-corbet-ch` |
+| `QUEUE_QBATCH_NO_HOME_ATTR` | optional: the no-home-names attribute; default `.#checks.x86_64-linux.no-home-in-names` |
+| `QUEUE_QBATCH_IPMI_TRAILER` | optional: the trailer an `ipmi` tip gains; default from `cidq::qbatch` |
+
+| Exit | Meaning |
+|---|---|
+| 0 | the round completed (entries may individually fail) |
+| 1 | a fatal setup error (state directory, clone, fetch, `origin/main`) |
+| 2 | a required variable is missing; it is named |
 
 ## `cidq waiting`
 
