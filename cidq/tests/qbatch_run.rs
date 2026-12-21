@@ -1,9 +1,11 @@
 //! `cidq::qbatch` run: the `h`/`m`/`g` grouping, the `--dry-classify` half, and the whole
 //! round over real git with fake injected commands. The runner suite is a stub script echoing
 //! `runner-suite: job render exit 0`; the no-home-names check runs `nix build …` in the work
-//! checkout, so the test PATH-shadows a `nix` stub that exits 0 (a stub only — no real nix is
-//! invoked); the hand-over push command appends `<tag> <tip>` to a file. The clone origin is a
-//! local bare repository. Every test names its outcome.
+//! checkout, so the test PATH-shadows a `nix` stub that exits 0 through the driver's own
+//! environment (the `PATH` the `get` closure reports — a stub only, no real nix is invoked, and
+//! the test process's own `PATH` is never mutated); the hand-over push command appends
+//! `<tag> <tip>` to a file. The clone origin is a local bare repository. Every test names its
+//! outcome.
 
 use cidq::qbatch::{group_entries, utc_label, Candidate, Kind};
 use std::collections::HashMap;
@@ -201,17 +203,12 @@ impl Round {
                 pushed.display()
             ),
         );
-        // The nix build runs in the work checkout; PATH-shadow a nix that exits 0.
-        // The driver inherits this process's PATH (the env closure only supplies values),
-        // so prepend the stub dir to the real PATH as well; every stub nix exits 0, so
-        // parallel tests prepending their own dirs cannot interfere.
+        // The nix build runs in the work checkout; PATH-shadow a nix that exits 0 through
+        // the driver's environment (`PATH` from the `get` closure, applied by the driver to
+        // the child it spawns) — the test process's own PATH is never mutated, so parallel
+        // tests cannot interfere.
         let stubbin = root.join("stubbin");
         exec(&stubbin.join("nix"), "#!/bin/sh\nexit 0\n");
-        let old_path = std::env::var_os("PATH").unwrap_or_default();
-        std::env::set_var(
-            "PATH",
-            format!("{}:{}", stubbin.display(), old_path.to_string_lossy()),
-        );
 
         Self {
             _dir: dir,
@@ -266,8 +263,9 @@ impl Round {
 
     /// The environment closure of the driver: real git identity env (so the work checkout
     /// the program clones carries the test's identity through its config files), the stubs,
-    /// and the state paths. `QUEUE_QBATCH_HOT` names full relative paths because slice 02's
-    /// parse check reads them literally.
+    /// and the state paths. `QUEUE_QBATCH_HOT` is left unset, so the driver runs with the
+    /// bare default suffixes and the nested `configs/forge/release-permit.toml` must be
+    /// resolved by suffix — the masking full-path form is gone.
     fn env(&self) -> impl Fn(&str) -> Option<String> {
         let m: HashMap<String, String> = [
             (
@@ -295,7 +293,6 @@ impl Round {
                 self.origin.to_string_lossy().into_owned(),
             ),
             ("QUEUE_QBATCH_SIGN", "0".to_owned()),
-            ("QUEUE_QBATCH_HOT", format!("{HOT_TOML} forge-state.json")),
             ("QUEUE_QBATCH_REPO", "test/repo".to_owned()),
             ("QUEUE_GIT_NAME", "t".to_owned()),
             ("QUEUE_GIT_EMAIL", "t@invalid".to_owned()),
@@ -543,6 +540,173 @@ fn a_replay_conflict_abandons_its_entry_and_the_round_completes() {
     let sent = r.read(&r.state.join("sent"));
     assert!(sent.contains("chain-hot\t"));
     assert!(!sent.contains("chain-first"));
+}
+
+#[test]
+fn a_duplicate_ready_line_replays_once_and_a_space_separated_skip_excludes() {
+    let r = Round::new();
+    let th = r.chain(
+        "chain-hot",
+        "alice",
+        &[(HOT_TOML, "[rules]\npermit = 2\nmode = \"base\"\n")],
+    );
+    let tg = r.chain("chain-other", "carol", &[("hosts/y.nix", "y = 2;\n")]);
+    let ts = r.chain("chain-skipme", "dave", &[("hosts/x.nix", "x = 9;\n")]);
+    // The hot chain has two READY lines (the second must win, once); the skipped chain is
+    // named in a space-separated skip file, which the whitespace split must exclude.
+    r.summary(&[
+        ("chain-hot".to_owned(), th.clone(), "alice"),
+        ("chain-other".to_owned(), tg, "carol"),
+        ("chain-skipme".to_owned(), ts, "dave"),
+        ("chain-hot".to_owned(), th, "alice"),
+    ]);
+    write(&r.state.join("skip"), "chain-skipme other-name\n");
+    let env = r.env();
+    let code = cidq::qbatch::run(&env, "r1", true, NOW);
+    assert_eq!(code, 0);
+    let log = r.read(&r.state.join("log"));
+    assert!(
+        log.contains("h=1 m=0 g=1 candidates=2"),
+        "duplicate collapsed, space-skipped excluded: {log}"
+    );
+
+    // The full round: the hot chain replays exactly once (no LinesChanged abandonment).
+    let code = cidq::qbatch::run(&env, "r1", false, NOW);
+    assert_eq!(code, 0);
+    let pushed = r.read(&r.pushed);
+    assert!(pushed.contains("hr1 "), "h pushed once: {pushed}");
+    assert!(!pushed.contains("mr1x1"), "no mixed entry: {pushed}");
+    let out = r.read(&r.state.join("out"));
+    assert!(!out.contains("lines changed"), "no duplicate replay: {out}");
+    let sent = r.read(&r.state.join("sent"));
+    assert_eq!(
+        sent.lines()
+            .filter(|l| l.starts_with("chain-hot\t"))
+            .count(),
+        1
+    );
+    assert!(!sent.contains("chain-skipme"), "sent: {sent}");
+}
+
+#[test]
+fn a_replay_failure_logs_every_name_of_the_abandoned_entry() {
+    let r = Round::new();
+    // Two other chains both rewrite hosts/x.nix from the same base: the second conflicts,
+    // the g entry is abandoned, and BOTH names are logged in `out` with the entry's reason.
+    let t1 = r.chain("chain-first", "bob", &[("hosts/x.nix", "x = 2;\n")]);
+    let t2 = r.chain("chain-second", "carol", &[("hosts/x.nix", "x = 3;\n")]);
+    r.summary(&[
+        ("chain-first".to_owned(), t1, "bob"),
+        ("chain-second".to_owned(), t2, "carol"),
+    ]);
+    let env = r.env();
+    let code = cidq::qbatch::run(&env, "r1", false, NOW);
+    assert_eq!(code, 0);
+    let out = r.read(&r.state.join("out"));
+    assert!(out.contains("chain-second\tconflict"), "out: {out}");
+    assert!(out.contains("chain-first\tconflict"), "out: {out}");
+    assert!(!r.pushed.exists() || !r.read(&r.pushed).contains("gr1x1"));
+    let sent = r.read(&r.state.join("sent"));
+    assert!(!sent.contains("chain-first"), "sent: {sent}");
+}
+
+#[test]
+fn a_forge_with_a_scheme_derives_a_single_scheme_clone_url() {
+    let r = Round::new();
+    let th = r.chain(
+        "chain-hot",
+        "alice",
+        &[(HOT_TOML, "[rules]\npermit = 2\nmode = \"base\"\n")],
+    );
+    r.summary(&[("chain-hot".to_owned(), th, "alice")]);
+    // No QUEUE_QBATCH_CLONE_URL: the URL derives from QUEUE_FORGE + repo. With a scheme the
+    // derivation must not prepend a second one (`https://https://…` never clones).
+    let mut m: HashMap<String, String> = [
+        (
+            "QUEUE_QBATCH_CHAINS",
+            r.chains.to_string_lossy().into_owned(),
+        ),
+        ("QUEUE_QBATCH_STATE", r.state.to_string_lossy().into_owned()),
+        (
+            "QUEUE_QBATCH_VERDICTS_FILE",
+            r.verdicts.to_string_lossy().into_owned(),
+        ),
+        (
+            "QUEUE_QBATCH_PUSH_CMD",
+            r.push_stub.to_string_lossy().into_owned(),
+        ),
+        (
+            "QUEUE_QBATCH_RUNNER_SUITE",
+            r.suite.to_string_lossy().into_owned(),
+        ),
+        ("QUEUE_QBATCH_SIGN", "0".to_owned()),
+        ("QUEUE_QBATCH_REPO", "test/repo".to_owned()),
+        ("QUEUE_GIT_NAME", "t".to_owned()),
+        ("QUEUE_GIT_EMAIL", "t@invalid".to_owned()),
+        (
+            "PATH",
+            format!(
+                "{}:{}",
+                r.stubbin.display(),
+                std::env::var_os("PATH").unwrap().to_string_lossy()
+            ),
+        ),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect();
+    // The local bare origin stands for the forge web address, scheme and all: laid out as
+    // `<forge>/test/repo.git`, so the derived clone URL (scheme kept, `<repo>.git` appended)
+    // reaches it.
+    let forge_root = r.state.parent().unwrap().join("forge");
+    fs::create_dir_all(forge_root.join("test")).unwrap();
+    let _ = std::fs::rename(&r.origin, forge_root.join("test/repo.git"));
+    let forge = format!("file://{}", forge_root.display());
+    m.insert("QUEUE_FORGE".to_owned(), forge);
+    let env = move |name: &str| m.get(name).cloned();
+    let code = cidq::qbatch::run(&env, "r1", false, NOW);
+    assert_eq!(
+        code, 0,
+        "the scheme-bearing forge clones (no doubled scheme)"
+    );
+    assert!(r.work.join(".git").exists(), "the work checkout was cloned");
+    let pushed = r.read(&r.pushed);
+    assert!(pushed.contains("hr1 "), "h pushed: {pushed}");
+}
+
+#[test]
+fn an_unwritable_verdicts_file_fails_the_round_instead_of_pushing_unrecorded() {
+    let r = Round::new();
+    let th = r.chain(
+        "chain-hot",
+        "alice",
+        &[(HOT_TOML, "[rules]\npermit = 2\nmode = \"base\"\n")],
+    );
+    r.summary(&[("chain-hot".to_owned(), th, "alice")]);
+    // The verdicts path's parent is a regular file: appending creates nothing.
+    let blocker = r.state.join("blocker");
+    write(&blocker, "not a directory\n");
+    let verdicts = blocker.join("verdicts.txt");
+    let base = r.env();
+    let v = verdicts.to_string_lossy().into_owned();
+    let env = move |name: &str| {
+        if name == "QUEUE_QBATCH_VERDICTS_FILE" {
+            Some(v.clone())
+        } else {
+            base(name)
+        }
+    };
+    let code = cidq::qbatch::run(&env, "r1", false, NOW);
+    assert_eq!(
+        code, 1,
+        "a failed verdicts append is a fatal setup error, not exit 0"
+    );
+    assert!(
+        !r.pushed.exists() || !r.read(&r.pushed).contains("hr1"),
+        "nothing pushed without its verdicts recorded"
+    );
+    let sent = r.read(&r.state.join("sent"));
+    assert!(!sent.contains("chain-hot"), "sent: {sent}");
 }
 
 // ---------- 6. missing configuration ----------

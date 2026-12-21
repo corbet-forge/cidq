@@ -51,7 +51,9 @@
 //! failure it aborts the cherry-pick and resets hard to the pre-replay HEAD, so a bad chain sheds
 //! one entry at a time and HEAD never advances on failure. [`prepare_union`] follows the stopgap:
 //! `.git/info/attributes` gains `merge=union` for every hot file present in the work checkout, so
-//! shared list files cannot conflict.
+//! shared list files cannot conflict. Hot entries are suffixes matched over `git ls-files`
+//! (the bare defaults resolve the nested tracked paths), in the union list and in the parse
+//! check alike.
 //!
 //! The slice-03 driver ([`run`]) groups the candidates ([`group_entries`]): `h<round>` holds
 //! every list-only chain union-merged onto `origin/main`; `m<round>x<k>` holds `group` mixed
@@ -315,7 +317,9 @@ pub fn parse_summary_line(line: &str) -> Option<(String, String, String)> {
 
 /// Load the candidates: the `READY for the queue` chains of `<chains_dir>/SUMMARY.tsv`, minus
 /// the names in `sent` and `skip`, minus any chain with no `ctx/BASE`, a failed git call or an
-/// empty diff. Git runs in each chain's source checkout through [`Git`].
+/// empty diff. Git runs in each chain's source checkout through [`Git`]. A chain named twice
+/// is kept once — the last `READY` line wins, as in the stopgap — and the result is sorted by
+/// chain name, so a duplicate can never replay twice into one entry.
 pub fn load_candidates(
     cfg: &Config,
     sent: &HashSet<String>,
@@ -325,14 +329,23 @@ pub fn load_candidates(
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
-    let mut out = Vec::new();
+    // Deduplicate by chain name first, keeping the last READY line.
+    let mut rows: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
     for line in summary.lines() {
         let Some((name, tip, reviewer)) = parse_summary_line(line) else {
             continue;
         };
+        rows.insert(name, (tip, reviewer));
+    }
+    let mut names: Vec<String> = rows.keys().cloned().collect();
+    names.sort();
+    let mut out = Vec::new();
+    for name in names {
         if sent.contains(&name) || skip.contains(&name) {
             continue;
         }
+        let (tip, reviewer) = rows.remove(&name).unwrap();
         let chain_dir = cfg.chains_dir.join(&name);
         let base = match std::fs::read_to_string(chain_dir.join("ctx/BASE")) {
             Ok(b) => b.trim().to_owned(),
@@ -448,10 +461,18 @@ pub fn prepare_union(git: &Git, hot: &[String]) -> i32 {
     if code != 0 {
         return code;
     }
-    let present: Vec<&String> = hot
-        .iter()
-        .filter(|h| listed.lines().any(|l| l.trim() == h.as_str()))
-        .collect();
+    // Suffix match over the tracked paths, as the stopgap does: a default suffix such as
+    // `release-permit.toml` names the tracked `configs/forge/release-permit.toml`, which is
+    // the path the union attribute must carry.
+    let tracked: Vec<String> = listed.lines().map(|l| l.trim().to_owned()).collect();
+    let mut present: Vec<String> = Vec::new();
+    for h in hot {
+        for t in &tracked {
+            if t.ends_with(h.as_str()) && !present.contains(t) {
+                present.push(t.clone());
+            }
+        }
+    }
     if present.is_empty() {
         return 0;
     }
@@ -474,7 +495,7 @@ pub fn prepare_union(git: &Git, hot: &[String]) -> i32 {
         out.push('\n');
     }
     for h in &present {
-        let line = format!("{h} merge=union");
+        let line = format!("{} merge=union", h.trim());
         if !have.contains(line.as_str()) {
             out.push_str(&line);
             out.push('\n');
@@ -494,14 +515,36 @@ fn abort_and_reset(git: &Git, before: &str) {
     let _ = git.run_quiet(&["reset", "-q", "--hard", before]);
 }
 
+/// The tracked paths of the checkout `git` runs in whose path ends in one of `hot`'s
+/// suffixes, in `git ls-files` order and without duplicates: a bare default suffix such as
+/// `release-permit.toml` resolves to the tracked `configs/forge/release-permit.toml`. A
+/// `ls-files` failure yields no paths (the caller keeps its other failure). This resolution
+/// is shared by [`prepare_union`] and the parse check, so the two never drift apart.
+fn tracked_hot_paths(git: &Git, hot: &[String]) -> Vec<String> {
+    let (code, listed) = git.capture(&["ls-files"]);
+    if code != 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for line in listed.lines() {
+        let path = line.trim();
+        if hot.iter().any(|h| path.ends_with(h.as_str())) && !out.iter().any(|p| p == path) {
+            out.push(path.to_owned());
+        }
+    }
+    out
+}
+
 /// Parse every hot file in the work checkout named by `hot`: `.json` with `serde_json`,
 /// `.toml` with `toml`. A file that cannot be read or does not parse is [`ReplayError::ListBroken`]
-/// with its path. Paths are read under the checkout `git` runs in; the caller passes the
-/// checkout directory through `work_dir` (an empty path reads relative to the process cwd,
-/// which is where `Git::here` runs).
-fn check_hot_files(work_dir: &Path, hot: &[String]) -> Result<(), ReplayError> {
-    for path in hot {
-        let full = work_dir.join(path);
+/// with its path. `hot` entries are suffixes matched over the tracked paths
+/// ([`tracked_hot_paths`]), never read literally under `work_dir`, so the bare defaults
+/// resolve nested list files. Paths are read under the checkout directory the caller passes
+/// through `work_dir` (an empty path reads relative to the process cwd, which is where
+/// `Git::here` runs).
+fn check_hot_files(git: &Git, work_dir: &Path, hot: &[String]) -> Result<(), ReplayError> {
+    for path in tracked_hot_paths(git, hot) {
+        let full = work_dir.join(&path);
         let text =
             std::fs::read_to_string(&full).map_err(|_| ReplayError::ListBroken(path.clone()))?;
         if path.ends_with(".json") {
@@ -592,7 +635,7 @@ pub fn replay_one(
         return Err(refuse(git, ReplayError::LinesChanged));
     }
 
-    if let Err(err) = check_hot_files(&work_dir, &cfg.hot_suffixes) {
+    if let Err(err) = check_hot_files(git, &work_dir, &cfg.hot_suffixes) {
         return Err(refuse(git, err));
     }
 
@@ -722,12 +765,16 @@ pub fn utc_now_label() -> String {
     utc_label(secs)
 }
 
+/// The names recorded in a state file (`sent`/`skip`): the first whitespace-separated word
+/// of every line, so a space-separated skip line names every chain it lists, not only its
+/// first (the stopgap split on whitespace; a tab-separated `sent` line still yields its
+/// first field).
 fn read_names(path: &Path) -> HashSet<String> {
     match std::fs::read_to_string(path) {
         Ok(text) => text
             .lines()
-            .map(|l| l.split('\t').next().unwrap_or("").trim().to_owned())
-            .filter(|n| !n.is_empty())
+            .flat_map(|l| l.split_whitespace())
+            .map(str::to_owned)
             .collect(),
         Err(_) => HashSet::new(),
     }
@@ -785,13 +832,19 @@ fn suite_failed(output: &str) -> bool {
 }
 
 /// `sh -c '<cmd> "$1" "$2"' -- <a> <b>` in `dir`, the exit code as the shell reports it
-/// (127 when `sh` cannot start) — the hand-over idiom of `QUEUE_LAND_CMD` in `run.rs`.
-fn sh_two(cmd: &str, a: &str, b: &str, dir: &Path) -> i32 {
-    match Command::new("sh")
+/// (127 when `sh` cannot start) — the hand-over idiom of `QUEUE_LAND_CMD` in `run.rs`. The
+/// child's environment carries `env` (the driver's `get` values for the names it reads, so a
+/// caller-declared `PATH` reaches the injected commands); a name `env` does not report keeps
+/// the process environment.
+fn sh_two(cmd: &str, a: &str, b: &str, dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> i32 {
+    let mut command = Command::new("sh");
+    command
         .args(["-c", &format!("{cmd} \"$1\" \"$2\""), "--", a, b])
-        .current_dir(dir)
-        .status()
-    {
+        .current_dir(dir);
+    if let Some(path) = env("PATH") {
+        command.env("PATH", path);
+    }
+    match command.status() {
         Ok(s) => crate::gitproc::code_of(s),
         Err(_) => 127,
     }
@@ -847,7 +900,7 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
     let sent_path = cfg.state_dir.join("sent");
     let say = |line: &str| {
         println!("{line}");
-        let _ = append_text(&log_path, &format!("{line}\n"));
+        append_text(&log_path, &format!("{line}\n"));
     };
 
     let sent = read_names(&sent_path);
@@ -876,11 +929,15 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
         let url = if !cfg.clone_url.is_empty() {
             cfg.clone_url.clone()
         } else if !cfg.forge.is_empty() {
-            format!(
-                "https://{}/{}.git",
-                cfg.forge.trim_end_matches('/'),
-                rcfg.repo
-            )
+            // `QUEUE_FORGE` names the forge's web address and may carry its scheme, as
+            // `land`/`run`/`waiting` use it; only a scheme-less forge gains `https://`.
+            let forge = cfg.forge.trim_end_matches('/');
+            let base = if forge.contains("://") {
+                forge.to_owned()
+            } else {
+                format!("https://{forge}")
+            };
+            format!("{base}/{}.git", rcfg.repo)
         } else {
             eprintln!(
                 "{}",
@@ -942,7 +999,7 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
         let is_m = start_kind == "h";
         if git.run_quiet(&["checkout", "-q", "-B", "work", &start]) != 0 {
             for name in &names {
-                let _ = append_text(&out_path, &format!("{name}\tcheckout failed\n"));
+                append_text(&out_path, &format!("{name}\tcheckout failed\n"));
             }
             say(&format!("{tag}: checkout failed"));
             continue;
@@ -963,7 +1020,11 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
             }
         }
         if let Some((name, reason)) = &failed {
-            let _ = append_text(&out_path, &format!("{name}\t{reason}\n"));
+            // The whole entry is abandoned (the slice-03 contract), but every one of its
+            // chains is logged with the reason — nothing of an abandoned entry waits unowned.
+            for n in &names {
+                append_text(&out_path, &format!("{n}\t{reason}\n"));
+            }
             let _ = git.run_quiet(&["reset", "-q", "--hard", &start]);
             say(&format!("{tag}: abandoned ({name}: {reason})"));
             continue;
@@ -972,7 +1033,7 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
         let tip = head_out.trim().to_owned();
         if code != 0 || tip.is_empty() {
             for name in &names {
-                let _ = append_text(&out_path, &format!("{name}\tlocal check failed in {tag}\n"));
+                append_text(&out_path, &format!("{name}\tlocal check failed in {tag}\n"));
             }
             say(&format!("{tag}: local check failed"));
             continue;
@@ -984,12 +1045,16 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
         };
 
         // The local check: the runner suite of the entry tip (its `render` job green, no
-        // other job red but `history`/`verify`) and the no-home-names build.
-        let suite_ok = match Command::new(&cfg.runner_suite)
+        // other job red but `history`/`verify`) and the no-home-names build. Both children
+        // carry the caller's `PATH` when `get` reports one, over the process environment.
+        let mut suite_cmd = Command::new(&cfg.runner_suite);
+        suite_cmd
             .args([cfg.work_dir.to_string_lossy().into_owned(), tip.clone()])
-            .current_dir(&cfg.work_dir)
-            .output()
-        {
+            .current_dir(&cfg.work_dir);
+        if let Some(path) = get("PATH") {
+            suite_cmd.env("PATH", path);
+        }
+        let suite_ok = match suite_cmd.output() {
             Ok(out) => {
                 let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
                 text.push_str(&String::from_utf8_lossy(&out.stderr));
@@ -997,20 +1062,22 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
             }
             Err(_) => false,
         };
-        let nix_ok = Command::new("nix")
+        let mut nix_cmd = Command::new("nix");
+        nix_cmd
             .args([
                 "build",
                 "--no-link",
                 "--no-write-lock-file",
                 cfg.no_home_attr.as_str(),
             ])
-            .current_dir(&cfg.work_dir)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+            .current_dir(&cfg.work_dir);
+        if let Some(path) = get("PATH") {
+            nix_cmd.env("PATH", path);
+        }
+        let nix_ok = nix_cmd.status().map(|s| s.success()).unwrap_or(false);
         if !suite_ok || !nix_ok {
             for name in &entry.names {
-                let _ = append_text(&out_path, &format!("{name}\tlocal check failed in {tag}\n"));
+                append_text(&out_path, &format!("{name}\tlocal check failed in {tag}\n"));
             }
             let _ = git.run_quiet(&["reset", "-q", "--hard", &start]);
             say(&format!("{tag}: local check failed"));
@@ -1018,27 +1085,49 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
         }
 
         // Hand-over and recording: verdicts first (the caller commits that file), then the
-        // opaque push, then the refs row; only a green push marks the names sent.
+        // opaque push, then the refs row; only a green push marks the names sent. Every
+        // append is checked: a verdicts append that fails abandons the entry before any
+        // push (an entry is never pushed unrecorded), and a refs/sent append that fails
+        // after a push is a fatal setup error (exit 1) — the push happened, but the names
+        // must not be silently re-queued next round.
         let mut verdict_text = String::new();
         for v in &verdicts {
             verdict_text.push_str(v);
             verdict_text.push('\n');
         }
-        let _ = append_text(&cfg.verdicts_file, &verdict_text);
-        let rc = sh_two(&cfg.push_cmd, &entry.tag, &entry.tip, &cfg.work_dir);
+        if !append_text(&cfg.verdicts_file, &verdict_text) {
+            eprintln!(
+                "queue-qbatch: cannot append the verdicts of {tag} to {}",
+                cfg.verdicts_file.display()
+            );
+            return 1;
+        }
+        let rc = sh_two(&cfg.push_cmd, &entry.tag, &entry.tip, &cfg.work_dir, get);
         let mut refs_line = format!("{}\t{}\t{rc}", entry.tag, entry.tip);
         for name in &entry.names {
             refs_line.push('\t');
             refs_line.push_str(name);
         }
         refs_line.push('\n');
-        let _ = append_text(&refs_path, &refs_line);
+        if !append_text(&refs_path, &refs_line) {
+            eprintln!(
+                "queue-qbatch: cannot record the refs row of {tag} in {}",
+                refs_path.display()
+            );
+            return 1;
+        }
         if rc == 0 {
             let mut sent_text = String::new();
             for name in &entry.names {
                 sent_text.push_str(&format!("{name}\t{}\n", entry.tag));
             }
-            let _ = append_text(&sent_path, &sent_text);
+            if !append_text(&sent_path, &sent_text) {
+                eprintln!(
+                    "queue-qbatch: cannot record the sent names of {tag} in {}",
+                    sent_path.display()
+                );
+                return 1;
+            }
         }
         say(&format!("{}: pushed {} rc={rc}", entry.tag, entry.tip));
         if is_h {

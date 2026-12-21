@@ -24,7 +24,7 @@ fn main() -> ExitCode {
             let mut stderr = std::io::stderr().lock();
             cidqt::regen::run(&args[1..], &env, &mut stdout, &mut stderr)
         }
-        Some("qbatch") if args.len() == 2 => {
+        Some("qbatch") if args.len() == 2 && args[1] != "--dry-classify" => {
             cidq::qbatch::run(&env, &args[1], false, &cidq::qbatch::utc_now_label())
         }
         Some("qbatch") if args.len() == 3 && args[2] == "--dry-classify" => {

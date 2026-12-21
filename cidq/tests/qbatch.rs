@@ -322,6 +322,44 @@ fn load_candidates_returns_the_unsent_parseable_chains_classified() {
 }
 
 #[test]
+fn load_candidates_deduplicates_by_name_last_ready_wins_and_sorts() {
+    let dir = tempfile::tempdir().unwrap();
+    let chains = dir.path().join("chains");
+    fs::create_dir_all(&chains).unwrap();
+
+    let (_bz, tip_zeta) = make_chain(&chains, "chain-zeta", &[("hosts/x.nix", "x = 9;\n")], true);
+    let (_ba, tip_alpha) = make_chain(&chains, "chain-alpha", &[("hosts/x.nix", "x = 8;\n")], true);
+    let (_bd, tip_dup1) = make_chain(&chains, "chain-dup", &[("hosts/x.nix", "x = 7;\n")], true);
+    // A second tip for the same chain, committed on top of the first in its source checkout.
+    let dup_src = chains.join("chain-dup/infra-corbet-ch");
+    write(&dup_src.join("hosts/y.nix"), "y = 7;\n");
+    git(&dup_src, &["add", "-A"]);
+    git(&dup_src, &["commit", "-q", "-m", "tip2"]);
+    let tip_dup2 = git(&dup_src, &["rev-parse", "HEAD"]);
+
+    // Deliberately out of order, with the duplicate READY line last (it must win).
+    let summary = format!(
+        "chain-zeta\tc\ttip {tip_zeta} READY for the queue LAND by carol\n\
+         chain-dup\tc\ttip {tip_dup1} READY for the queue LAND by alice\n\
+         chain-alpha\tc\ttip {tip_alpha} READY for the queue LAND by bob\n\
+         chain-dup\tc\ttip {tip_dup2} READY for the queue LAND by dave\n"
+    );
+    write(&chains.join("SUMMARY.tsv"), &summary);
+
+    let cfg = Config::from_env(&|name: &str| match name {
+        "QUEUE_QBATCH_CHAINS" => Some(chains.to_string_lossy().into_owned()),
+        _ => None,
+    })
+    .unwrap();
+    let candidates = load_candidates(&cfg, &HashSet::new(), &HashSet::new());
+    let names: Vec<&str> = candidates.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["chain-alpha", "chain-dup", "chain-zeta"]);
+    let dup = candidates.iter().find(|c| c.name == "chain-dup").unwrap();
+    assert_eq!(dup.tip, tip_dup2, "the last READY line for a chain wins");
+    assert_eq!(dup.reviewer, "dave");
+}
+
+#[test]
 fn load_candidates_without_a_summary_reads_no_chains() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config {

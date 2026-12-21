@@ -240,6 +240,32 @@ fn prepare_union_lists_each_present_hot_file_once() {
     assert!(f.clean());
 }
 
+#[test]
+fn prepare_union_matches_nested_files_by_default_suffixes() {
+    // The defaults are bare suffixes: `configs/forge/release-permit.toml` is present in the
+    // checkout, so the suffix match must list the tracked path, never the bare suffix.
+    let f = Fixture::new();
+    let hot = vec![
+        "release-permit.toml".to_owned(),
+        "forge-state.json".to_owned(),
+    ];
+    assert_eq!(prepare_union(&f.work_git, &hot), 0);
+    let attrs = fs::read_to_string(f.work.join(".git/info/attributes")).unwrap();
+    assert!(
+        attrs.contains(&format!("{HOT_TOML} merge=union")),
+        "nested hot path listed by its tracked path: {attrs}"
+    );
+    assert!(
+        attrs.contains("forge-state.json merge=union"),
+        "root hot path listed: {attrs}"
+    );
+    assert!(
+        !attrs.contains("\nrelease-permit.toml merge=union")
+            && !attrs.starts_with("release-permit.toml merge=union"),
+        "the bare suffix is never written as a path: {attrs}"
+    );
+}
+
 // ---------- 1. happy path ----------
 
 #[test]
@@ -375,6 +401,35 @@ fn a_replay_leaving_a_hot_file_unparseable_is_list_broken_and_resets() {
         fs::read_to_string(f.work.join("forge-state.json")).unwrap(),
         "{\"v\": 1}\n"
     );
+}
+
+#[test]
+fn replay_with_default_hot_suffixes_checks_the_nested_list_files() {
+    // With the bare default suffixes the hot parse check must find the nested
+    // `configs/forge/release-permit.toml` (suffix match over tracked paths), not read
+    // `release-permit.toml` at the root and fail ListBroken on every replay.
+    let f = Fixture::new();
+    let (base, tip, src) = f.source(
+        "defaults",
+        &[vec![
+            (HOT_TOML, "[rules]\npermit = 2\nmode = \"base\"\n"),
+            ("forge-state.json", "{\"v\": 2}\n"),
+        ]],
+    );
+    let mut cand = f.candidate("defaults", &base, &tip, &src, "alice");
+    cand.kind = Kind::H;
+    let default_cfg = Config {
+        hot_suffixes: vec![
+            "release-permit.toml".to_owned(),
+            "forge-state.json".to_owned(),
+        ],
+        ..cfg(false)
+    };
+    let _ = prepare_union(&f.work_git, &default_cfg.hot_suffixes);
+    let played = replay_one(&f.work_git, &cand, &default_cfg, &rcfg(), NOW)
+        .expect("default suffixes resolve nested hot files");
+    assert_eq!(played.commits.len(), 1);
+    assert!(f.clean());
 }
 
 // ---------- 6. ipmi trailer ----------

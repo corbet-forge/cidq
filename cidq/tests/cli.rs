@@ -134,6 +134,41 @@ fn regen_with_bad_flags_is_usage_and_exits_two() {
 }
 
 #[test]
+fn qbatch_usage_and_arity_are_enforced() {
+    // No round, too many rounds, and a `--dry-classify` in the round's place are usage
+    // (exit 2, usage on stderr) — never a round named `--dry-classify`.
+    for args in [
+        &["qbatch"][..],
+        &["qbatch", "r1", "extra", "extra"][..],
+        &["qbatch", "--dry-classify"][..],
+        &["qbatch", "r1", "--bogus"][..],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(stdout(&out), "", "{args:?}");
+        assert_eq!(stderr(&out), format!("{USAGE}\n"), "{args:?}");
+    }
+}
+
+#[test]
+fn qbatch_reaches_the_subcommand_and_requires_the_state_variable() {
+    // A well-formed round reaches the driver, which names the missing state variable.
+    for args in [
+        &["qbatch", "r1"][..],
+        &["qbatch", "r1", "--dry-classify"][..],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(stdout(&out), "", "{args:?}");
+        assert!(
+            stderr(&out).contains("QUEUE_QBATCH_STATE"),
+            "stderr names the state variable for {args:?}: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
 fn waiting_reaches_the_subcommand_and_requires_queue_forge() {
     let out = run(&["waiting"]);
     assert_eq!(out.status.code(), Some(2));
