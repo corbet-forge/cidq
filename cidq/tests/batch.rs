@@ -689,6 +689,34 @@ fn regen_does_not_run_on_a_fast_forward_batch() {
     assert_eq!(git_in(&f.work, &["rev-parse", "HEAD"]), before);
 }
 
+/// A stack of replayed commits has no merge commit, yet its generated files were made for
+/// other parents: the mark `cidq qbatch` leaves on them has the generator run.
+#[test]
+fn regen_runs_on_a_fast_forward_of_replayed_commits() {
+    let (f, gen2) = regen_fixture();
+    git_in(&f.work, &["checkout", "-q", "-B", "batch", "main"]);
+    write(&f.work.join("z.rule"), "");
+    git_in(&f.work, &["add", "z.rule"]);
+    git_in(
+        &f.work,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "z (replayed)",
+            "-m",
+            "Queue-Replayed: true",
+        ],
+    );
+    let sink = TestSink::default();
+    let b = f.batch(&sink, gen_cfg(&gen2));
+    assert!(b.regen_after_merge(&["z".to_owned()]));
+    assert_eq!(
+        fs::read_to_string(f.work.join("count.txt")).unwrap().trim(),
+        "1"
+    );
+}
+
 #[test]
 fn regen_runs_on_a_fast_forward_with_a_flake_update_trailer() {
     // Generated case 4e: a fast-forward batch whose commit is a keyless lock update

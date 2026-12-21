@@ -32,6 +32,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The default `Queue-Automation:` trailer of a regen-after-merge commit.
 pub const DEFAULT_AUTOMATION_TRAILER: &str = "cidq run regen_after_merge";
+/// The trailer `cidq qbatch` puts on a chain it replayed onto another commit than the chain's
+/// base: a textual merge without a merge commit, which can leave generated files stale.
+pub const REPLAYED_TRAILER: &str = "Queue-Replayed: true";
 
 /// The conditions a batch run needs beyond git and the forge.
 #[derive(Debug, Clone)]
@@ -290,8 +293,8 @@ impl<'a> Batch<'a> {
     }
 
     /// [`regen_after_merge`]: after the refs are merged, regenerate once when the batch holds a merge
-    /// commit or a `Generated-by: flake-update` trailer. A failed generator, a touched signed path or a
-    /// refused commit leaves the batch as merged; it never fails the run. Returns `true` committed.
+    /// commit, a replayed commit ([`REPLAYED_TRAILER`]) or a `Generated-by: flake-update` trailer. A
+    /// failed generator, a touched signed path or a refused commit leaves the batch as merged; it never fails the run. Returns `true` committed.
     pub fn regen_after_merge(&self, kept: &[String]) -> bool {
         if self.cfg.generated_cmd.trim().is_empty() {
             return false;
@@ -527,11 +530,13 @@ impl<'a> Batch<'a> {
         }
         let (code, out) = self.git.capture(&[
             "log",
-            "--format=%(trailers:key=Generated-by,valueonly)",
+            "--format=%(trailers:key=Generated-by)%(trailers:key=Queue-Replayed)",
             "origin/main..HEAD",
         ]);
         if code == 0 {
-            return out.lines().any(|l| l.trim() == "flake-update");
+            return out
+                .lines()
+                .any(|l| l.trim() == "Generated-by: flake-update" || l.trim() == REPLAYED_TRAILER);
         }
         false
     }
