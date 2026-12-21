@@ -16,8 +16,10 @@ This letter holds the packages of the queue, each in a directory of one Cargo wo
 
 | Package | Kind | What |
 |---|---|---|
-| `cidq` | library and binary | `cidq land <sha40>`, `cidq land-remote <sha40>` |
-| `cidqglass` | library and binary | `queue-break-glass` (the one manual path to main; its own program, depending on neither `cidq` nor `cidf`) |
+| `cidq` | library and binary | `cidq land <sha40>`, `cidq land-remote <sha40>`, `cidq run`, `cidq waiting`, `cidq regen [--config <path>] [--list \| --check]` |
+| `cidqt` | library | the library behind `cidq waiting` (its waiting-ref age probe) and `cidq regen` (its declared generated-file regeneration) |
+| `cidqglass` | library and binary | `queue-break-glass` (the one manual path to main; standalone, depending on neither `cidq` nor `cidf`) |
+| `cfrgq` | library | the landing queue and read-only facts port of `cfrg` |
 
 ## `cidq land <sha40>`
 
@@ -83,6 +85,73 @@ One behaviour is kept on purpose and named here, unchanged: the waiting list is 
 shell a failing fetch ends the process substitution, so the list read is EMPTY and the drain says
 `the queue is empty`. The Rust [`Run::waiting`](cidq/src/lock.rs) keeps that: a failed fetch reads as an empty
 queue.
+
+## `cidq run`
+
+One whole queue run: take the queue lock (`refs/queue-lock/<run id>` on the forge, by a non-force push — see "The queue lock" above), then drain the waiting refs in
+rounds. Each round builds a batch on a `queue-batch/<run id>-<seq>` ref, lets the declared workflows judge it, bisects on red (splitting refs known red on their own tip off
+to run alone), and lands a green batch through `$QUEUE_LAND_CMD`. The verdict of a tree that was green before is reused through `refs/verdicts/<tree>`. A run hands its
+waiting refs to a fresh `queue.yml` run after 50 rounds or when the hold budget is spent, and gives up after the same refs fail twice on the same picture (a follow-up
+run at `attempt + 1`, or a final failed-twice line from the second attempt on). Exit `0` normally — including a give-up and a hand-over — and `1` when the first lock
+acquire fails because another run holds the lock, or when a required variable is missing.
+
+The required variables are `QUEUE_FORGE`, `QUEUE_REPO`, `QUEUE_TOKEN` and `QUEUE_LAND_CMD`. The lander is invoked as `sh -c '<cmd> "$1"' -- <sha>`, so an arbitrary command
+string with arguments works.
+
+| Variable | Meaning |
+|---|---|
+| `QUEUE_FORGE`, `QUEUE_REPO`, `QUEUE_TOKEN` | required: the forge's web address, the repository as `owner/name`, and the token the forge clients read and push with |
+| `QUEUE_LAND_CMD` | required: the lander command run as `$QUEUE_LAND_CMD <sha>` on a green batch |
+| `QUEUE_CI_WORKFLOWS` | optional: the gating workflows, separated by spaces; default `ci.yml` |
+| `QUEUE_SHADOW_WORKFLOWS` | optional: shadow workflows run beside the gating ones; default empty |
+| `QUEUE_SIGNED_PATHS`, `QUEUE_GENERATED_CMD` | optional: passed into batch building (signed paths, and the generated-files check command); default empty |
+| `QUEUE_MAX_BATCH` | optional: the most refs in one batch; default `20` |
+| `QUEUE_CI_WAIT`, `QUEUE_POLL` | optional: seconds to wait for a batch's CI, and to poll between checks; defaults `3600` and `15` |
+| `QUEUE_RUN_ID` | optional: this run's id (the lock and batch refs); default the own pid |
+| `QUEUE_ATTEMPT` | optional: the attempt number the give-up path reads; default `1` |
+| `QUEUE_HOLD_MAX` | optional: the hold budget in seconds; unset, empty, `0` or negative is no budget |
+| `QUEUE_BATCH_MAX_AGE` | optional: seconds after which a stale batch ref is pruned; default `21600` |
+| `QUEUE_GIT_NAME`, `QUEUE_GIT_EMAIL` | optional: the identity of the batch merge commits; defaults are the repository's queue identity |
+| `QUEUE_AUTOMATION_TRAILER` | optional: the trailer `batch` stamps on its merge commits; default from `cidq::batch` |
+
+## `cidq waiting`
+
+The waiting-ref age probe: asks the forge's Git API for `refs/heads/queue/` and each waiting ref's tip-commit timestamp, prints
+`<age> <ref>` lines oldest first, and judges the age against `QUEUE_WAIT_MAX`.
+
+| Variable | Meaning |
+|---|---|
+| `QUEUE_FORGE`, `QUEUE_REPO` | required: the forge's web address and the repository as `owner/name`; missing is exit `2` |
+| `QUEUE_READ_TOKEN_FILE` | required: a file whose trimmed contents are the read token (the token is never read from `QUEUE_TOKEN` itself); unset, unreadable or empty is exit `2` |
+| `QUEUE_WAIT_MAX` | optional: the wait limit in seconds; unset or empty is `7200`; a non-numeric value is exit `2` |
+| `QUEUE_NOW` | optional: the "now" in epoch seconds (for tests); unset is the system clock; a non-numeric value is exit `2` |
+
+| Exit | Meaning |
+|---|---|
+| 0 | no waiting ref is older than `QUEUE_WAIT_MAX` (an empty queue is `0`) |
+| 1 | the oldest waiting ref has waited more than `QUEUE_WAIT_MAX` seconds |
+| 2 | configuration is missing or invalid, or the forge could not be queried |
+
+## `cidq regen [--config <path>] [--list | --check]`
+
+Declared generated-file regeneration from configured external commands, so this module stays independent of any particular repository. The configuration is a JSON file named by
+`--config` or, failing that, `QUEUE_REGEN_CONFIG` (neither is exit `2`); it must name non-empty `list_cmd` and `build_cmd` argv arrays. In each argument of every configured
+command, `{repo}` is replaced by the repository root and, for `list_cmd`, `{rev}` by the revision being listed.
+
+| JSON key | Meaning |
+|---|---|
+| `list_cmd` | required: a command printing a JSON array of the generated paths of a revision |
+| `build_cmd` | required: a command whose last non-empty stdout line is the directory holding freshly generated files |
+| `ccid_finder_cmd` | optional: a command whose trimmed stdout is a `ccid` executable path; when one is found, its rendered adapters are listed, checked and rewritten too — when none is found, a warning is printed and the adapters are skipped, never fatal |
+| `stale_hint` | optional: the hint shown in the `--check` stale message; default `cidq regen` |
+
+| Mode | Meaning |
+|---|---|
+| `--list` | print the generated paths of `origin/main`, then the paths a found `ccid` render names for that revision; changes nothing |
+| `--check` | build into a scratch directory and compare: exit `1` (with the stale paths and `run <hint> and commit`) when a generated file differs or a found `ccid render --check` fails; exit `0` and `regen-generated: the generated files are fresh` otherwise; changes nothing |
+| plain (no flag) | rewrite every stale generated file (up to three rounds, until a round changes nothing), render the adapters when a `ccid` is found, and print every path written or rendered |
+
+Configuration problems and bad flags are exit `2`.
 
 ## `queue-break-glass [--forge URL] [--repo OWNER/NAME] [--user NAME] [--token-sops FILE] [--log FILE] [--config FILE] -- COMMAND...`
 
@@ -171,6 +240,8 @@ signal set, `hook-compat` and the `bgq` queue-down set): standard output, the ex
 timestamps. The differences on purpose are the rows of the table above, each with a named scenario.
 
 CI is declared once, in `.ci/ccid.toml`.
+
+Releases are declared in `.ci/release.toml` and cut on demand through `cidr` as a forge-only release: one tag `v<version>` carrying the two static `x86_64-unknown-linux-musl` binaries `cidq` and `queue-break-glass` plus `SHA256SUMS`, with no external registry.
 
 ## Licence
 
