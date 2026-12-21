@@ -1,0 +1,1235 @@
+//! CI run inspection and polling: the port of `queue-run.sh`'s `runs_of`, `verdict`, `stalled_red`,
+//! `did_not_run_log`, `failed_job`, `cancel_runs`, `cancel_orphans`, `wait_ci`, `red_jobs`, `fault_jobs`,
+//! `settle_faults`, `red_transient` and `own_red`, over [`cidf::Api`] with an injectable [`Clock`].
+//!
+//! The shell decisions are kept rule for rule, including their deliberate asymmetries:
+//!
+//! * [`verdict`] (the poll's) looks at EVERY run of each wanted workflow; [`land`]'s `crate::verdict::green` is a
+//!   different decision and is not touched.
+//! * A job is alive only in `running` or `waiting`.
+//! * An unreadable job log counts as RAN in [`failed_job`] (never misclassified as did-not-run) and as a dropped
+//!   connection in [`red_transient`]; in [`fault_jobs`] it is a verdict, not a fault.
+//! * [`stalled_red`] needs two consecutive polls in [`wait_ci`] before it declares failure.
+//! * A job that did not run is re-run once ([`FAULT_RERUNS`]) by [`settle_faults`]; a second did-not-run or a
+//!   refused re-run leaves the refs queued as a runner fault, never bisected, never rejected.
+//! * [`cancel_orphans`] strictly skips `main`, the queue's own refs, `queue.yml`, tags and pull requests.
+//!
+//! Every line said is a [`cidn::Notice`] rendered by `cidn`, so the words stay the shell queue's words.
+
+use cidf::http::Http;
+use cidf::{Api, Job, PageRequest, RepoId, Run, RunFilter, RunStatus};
+use regex::Regex;
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+/// How many times a job that did not run is re-run before the batch is left queued as a runner fault.
+pub const FAULT_RERUNS: u32 = 1;
+
+/// The verdict of one poll of the wanted workflows' runs on a commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CiVerdict {
+    Success,
+    Failure,
+    None,
+    Running,
+}
+
+/// The outcome of [`wait_ci`]: 0 green, 1 red, 2 timeout, as the shell's exit codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitOutcome {
+    Green,
+    Red,
+    Timeout,
+}
+
+impl WaitOutcome {
+    /// The shell's exit code for this outcome.
+    pub fn code(self) -> i32 {
+        match self {
+            WaitOutcome::Green => 0,
+            WaitOutcome::Red => 1,
+            WaitOutcome::Timeout => 2,
+        }
+    }
+}
+
+/// The clock [`wait_ci`] polls by: `now` reads the current time and `sleep` waits. A test injects a clock that
+/// advances without waiting, so no test ever sleeps.
+pub trait Clock {
+    fn now(&self) -> Instant;
+    fn sleep(&self, dur: Duration);
+}
+
+/// The real clock: the system monotonic clock, slept on.
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep(&self, dur: Duration) {
+        std::thread::sleep(dur);
+    }
+}
+
+/// The conditions [`wait_ci`] and its helpers need beyond the forge: the wanted workflows, the budget and the poll
+/// interval. `ci_wait` and `poll` are the shell's `QUEUE_CI_WAIT` (3600) and `QUEUE_POLL` (15).
+#[derive(Debug, Clone)]
+pub struct CiConfig {
+    pub workflows: Vec<String>,
+    pub ci_wait: Duration,
+    pub poll: Duration,
+    /// The credential a hand-built [`rerun_job`] step carries; `None` sends no header.
+    pub token: Option<cidf::Token>,
+}
+
+impl CiConfig {
+    /// The shell defaults for `workflows` given as a setting: `ci.yml`, a wait of 3600 s, a poll of 15 s.
+    pub fn new(workflows: &[String]) -> Self {
+        Self {
+            workflows: workflows.to_vec(),
+            token: None,
+            ci_wait: Duration::from_secs(3600),
+            poll: Duration::from_secs(15),
+        }
+    }
+}
+
+/// A job that failed without running one step: `<workflow> <run id> <job id> <job name>`, as the shell prints it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FaultJob {
+    pub workflow: String,
+    pub run_id: u64,
+    pub job_id: u64,
+    pub job_name: String,
+}
+
+impl FaultJob {
+    /// The shell's one-line form, words separated by single spaces.
+    pub fn line(&self) -> String {
+        format!(
+            "{} {} {} {}",
+            self.workflow, self.run_id, self.job_id, self.job_name
+        )
+    }
+
+    /// The name [`red_jobs`] and the runner-fault notices use: `<workflow without .yml>:<job>`.
+    pub fn red_name(&self) -> String {
+        format!("{}:{}", workflow_stem(&self.workflow), self.job_name)
+    }
+}
+
+/// The workflow name without a trailing `.yml`, as `red_jobs` renders it (`${wf%.yml}`).
+fn workflow_stem(workflow: &str) -> &str {
+    workflow.strip_suffix(".yml").unwrap_or(workflow)
+}
+
+/// Whether `status` is one of the finished states the shell names: success, failure, error, cancelled, skipped.
+fn is_finished(status: &RunStatus) -> bool {
+    matches!(
+        status.as_str(),
+        "success" | "failure" | "error" | "cancelled" | "skipped"
+    )
+}
+
+/// Whether `status` is failure, error or cancelled: the words the shell's `verdict` calls failure.
+fn is_red_status(status: &RunStatus) -> bool {
+    matches!(status.as_str(), "failure" | "error" | "cancelled")
+}
+
+/// Whether `status` is "not finished" in the shell's sense: anything but success, failure, error and cancelled
+/// (so skipped, blocked, waiting, running and every other word count as still going).
+fn is_unfinished(status: &RunStatus) -> bool {
+    !matches!(
+        status.as_str(),
+        "success" | "failure" | "error" | "cancelled"
+    )
+}
+
+/// Whether a job counts as alive: running or waiting (blocked is exactly where a dead job's dependants stick).
+fn is_alive(status: &RunStatus) -> bool {
+    matches!(status.as_str(), "running" | "waiting")
+}
+
+/// Whether a failed job is a verdict: failure or error, and not the aggregating `ci-verdict` job.
+fn is_verdict_job(job: &Job) -> bool {
+    matches!(job.status.as_str(), "failure" | "error") && job.name != "ci-verdict"
+}
+
+/// The runs of `batch_ref` among `runs`: a run belongs when its `git_ref` (`prettyref`, else `head_branch`, as
+/// [`cidf`] reads it into `Run::git_ref`) equals `batch_ref` and its workflow matches `workflows`. An empty
+/// `batch_ref` names no ref, so every ref counts (the shell's `select($ref == "" or ...)`), and an empty
+/// `workflows` list lets every workflow count.
+pub fn runs_of<'a>(runs: &'a [Run], batch_ref: &str, workflows: &[String]) -> Vec<&'a Run> {
+    runs.iter()
+        .filter(|r| batch_ref.is_empty() || r.git_ref == batch_ref)
+        .filter(|r| workflows.is_empty() || workflows.contains(&r.workflow))
+        .collect()
+}
+
+/// The verdict of `runs` for `workflows`, by the exact `jq` rules of the shell: per wanted workflow its runs'
+/// `status` words; any failure/error/cancelled anywhere makes `Failure`; else a wanted workflow with no run makes
+/// `None` when there are no runs at all and `Running` otherwise; else all success is `Success`, else `Running`.
+/// With nothing wanted the shell's `all` over an empty list is true, so the verdict is `Success`.
+pub fn verdict(runs: &[Run], workflows: &[String]) -> CiVerdict {
+    let per: Vec<Vec<&RunStatus>> = workflows
+        .iter()
+        .map(|w| {
+            runs.iter()
+                .filter(|r| r.workflow == *w)
+                .map(|r| &r.status)
+                .collect()
+        })
+        .collect();
+    if per.iter().any(|s| s.iter().any(|st| is_red_status(st))) {
+        return CiVerdict::Failure;
+    }
+    if per.iter().any(|s| s.is_empty()) {
+        return if runs.is_empty() {
+            CiVerdict::None
+        } else {
+            CiVerdict::Running
+        };
+    }
+    if per
+        .iter()
+        .all(|s| s.iter().all(|st| st.as_str() == "success"))
+    {
+        CiVerdict::Success
+    } else {
+        CiVerdict::Running
+    }
+}
+
+fn transient_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"RPC failed; curl (18|56)|early EOF|unexpected disconnect while reading sideband|Recv failure: Connection reset by peer|the commit could not be fetched",
+        )
+        .expect("the transient pattern is a literal")
+    })
+}
+
+/// Whether one job log shows a dropped forge connection while fetching its inputs: the shell's `grep -E` pattern
+/// [`red_transient`] matches. An unreadable log is handled by [`red_transient`] itself, not here.
+pub fn transient_log(log: &str) -> bool {
+    transient_regex().is_match(log)
+}
+
+/// Whether a job log is the whole story of a job that never ran a step: after stripping each line's leading
+/// timestamp, the non-empty lines are exactly (1) `Runner ... received task ... of job ..., triggered by event: ...`,
+/// (2) `workflow prepared`, (3...) one or more `context canceled`, with at least three lines in all. A trailing
+/// carriage return is dropped per line, as the shell's `${line%$'\r'}`.
+pub fn did_not_run_log(log: &str) -> bool {
+    let mut n = 0usize;
+    for raw in log.lines() {
+        let mut line = raw.strip_suffix('\r').unwrap_or(raw);
+        if let Some(rest) = strip_timestamp(line) {
+            line = rest;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        n += 1;
+        let ok = match n {
+            1 => {
+                line.starts_with("Runner ")
+                    && line.contains(" received task ")
+                    && line.contains(" of job ")
+                    && line.contains(", triggered by event: ")
+            }
+            2 => line == "workflow prepared",
+            _ => line == "context canceled",
+        };
+        if !ok {
+            return false;
+        }
+    }
+    n >= 3
+}
+
+/// The text after a leading `YYYY-MM-DDTHH:MM:SS(.fraction)?Z ` timestamp, as the shell's regex strips it.
+fn strip_timestamp(line: &str) -> Option<&str> {
+    let b = line.as_bytes();
+    // 10 date chars, 'T', 8 time chars, optional ".fraction", then 'Z', then one space.
+    if b.len() < 21 {
+        return None;
+    }
+    let digit = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
+    let dashes = b.get(4) == Some(&b'-') && b.get(7) == Some(&b'-');
+    let tee = b.get(10) == Some(&b'T');
+    let colons = b.get(13) == Some(&b':') && b.get(16) == Some(&b':');
+    let date_ok = (0..4).all(digit) && (5..7).all(digit) && (8..10).all(digit);
+    let time_ok = (11..13).all(digit) && (14..16).all(digit) && (17..19).all(digit);
+    if !(dashes && tee && colons && date_ok && time_ok) {
+        return None;
+    }
+    let mut i = 19;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        let start = i;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+    }
+    if b.get(i) != Some(&b'Z') || b.get(i + 1) != Some(&b' ') {
+        return None;
+    }
+    Some(&line[i + 2..])
+}
+
+/// Whether a run on `sha` may still be judged by its jobs: its workflow is wanted and it is not finished by the
+/// shell's words (not success, failure, error or cancelled). Used by [`stalled_red`] and [`failed_job`].
+fn judged_runs<'a>(runs: &'a [Run], batch_ref: &str, workflows: &[String]) -> Vec<&'a Run> {
+    runs_of(runs, batch_ref, workflows)
+        .into_iter()
+        .filter(|r| is_unfinished(&r.status) && r.status.as_str() != "skipped")
+        .collect()
+}
+
+/// Whether any still-going gating run on this commit is stalled: it has a failed job (failure, error or cancelled)
+/// and no job that runs or waits. A run whose jobs cannot be read is not stalled.
+pub fn stalled_red(
+    runs: &[Run],
+    jobs_of: &dyn Fn(u64) -> Option<Vec<Job>>,
+    batch_ref: &str,
+    workflows: &[String],
+) -> bool {
+    judged_runs(runs, batch_ref, workflows)
+        .iter()
+        .any(|run| match jobs_of(run.id) {
+            Some(jobs) => {
+                let failed = jobs.iter().any(|j| is_red_status(&j.status));
+                let alive = jobs.iter().any(|j| is_alive(&j.status));
+                failed && !alive
+            }
+            None => false,
+        })
+}
+
+/// Whether a still-going gating run has a failed job that RAN: a failure or error job other than `ci-verdict`
+/// whose log is not a did-not-run log. An unreadable log counts as RAN.
+pub fn failed_job(
+    runs: &[Run],
+    jobs_of: &dyn Fn(u64) -> Option<Vec<Job>>,
+    log_of: &dyn Fn(u64) -> Option<String>,
+    batch_ref: &str,
+    workflows: &[String],
+) -> bool {
+    judged_runs(runs, batch_ref, workflows)
+        .iter()
+        .any(|run| match jobs_of(run.id) {
+            Some(jobs) => {
+                jobs.iter()
+                    .filter(|j| is_verdict_job(j))
+                    .any(|job| match log_of(job.id) {
+                        Some(log) => !did_not_run_log(&log),
+                        None => true,
+                    })
+            }
+            None => false,
+        })
+}
+
+/// The jobs that failed without running, of the finished runs on this commit: failure, error, cancelled or blocked
+/// runs only (a run still going is not looked at; blocked counts as finished). Returns `None` — the shell's
+/// exit 1 — when there is no such job, or when any finished run is red for another reason: a failed job that ran
+/// or whose log cannot be read, or a finished run with no failed job besides `ci-verdict` (cancelled by hand).
+pub fn fault_jobs(
+    runs: &[Run],
+    jobs_of: &dyn Fn(u64) -> Option<Vec<Job>>,
+    log_of: &dyn Fn(u64) -> Option<String>,
+    batch_ref: &str,
+    workflows: &[String],
+) -> Option<Vec<FaultJob>> {
+    let finished: Vec<&Run> = runs_of(runs, batch_ref, workflows)
+        .into_iter()
+        .filter(|r| {
+            matches!(
+                r.status.as_str(),
+                "failure" | "error" | "cancelled" | "blocked"
+            )
+        })
+        .collect();
+    if finished.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for run in &finished {
+        let jobs = jobs_of(run.id)?;
+        let mut per_run = 0usize;
+        for job in jobs.iter().filter(|j| is_verdict_job(j)) {
+            let log = log_of(job.id)?;
+            if !did_not_run_log(&log) {
+                return None;
+            }
+            out.push(FaultJob {
+                workflow: run.workflow.clone(),
+                run_id: run.id,
+                job_id: job.id,
+                job_name: job.name.clone(),
+            });
+            per_run += 1;
+        }
+        if per_run == 0 {
+            return None;
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// The red jobs of the gating runs on this commit, `<workflow>:<job>` space separated: failed or error jobs, or —
+/// when a run has none — its cancelled jobs. Runs that are success or skipped are not looked at.
+pub fn red_jobs(
+    runs: &[Run],
+    jobs_of: &dyn Fn(u64) -> Option<Vec<Job>>,
+    batch_ref: &str,
+    workflows: &[String],
+) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for run in runs_of(runs, batch_ref, workflows) {
+        if matches!(run.status.as_str(), "success" | "skipped") {
+            continue;
+        }
+        let Some(jobs) = jobs_of(run.id) else {
+            continue;
+        };
+        let failed: Vec<&Job> = jobs
+            .iter()
+            .filter(|j| matches!(j.status.as_str(), "failure" | "error"))
+            .collect();
+        let named: Vec<&Job> = if failed.is_empty() {
+            jobs.iter()
+                .filter(|j| j.status.as_str() == "cancelled")
+                .collect()
+        } else {
+            failed
+        };
+        for job in named {
+            out.push(format!("{}:{}", workflow_stem(&run.workflow), job.name));
+        }
+    }
+    out.join(" ")
+}
+
+/// Whether EVERY failed job of the gating runs on this commit died on a dropped forge connection: each failure or
+/// error job other than `ci-verdict` either has no readable log (a dropped connection) or a log matching
+/// [`transient_log`]. At least one such job must exist. Runs that are success or skipped are not looked at.
+pub fn red_transient(
+    runs: &[Run],
+    jobs_of: &dyn Fn(u64) -> Option<Vec<Job>>,
+    log_of: &dyn Fn(u64) -> Option<String>,
+    batch_ref: &str,
+    workflows: &[String],
+) -> bool {
+    let mut n = 0usize;
+    for run in runs_of(runs, batch_ref, workflows) {
+        if matches!(run.status.as_str(), "success" | "skipped") {
+            continue;
+        }
+        // A run whose jobs cannot be read contributes no failed job: the shell's `while read` over an empty
+        // listing simply finds none there.
+        let Some(jobs) = jobs_of(run.id) else {
+            continue;
+        };
+        for job in jobs.iter().filter(|j| is_verdict_job(j)) {
+            n += 1;
+            match log_of(job.id) {
+                None => {}
+                Some(log) if !transient_log(&log) => return false,
+                Some(_) => {}
+            }
+        }
+    }
+    n > 0
+}
+
+/// Whether a queued ref's own commit is already known red: among the runs on that commit, per gating workflow the
+/// NEWEST run (greatest id) outside the queue's batches (`queue-batch/*` excluded) failed or errored. A cancelled
+/// newest run is no verdict. `sha` is the ref's exact tip.
+pub fn own_red(runs: &[Run], workflows: &[String]) -> bool {
+    let mut newest: BTreeMap<String, &Run> = BTreeMap::new();
+    for run in runs {
+        if !workflows.contains(&run.workflow) {
+            continue;
+        }
+        if run.git_ref.starts_with("queue-batch/") {
+            continue;
+        }
+        let keep = match newest.get(&run.workflow) {
+            Some(prev) => run.id > prev.id,
+            None => true,
+        };
+        if keep {
+            newest.insert(run.workflow.clone(), run);
+        }
+    }
+    newest
+        .values()
+        .any(|r| matches!(r.status.as_str(), "failure" | "error"))
+}
+
+/// Whether an active run is an orphan the queue may cancel: its workflow is not `queue.yml`, its event is not a
+/// pull request, its payload ref is not a tag, its ref is not empty, `main` or one of the queue's own refs, and
+/// its commit is a full 40-hex sha. The caller then compares the sha with the ref's tip.
+pub fn is_orphan(run: &Run) -> bool {
+    if run.workflow == "queue.yml" {
+        return false;
+    }
+    if run.event.starts_with("pull_request") {
+        return false;
+    }
+    if run
+        .payload_ref()
+        .is_some_and(|r| r.starts_with("refs/tags/"))
+    {
+        return false;
+    }
+    let git_ref = &run.git_ref;
+    if git_ref.is_empty()
+        || git_ref == "main"
+        || git_ref.starts_with("queue/")
+        || git_ref.starts_with("queue-batch/")
+        || git_ref.starts_with("queue-rejected/")
+    {
+        return false;
+    }
+    is_full_sha(&run.commit)
+}
+
+/// Whether `sha` is 40 lowercase hex digits, as the shell's `^[0-9a-f]{40}$` reads it.
+fn is_full_sha(sha: &str) -> bool {
+    sha.len() == 40
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Every run of the repository on `sha` (the shell's `runs_of SHA`), newest first as the forge lists them.
+pub fn runs_on(api: &dyn Api, repo: &RepoId, sha: &str) -> Option<Vec<Run>> {
+    let filter = RunFilter {
+        commit: Some(sha.to_owned()),
+        ..RunFilter::default()
+    };
+    api.all_runs(repo, &filter).ok()
+}
+
+/// The runs of `batch_ref` on `sha`: [`runs_on`] narrowed by [`runs_of`]. `None` when the listing cannot be read.
+pub fn runs_of_api(
+    api: &dyn Api,
+    repo: &RepoId,
+    sha: &str,
+    batch_ref: &str,
+    workflows: &[String],
+) -> Option<Vec<Run>> {
+    runs_on(api, repo, sha).map(|runs| {
+        runs_of(&runs, batch_ref, workflows)
+            .into_iter()
+            .cloned()
+            .collect()
+    })
+}
+
+/// Cancel the batch's remaining runs on `sha`: every run of `batch_ref` that still goes (not success, failure,
+/// error, cancelled or skipped). A refused cancel is only said, as its [`cidn::Notice`]. With no batch ref
+/// nothing is cancelled. Returns the notices said.
+pub fn cancel_runs(api: &dyn Api, repo: &RepoId, sha: &str, batch_ref: &str) -> Vec<cidn::Notice> {
+    if batch_ref.is_empty() {
+        return Vec::new();
+    }
+    let mut said = Vec::new();
+    let Some(runs) = runs_on(api, repo, sha) else {
+        return said;
+    };
+    for run in runs_of(&runs, batch_ref, &[]) {
+        if is_finished(&run.status) {
+            continue;
+        }
+        match api.cancel_run(repo, run.id) {
+            Ok(true) => said.push(cidn::Notice::CancelledRun {
+                run_id: run.id,
+                batch_ref: batch_ref.to_owned(),
+            }),
+            _ => said.push(cidn::Notice::CancelRunFailed {
+                run_id: run.id,
+                batch_ref: batch_ref.to_owned(),
+            }),
+        }
+    }
+    said
+}
+
+/// Cancel orphan runs: the still-going runs (`running`, then `waiting`, page 1, limit 50 each) whose ref was
+/// deleted or moved past the run's commit, by [`is_orphan`] and the tip `heads` names. `heads` maps a ref name
+/// to its tip sha, as `ls-remote --heads` reads it; an unreadable listing cancels nothing (the caller passes
+/// `None`). A refused cancel is only said.
+pub fn cancel_orphans(
+    api: &dyn Api,
+    repo: &RepoId,
+    heads: Option<&BTreeMap<String, String>>,
+) -> Vec<cidn::Notice> {
+    let mut said = Vec::new();
+    let Some(heads) = heads else {
+        return said;
+    };
+    for status in [RunStatus::Running, RunStatus::Waiting] {
+        let filter = RunFilter {
+            status: Some(status),
+            ..RunFilter::default()
+        };
+        let page = api.runs(repo, &filter, PageRequest::first(50));
+        let Ok(page) = page else {
+            return said;
+        };
+        for run in &page.items {
+            if !is_orphan(run) {
+                continue;
+            }
+            let tip = heads.get(&run.git_ref).cloned();
+            if tip.as_deref() == Some(run.commit.as_str()) {
+                continue;
+            }
+            match api.cancel_run(repo, run.id) {
+                Ok(true) => said.push(cidn::Notice::CancelledOrphan {
+                    run_id: run.id,
+                    branch: run.git_ref.clone(),
+                    tip,
+                }),
+                _ => said.push(cidn::Notice::CancelOrphanFailed {
+                    run_id: run.id,
+                    branch: run.git_ref.clone(),
+                }),
+            }
+        }
+    }
+    said
+}
+
+/// Poll the runs on `sha` until `cfg.ci_wait` is spent: green, red (a finished failure, a failed job that ran, or
+/// a stall seen on two consecutive polls), or timeout. A failed job cancels the batch's remaining runs at once.
+/// `say` receives the [`cidn::Notice`]s, in order. An unreadable listing reads as `none`, as the shell's `verdict`
+/// falls back to `none` on a failed listing.
+pub fn wait_ci(
+    api: &dyn Api,
+    repo: &RepoId,
+    sha: &str,
+    batch_ref: &str,
+    cfg: &CiConfig,
+    clock: &dyn Clock,
+    say: &mut dyn FnMut(cidn::Notice),
+) -> WaitOutcome {
+    let start = clock.now();
+    let mut stalled = 0u32;
+    while start.elapsed_via(clock) < cfg.ci_wait {
+        let runs = runs_on(api, repo, sha).unwrap_or_default();
+        let scoped: Vec<Run> = runs_of(&runs, batch_ref, &cfg.workflows)
+            .into_iter()
+            .cloned()
+            .collect();
+        let st = verdict(&scoped, &cfg.workflows);
+        match st {
+            CiVerdict::Success => return WaitOutcome::Green,
+            CiVerdict::Failure => return WaitOutcome::Red,
+            CiVerdict::None | CiVerdict::Running => {}
+        }
+        let jobs_of = |run_id: u64| api.run_jobs(repo, run_id).ok().flatten();
+        let log_of = |job_id: u64| {
+            api.job_log(repo, job_id)
+                .ok()
+                .flatten()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+        };
+        if st == CiVerdict::Running
+            && failed_job(&scoped, &jobs_of, &log_of, batch_ref, &cfg.workflows)
+        {
+            say(cidn::Notice::GatingJobFailed {
+                sha: sha.to_owned(),
+            });
+            for notice in cancel_runs(api, repo, sha, batch_ref) {
+                say(notice);
+            }
+            return WaitOutcome::Red;
+        }
+        if st == CiVerdict::Running && stalled_red(&scoped, &jobs_of, batch_ref, &cfg.workflows) {
+            stalled += 1;
+            if stalled >= 2 {
+                say(cidn::Notice::CiStalled {
+                    sha: sha.to_owned(),
+                });
+                return WaitOutcome::Red;
+            }
+        } else {
+            stalled = 0;
+        }
+        clock.sleep(cfg.poll);
+    }
+    WaitOutcome::Timeout
+}
+
+trait ElapsedVia {
+    fn elapsed_via(&self, clock: &dyn Clock) -> Duration;
+}
+
+impl ElapsedVia for Instant {
+    fn elapsed_via(&self, clock: &dyn Clock) -> Duration {
+        clock.now().duration_since(*self)
+    }
+}
+
+/// What [`settle_faults`] leaves behind: the refs stay queued (a runner fault), or the verdict to go on with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettleOutcome {
+    /// A runner fault: re-run [`FAULT_RERUNS`] times and it happened again, or the forge refused the re-run.
+    /// `last_red` names it without the word "red".
+    RunnerFault { last_red: String },
+    /// Nothing of the kind is left: `rc` is the last [`wait_ci`] answer (green, red or timeout).
+    Verdict { rc: WaitOutcome },
+}
+
+impl SettleOutcome {
+    /// The shell's `settle_faults` exit: 0 for a runner fault left queued, 1 for a verdict to go on with.
+    pub fn settled(&self) -> bool {
+        matches!(self, SettleOutcome::RunnerFault { .. })
+    }
+}
+
+/// Re-run one job: `POST actions/jobs/<id>/rerun`, answered `true` when the forge accepted it (any 2xx), `false`
+/// when there is no such job (404), an error when the forge refuses it otherwise. This is the write
+/// `settle_faults` needs; it is sent as a [`cidf::Step`] over the forge `api` speaks to, exactly as `cidf`'s own
+/// cancel step is built, so a client built by `connect` over any [`Http`] carries it through its transport.
+pub fn rerun_job(
+    api: &dyn Api,
+    http: &dyn Http,
+    repo: &RepoId,
+    job_id: u64,
+    token: Option<&cidf::Token>,
+) -> bool {
+    let forge = api.forge();
+    if !matches!(forge.kind, cidf::Kind::Forgejo | cidf::Kind::Gitea) {
+        return false;
+    }
+    let request = cidf::http::Request {
+        method: cidf::http::Method::Post,
+        url: format!(
+            "{}/repos/{}/{}/actions/jobs/{job_id}/rerun",
+            forge.api_base(),
+            repo.owner,
+            repo.name,
+            job_id = job_id
+        ),
+        headers: match token {
+            Some(token) => vec![(
+                "authorization".to_owned(),
+                format!("token {}", token.expose()),
+            )],
+            None => Vec::new(),
+        },
+        body: None,
+    };
+    let step = cidf::Step::send(request, |answer| {
+        Ok(if (200..300).contains(&answer.status) {
+            cidf::Step::done(true)
+        } else if answer.status == 404 {
+            cidf::Step::done(false)
+        } else {
+            cidf::Step::fail(cidf::Error::Status {
+                status: answer.status,
+                body: String::from_utf8_lossy(&answer.body).into_owned(),
+            })
+        })
+    });
+    cidf::drive(http, step).unwrap_or(false)
+}
+
+/// After `wait_ci` answered red: re-run the jobs that did not run and wait again, while the only red left is such
+/// jobs, at most [`FAULT_RERUNS`] times. A job that ran and failed, or a finished red run with no such job, is a
+/// verdict: nothing is re-run. A refused (or missing) re-run leaves the refs queued as a runner fault.
+#[allow(clippy::too_many_arguments)]
+pub fn settle_faults(
+    api: &dyn Api,
+    http: &dyn Http,
+    repo: &RepoId,
+    sha: &str,
+    batch_ref: &str,
+    cfg: &CiConfig,
+    clock: &dyn Clock,
+    say: &mut dyn FnMut(cidn::Notice),
+) -> SettleOutcome {
+    let mut rc = WaitOutcome::Red;
+    let mut reruns = 0u32;
+    loop {
+        let runs = runs_on(api, repo, sha).unwrap_or_default();
+        let scoped: Vec<Run> = runs_of(&runs, batch_ref, &cfg.workflows)
+            .into_iter()
+            .cloned()
+            .collect();
+        let jobs_of = |run_id: u64| api.run_jobs(repo, run_id).ok().flatten();
+        let log_of = |job_id: u64| {
+            api.job_log(repo, job_id)
+                .ok()
+                .flatten()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+        };
+        let Some(faults) = fault_jobs(&scoped, &jobs_of, &log_of, batch_ref, &cfg.workflows) else {
+            return SettleOutcome::Verdict { rc };
+        };
+        let names: Vec<String> = faults.iter().map(FaultJob::red_name).collect();
+        if reruns >= FAULT_RERUNS {
+            let last_red = format!(
+                "did not run {} times: runner fault ({})",
+                reruns + 1,
+                names.join(" ")
+            );
+            say(cidn::Notice::RunnerFaultExhausted {
+                times: reruns + 1,
+                names: names.clone(),
+            });
+            return SettleOutcome::RunnerFault { last_red };
+        }
+        for fault in &faults {
+            say(cidn::Notice::RunnerFaultRerun {
+                workflow: fault.workflow.clone(),
+                run_id: fault.run_id,
+            });
+            match rerun_job(api, http, repo, fault.job_id, cfg.token.as_ref()) {
+                true => {}
+                _ => {
+                    let last_red = format!(
+                        "did not run: runner fault ({}), the forge refused the re-run",
+                        names.join(" ")
+                    );
+                    say(cidn::Notice::RunnerFaultRerunRefused {
+                        workflow: fault.workflow.clone(),
+                        run_id: fault.run_id,
+                    });
+                    return SettleOutcome::RunnerFault { last_red };
+                }
+            }
+        }
+        reruns += 1;
+        rc = wait_ci(api, repo, sha, batch_ref, cfg, clock, say);
+        if rc != WaitOutcome::Red {
+            return SettleOutcome::Verdict { rc };
+        }
+    }
+}
+
+/// Whether the queued ref named by `sha` (its exact tip) is already known red, read from the forge now: the API
+/// form of [`own_red`]. `None` when the listing cannot be read (no verdict is taken on a guess).
+pub fn own_red_api(api: &dyn Api, repo: &RepoId, sha: &str, workflows: &[String]) -> Option<bool> {
+    let runs = runs_on(api, repo, sha)?;
+    Some(own_red(&runs, workflows))
+}
+
+/// Every failed job of the gating runs on `sha`, by [`red_transient`]'s rules, read from the forge now.
+pub fn red_transient_api(
+    api: &dyn Api,
+    repo: &RepoId,
+    sha: &str,
+    batch_ref: &str,
+    workflows: &[String],
+) -> bool {
+    let Some(runs) = runs_on(api, repo, sha) else {
+        return false;
+    };
+    let scoped: Vec<Run> = runs_of(&runs, batch_ref, workflows)
+        .into_iter()
+        .cloned()
+        .collect();
+    let jobs_of = |run_id: u64| api.run_jobs(repo, run_id).ok().flatten();
+    let log_of = |job_id: u64| {
+        api.job_log(repo, job_id)
+            .ok()
+            .flatten()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    red_transient(&scoped, &jobs_of, &log_of, batch_ref, workflows)
+}
+
+/// The red jobs of the gating runs on `sha`, by [`red_jobs`]'s rules, read from the forge now.
+pub fn red_jobs_api(
+    api: &dyn Api,
+    repo: &RepoId,
+    sha: &str,
+    batch_ref: &str,
+    workflows: &[String],
+) -> String {
+    let Some(runs) = runs_on(api, repo, sha) else {
+        return String::new();
+    };
+    let scoped: Vec<Run> = runs_of(&runs, batch_ref, workflows)
+        .into_iter()
+        .cloned()
+        .collect();
+    let jobs_of = |run_id: u64| api.run_jobs(repo, run_id).ok().flatten();
+    red_jobs(&scoped, &jobs_of, batch_ref, workflows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(id: u64, workflow: &str, status: &str, git_ref: &str) -> Run {
+        Run {
+            id,
+            workflow: workflow.to_owned(),
+            status: RunStatus::from_word(status),
+            git_ref: git_ref.to_owned(),
+            commit: "0".repeat(40),
+            event: "push".to_owned(),
+            number: 0,
+            title: String::new(),
+            web_url: String::new(),
+            created: String::new(),
+            updated: String::new(),
+            event_payload: String::new(),
+        }
+    }
+
+    fn job(id: u64, name: &str, status: &str) -> Job {
+        Job {
+            id,
+            run: 7,
+            name: name.to_owned(),
+            status: RunStatus::from_word(status),
+            attempt: None,
+        }
+    }
+
+    fn wfs(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    const FAULT_FLEET: &str = "2026-12-19T15:21:44.8906189Z Runner 5c85b33f-bdd6-4151-8634-f6eaf1a37730 (version:v13.1.0) received task 11037460 of job fleet, triggered by event: workflow_dispatch\n2026-12-19T15:21:44.8929483Z workflow prepared\n2026-12-19T15:21:44.8931212Z context canceled\n";
+    const FAULT_HISTORY: &str = "2026-12-19T15:21:38.9446915Z Runner 322c2021-49c9-43e8-be6d-3e35947bc5ce (version:v13.1.0) received task 11037440 of job history, triggered by event: workflow_dispatch\n2026-12-19T15:21:38.9491984Z workflow prepared\n2026-12-19T15:21:38.9495526Z context canceled\n";
+    const REAL_FAIL: &str = "2026-12-19T14:24:08.4637421Z Runner 9186eb29-6efa-4e0e-8422-f92e9dea0731 (version:v13.1.0) received task 11035580 of job fleet, triggered by event: workflow_dispatch\n2026-12-19T14:24:08.4691692Z workflow prepared\n2026-12-19T14:24:08.4735631Z \u{2b50} Run Main Run fleet\n2026-12-19T14:24:24.4403978Z ccid: bash failed: exit status: 1\n2026-12-19T14:24:24.4631765Z \u{1f3c1}  Job failed\n2026-12-19T14:24:24.4646742Z Job 'fleet' failed\n";
+
+    #[test]
+    fn runs_of_keeps_only_the_batch_ref_and_the_listed_workflows() {
+        let batch = run(1, "ci.yml", "running", "queue-batch/9-1");
+        let hold = run(2, "ci.yml", "running", "hold/orch/x");
+        let other = run(3, "render.yml", "running", "queue-batch/9-1");
+        let runs = vec![batch, hold, other];
+        let got: Vec<u64> = runs_of(&runs, "queue-batch/9-1", &wfs(&["ci.yml"]))
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(got, [1]);
+        // No workflow list: every workflow of the ref counts.
+        let got: Vec<u64> = runs_of(&runs, "queue-batch/9-1", &[])
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(got, [1, 3]);
+        // No ref named: every ref counts (the shell's filter with no batch ref).
+        let got: Vec<u64> = runs_of(&runs, "", &wfs(&["ci.yml"]))
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(got, [1, 2]);
+    }
+
+    #[test]
+    fn verdict_follows_the_shell_jq_rules_run_by_run() {
+        let ok = run(1, "ci.yml", "success", "b");
+        assert_eq!(
+            verdict(std::slice::from_ref(&ok), &wfs(&["ci.yml"])),
+            CiVerdict::Success
+        );
+        assert_eq!(verdict(&[], &wfs(&["ci.yml"])), CiVerdict::None);
+        // A wanted workflow with no run, but other runs present: running, not none.
+        let other = run(2, "render.yml", "success", "b");
+        assert_eq!(verdict(&[other], &wfs(&["ci.yml"])), CiVerdict::Running);
+        // Every run of a wanted workflow counts, not only the latest.
+        let bad = run(3, "ci.yml", "failure", "b");
+        assert_eq!(
+            verdict(&[ok.clone(), bad], &wfs(&["ci.yml"])),
+            CiVerdict::Failure
+        );
+        let cancelled = run(4, "ci.yml", "cancelled", "b");
+        assert_eq!(verdict(&[cancelled], &wfs(&["ci.yml"])), CiVerdict::Failure);
+        let running = run(5, "ci.yml", "running", "b");
+        assert_eq!(verdict(&[running], &wfs(&["ci.yml"])), CiVerdict::Running);
+        // Skipped is neither success nor failure: still running, as in the shell.
+        let skipped = run(6, "ci.yml", "skipped", "b");
+        assert_eq!(
+            verdict(&[ok.clone(), skipped], &wfs(&["ci.yml"])),
+            CiVerdict::Running
+        );
+        // Nothing wanted is success.
+        assert_eq!(verdict(&[], &[]), CiVerdict::Success);
+        let _ = ok;
+    }
+
+    #[test]
+    fn did_not_run_log_sees_the_real_logs_and_only_their_shape() {
+        assert!(did_not_run_log(FAULT_FLEET));
+        assert!(did_not_run_log(FAULT_HISTORY));
+        assert!(!did_not_run_log(REAL_FAIL));
+        // By content, not by size: more context-canceled lines are the same fault.
+        let two = format!("{FAULT_FLEET}2026-12-19T15:21:44.9Z context canceled");
+        assert!(did_not_run_log(&two));
+        // CRLF line ends are the same fault.
+        let crlf = FAULT_FLEET.replace('\n', "\r\n");
+        assert!(did_not_run_log(&crlf));
+        // Without the timestamp prefix the lines still match by content.
+        let bare = "Runner a (version:v13) received task 1 of job fleet, triggered by event: workflow_dispatch\nworkflow prepared\ncontext canceled\n";
+        assert!(did_not_run_log(bare));
+        // Blank lines do not count.
+        let blank = format!("\n{FAULT_FLEET}\n");
+        assert!(did_not_run_log(&blank));
+    }
+
+    #[test]
+    fn did_not_run_log_rejects_an_empty_cut_or_stepped_log() {
+        assert!(!did_not_run_log(""));
+        assert!(!did_not_run_log(
+            "2026-12-19T15:21:44.8Z Runner a (version:v13) received task 1 of job fleet, triggered by event: workflow_dispatch\n2026-12-19T15:21:44.8Z workflow prepared\n"
+        ));
+        assert!(!did_not_run_log(
+            "2026-12-19T15:21:44.8Z Runner a (version:v13) received task 1 of job fleet, triggered by event: workflow_dispatch\n2026-12-19T15:21:44.8Z workflow prepared\n2026-12-19T15:21:44.8Z Run Main Run fleet\n2026-12-19T15:21:44.9Z context canceled\n"
+        ));
+        assert!(!did_not_run_log(
+            "2026-12-19T15:21:44.8Z workflow prepared\n2026-12-19T15:21:44.9Z context canceled\n2026-12-19T15:21:44.9Z context canceled\n"
+        ));
+        let extra = format!("{FAULT_FLEET}2026-12-19T15:21:45Z error: attribute missing");
+        assert!(!did_not_run_log(&extra));
+    }
+
+    #[test]
+    fn transient_log_matches_each_dropped_connection_wording() {
+        for log in [
+            "error: RPC failed; curl 18 transfer closed with outstanding read data remaining",
+            "RPC failed; curl 56 Recv failure: Connection reset by peer",
+            "early EOF",
+            "unexpected disconnect while reading sideband packet",
+            "Recv failure: Connection reset by peer",
+            "the commit could not be fetched",
+        ] {
+            assert!(transient_log(log), "{log}");
+        }
+        assert!(!transient_log("error: attribute missing"));
+        assert!(!transient_log("RPC failed; curl 22 everything is fine"));
+    }
+
+    #[test]
+    fn own_red_looks_at_the_newest_run_of_each_gating_workflow_outside_batches() {
+        let good = vec![
+            run(10, "ci.yml", "success", "hold/orch/good"),
+            run(18, "render-fresh.yml", "failure", "hold/orch/bad"),
+        ];
+        assert!(!own_red(&good[..1], &wfs(&["ci.yml", "render-fresh.yml"])));
+        assert!(own_red(&good, &wfs(&["ci.yml", "render-fresh.yml"])));
+        // An older red counts for nothing after a newer green.
+        let newer_green = vec![
+            run(11, "ci.yml", "failure", "hold/orch/bad"),
+            run(13, "ci.yml", "success", "hold/orch/bad"),
+        ];
+        assert!(!own_red(
+            &newer_green,
+            &wfs(&["ci.yml", "render-fresh.yml"])
+        ));
+        // A cancelled newest run is no verdict.
+        let cancelled = vec![
+            run(11, "ci.yml", "failure", "hold/orch/bad"),
+            run(14, "ci.yml", "cancelled", "hold/orch/bad"),
+        ];
+        assert!(!own_red(&cancelled, &wfs(&["ci.yml", "render-fresh.yml"])));
+        // A red run of a queue batch is the bisect's business, not the ref's own red.
+        let batch = vec![run(15, "ci.yml", "failure", "queue-batch/9-1")];
+        assert!(!own_red(&batch, &wfs(&["ci.yml", "render-fresh.yml"])));
+        // A red non-gating workflow is no reason.
+        let other = vec![run(16, "verify.yml", "failure", "hold/orch/bad")];
+        assert!(!own_red(&other, &wfs(&["ci.yml", "render-fresh.yml"])));
+        assert!(!own_red(&[], &wfs(&["ci.yml"])));
+    }
+
+    #[test]
+    fn an_orphan_is_skipped_on_main_queue_own_queue_yml_tags_and_pull_requests() {
+        let sha = "a".repeat(40);
+        let orphan = |git_ref: &str| {
+            let mut r = run(21, "ci.yml", "running", git_ref);
+            r.commit = sha.clone();
+            r
+        };
+        assert!(is_orphan(&orphan("hold/orch/gone")));
+        assert!(!is_orphan(&orphan("main")));
+        assert!(!is_orphan(&orphan("queue/orch/x")));
+        assert!(!is_orphan(&orphan("queue-batch/9-1")));
+        assert!(!is_orphan(&orphan("queue-rejected/orch/x")));
+        assert!(!is_orphan(&orphan("")));
+        let mut queue_yml = orphan("hold/orch/gone");
+        queue_yml.workflow = "queue.yml".to_owned();
+        assert!(!is_orphan(&queue_yml));
+        let mut pull = orphan("hold/orch/gone");
+        pull.event = "pull_request".to_owned();
+        assert!(!is_orphan(&pull));
+        let mut tag = orphan("v1");
+        tag.event_payload = "{\"ref\":\"refs/tags/v1\"}".to_owned();
+        assert!(!is_orphan(&tag));
+        let mut short_sha = orphan("hold/orch/gone");
+        short_sha.commit = "abc".to_owned();
+        assert!(!is_orphan(&short_sha));
+        // A moved ref with a full sha is still an orphan candidate (the caller compares tips).
+        let mut planned = orphan("hold/orch/moved");
+        planned.event = "workflow_dispatch".to_owned();
+        assert!(is_orphan(&planned));
+    }
+
+    #[test]
+    fn stalled_and_failed_jobs_follow_the_alive_and_ran_rules() {
+        let runs = vec![run(7, "ci.yml", "blocked", "")];
+        let jobs = vec![
+            job(1, "nix-eval", "success"),
+            job(2, "dns-vm", "failure"),
+            job(3, "ci-verdict", "blocked"),
+            job(4, "publish", "blocked"),
+        ];
+        let jobs_of = |_: u64| Some(jobs.clone());
+        assert!(stalled_red(&runs, &jobs_of, "", &wfs(&["ci.yml"])));
+        // A job that still runs or waits: never stalled.
+        let running = vec![job(2, "dns-vm", "failure"), job(5, "srv-gate", "running")];
+        assert!(!stalled_red(
+            &runs,
+            &|_: u64| Some(running.clone()),
+            "",
+            &wfs(&["ci.yml"])
+        ));
+        let waiting = vec![job(2, "dns-vm", "failure"), job(3, "ci-verdict", "waiting")];
+        assert!(!stalled_red(
+            &runs,
+            &|_: u64| Some(waiting.clone()),
+            "",
+            &wfs(&["ci.yml"])
+        ));
+        // Nothing failed: never stalled.
+        let healthy = vec![
+            job(1, "nix-eval", "running"),
+            job(3, "ci-verdict", "blocked"),
+        ];
+        assert!(!stalled_red(
+            &runs,
+            &|_: u64| Some(healthy.clone()),
+            "",
+            &wfs(&["ci.yml"])
+        ));
+        // A finished run is never asked for its jobs.
+        let finished = vec![run(7, "ci.yml", "failure", "")];
+        assert!(!stalled_red(
+            &finished,
+            &|_: u64| panic!("a finished run's jobs were read"),
+            "",
+            &wfs(&["ci.yml"])
+        ));
+        // A failed job that ran fails fast; a failed ci-verdict alone does not; an unreadable log counts as ran.
+        let failed = vec![job(2, "dns-vm", "failure"), job(3, "ci-verdict", "failure")];
+        assert!(failed_job(
+            &runs,
+            &|_: u64| Some(failed.clone()),
+            &|_: u64| Some(REAL_FAIL.to_owned()),
+            "",
+            &wfs(&["ci.yml"])
+        ));
+        assert!(!failed_job(
+            &runs,
+            &|_: u64| Some(failed.clone()),
+            &|_: u64| Some(FAULT_FLEET.to_owned()),
+            "",
+            &wfs(&["ci.yml"])
+        ));
+        assert!(failed_job(
+            &runs,
+            &|_: u64| Some(failed.clone()),
+            &|_: u64| None,
+            "",
+            &wfs(&["ci.yml"])
+        ));
+        let verdict_only = vec![
+            job(5, "srv-gate", "running"),
+            job(3, "ci-verdict", "failure"),
+        ];
+        assert!(!failed_job(
+            &runs,
+            &|_: u64| Some(verdict_only.clone()),
+            &|_: u64| Some(REAL_FAIL.to_owned()),
+            "",
+            &wfs(&["ci.yml"])
+        ));
+    }
+
+    #[test]
+    fn red_and_fault_jobs_name_only_what_the_shell_names() {
+        let runs = vec![run(7, "ci.yml", "blocked", "")];
+        let cancelled_run = vec![
+            job(2, "static-checks", "failure"),
+            job(5, "nix-eval", "cancelled"),
+            job(3, "ci-verdict", "cancelled"),
+        ];
+        assert_eq!(
+            red_jobs(
+                &runs,
+                &|_: u64| Some(cancelled_run.clone()),
+                "",
+                &wfs(&["ci.yml"])
+            ),
+            "ci:static-checks"
+        );
+        let only_cancelled = vec![job(5, "nix-eval", "cancelled")];
+        assert_eq!(
+            red_jobs(
+                &runs,
+                &|_: u64| Some(only_cancelled.clone()),
+                "",
+                &wfs(&["ci.yml"])
+            ),
+            "ci:nix-eval"
+        );
+        // A failed job against the finished `failure` run: the fault list names it.
+        let finished = vec![run(41, "fleet.yml", "failure", "queue-batch/13-1")];
+        let fleet_jobs = vec![job(2, "fleet", "failure"), job(3, "ci-verdict", "failure")];
+        let faults = fault_jobs(
+            &finished,
+            &|_: u64| Some(fleet_jobs.clone()),
+            &|_: u64| Some(FAULT_FLEET.to_owned()),
+            "queue-batch/13-1",
+            &wfs(&["fleet.yml"]),
+        );
+        assert_eq!(
+            faults.map(|f| f.iter().map(FaultJob::line).collect::<Vec<_>>().join("\n")),
+            Some("fleet.yml 41 2 fleet".to_owned())
+        );
+        // A job that ran is a verdict, not a fault.
+        assert_eq!(
+            fault_jobs(
+                &finished,
+                &|_: u64| Some(fleet_jobs.clone()),
+                &|_: u64| Some(REAL_FAIL.to_owned()),
+                "queue-batch/13-1",
+                &wfs(&["fleet.yml"]),
+            ),
+            None
+        );
+        // An unreadable log is a verdict, not a fault.
+        assert_eq!(
+            fault_jobs(
+                &finished,
+                &|_: u64| Some(fleet_jobs.clone()),
+                &|_: u64| None,
+                "queue-batch/13-1",
+                &wfs(&["fleet.yml"])
+            ),
+            None
+        );
+        let _ = cancelled_run;
+    }
+}

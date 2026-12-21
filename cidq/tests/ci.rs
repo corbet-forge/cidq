@@ -1,0 +1,1739 @@
+#![allow(clippy::field_reassign_with_default)]
+//! The scripted forge below is built field by field in each case, as the shell reassigns its canned
+//! tables between sections; that is the point of the fixture, so the lint is off for this file.
+//! Port of `tools/queue/queue-stalled.test.sh` cases 1-13 (case 14 `reject`, case 15 `build`/
+//! `nothing_to_land` are outside this slice's lines `166-357, 398-407` and are not ported here) as Rust tests.
+//! Case names keep the shell's numbers. Everything runs against [`cidf`]'s fake Forgejo in memory through a real
+//! [`cidf::Api`], with an injected clock that never sleeps: the suite finishes in well under a second.
+//!
+//! Mapping of the shell's canned `api()` onto the fake: `RUNS`/`JOBS`/`LOG` become declared runs, jobs and logs;
+//! a scripted sequence (`RUNNING` then `WAITING`, the post-rerun answers) that the fake cannot change by itself is
+//! driven by a wrapper [`Http`] below (`Scripted`), which holds the same tables and answers the same paths the
+//! canned `api()` did: runs by `head_sha`, jobs by run, logs by job, cancel and rerun as recorded writes. The
+//! wrapper's state is set between polls from the test, exactly as the shell reassigns `RUNS`/`JOBS`/`LOGS`.
+
+use cidf::http::{Method, Request, Response};
+use cidf::testing::FakeForgejo;
+use cidf::{connect, Api, Forge, Kind, RepoId, Token};
+use cidq::ci::{
+    cancel_orphans, cancel_runs, did_not_run_log, failed_job, fault_jobs, own_red, own_red_api,
+    red_jobs, red_transient, settle_faults, stalled_red, verdict, wait_ci, CiConfig, Clock,
+    SettleOutcome, SystemClock, WaitOutcome,
+};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const REPO: &str = "example-org/example-repo";
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const SHA_C: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const SHA_B2: &str = "1111111111111111111111111111111111111111";
+const SHA_BAD: &str = "2222222222222222222222222222222222222222";
+const SHA_OTHER: &str = "3333333333333333333333333333333333333333";
+const SHA_GONE: &str = "4444444444444444444444444444444444444444";
+
+const FAULT_FLEET: &str = "2026-12-19T15:21:44.8906189Z Runner 5c85b33f-bdd6-4151-8634-f6eaf1a37730 (version:v13.1.0) received task 11037460 of job fleet, triggered by event: workflow_dispatch\n2026-12-19T15:21:44.8929483Z workflow prepared\n2026-12-19T15:21:44.8931212Z context canceled\n";
+const FAULT_HISTORY: &str = "2026-12-19T15:21:38.9446915Z Runner 322c2021-49c9-43e8-be6d-3e35947bc5ce (version:v13.1.0) received task 11037440 of job history, triggered by event: workflow_dispatch\n2026-12-19T15:21:38.9491984Z workflow prepared\n2026-12-19T15:21:38.9495526Z context canceled\n";
+const REAL_FAIL: &str = "2026-12-19T14:24:08.4637421Z Runner 9186eb29-6efa-4e0e-8422-f92e9dea0731 (version:v13.1.0) received task 11035580 of job fleet, triggered by event: workflow_dispatch\n2026-12-19T14:24:08.4691692Z workflow prepared\n2026-12-19T14:24:08.4735631Z \u{2b50} Run Main Run fleet\n2026-12-19T14:24:24.4403978Z ccid: bash failed: exit status: 1\n2026-12-19T14:24:24.4631765Z \u{1f3c1}  Job failed\n2026-12-19T14:24:24.4646742Z Job 'fleet' failed\n";
+
+/// A clock that advances only when slept: `now` moves by exactly the durations slept, never by real time.
+struct FakeClock {
+    t: Mutex<Instant>,
+    slept: Mutex<Duration>,
+}
+
+impl FakeClock {
+    fn new() -> Self {
+        Self {
+            t: Mutex::new(Instant::now()),
+            slept: Mutex::new(Duration::ZERO),
+        }
+    }
+
+    fn total_slept(&self) -> Duration {
+        *self.slept.lock().unwrap()
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> Instant {
+        *self.t.lock().unwrap()
+    }
+
+    fn sleep(&self, dur: Duration) {
+        *self.t.lock().unwrap() += dur;
+        *self.slept.lock().unwrap() += dur;
+    }
+}
+
+/// The shell's `say` output, collected: each notice rendered by `cidn` (lines only; statuses set none here).
+struct Said {
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl Said {
+    fn new() -> Self {
+        Self {
+            lines: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn take(&mut self) -> Vec<String> {
+        self.lines.lock().unwrap().drain(..).collect()
+    }
+
+    fn sink(&mut self) -> impl FnMut(cidn::Notice) + '_ {
+        let lines = self.lines.clone();
+        move |notice: cidn::Notice| {
+            if let Some(line) = notice.line() {
+                lines.lock().unwrap().push(line);
+            }
+        }
+    }
+}
+
+fn new_said() -> Said {
+    Said::new()
+}
+
+/// The shell's `run STATUS`: one ci.yml run (id 7) on `SHA`, no ref stated.
+fn run_json(status: &str) -> Value {
+    json!({"id": 7, "workflow_id": "ci.yml", "status": status, "commit_sha": SHA})
+}
+
+fn job_json(id: u64, name: &str, status: &str) -> Value {
+    json!({"id": id, "name": name, "status": status, "run_id": 7})
+}
+
+/// A `cidf::Api` over the in-memory fake forge, with the fake kept for assertions.
+fn api_for(fake: Arc<FakeForgejo>) -> Box<dyn Api> {
+    connect(
+        Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap(),
+        fake,
+        Some(Token::new("tok")),
+    )
+}
+
+fn repo() -> RepoId {
+    RepoId::parse(REPO).unwrap()
+}
+
+fn config(workflows: &[&str], wait_secs: u64, poll_secs: u64) -> CiConfig {
+    CiConfig {
+        token: None,
+        workflows: workflows.iter().map(|s| s.to_string()).collect(),
+        ci_wait: Duration::from_secs(wait_secs),
+        poll: Duration::from_secs(poll_secs),
+    }
+}
+
+// -----------------------------------------------------------------------------------------------
+// The scripted forge: the shell's canned `api()` as an `Http`, for the cases a fixed fake table cannot
+// sequence (cancel_orphans listing running then waiting, settle_faults changing the answers after a rerun).
+// -----------------------------------------------------------------------------------------------
+
+#[derive(Default, Clone)]
+struct Script {
+    /// Runs answered for `actions/runs?head_sha=...` (any sha), as the forge writes them.
+    runs: Vec<Value>,
+    /// Runs answered for `actions/runs?status=running&limit=50&page=1`.
+    running: Vec<Value>,
+    /// Runs answered for `actions/runs?status=waiting&limit=50&page=1`.
+    waiting: Vec<Value>,
+    /// Job id to log text; a job absent here has no readable log (404), like the shell's `LOGRC!=0`.
+    logs: BTreeMap<u64, String>,
+    /// Run id to its jobs; a run absent here has no jobs.
+    jobs: BTreeMap<u64, Vec<Value>>,
+    /// Every run id whose cancel was asked, in order. A refused cancel (in `cancel_refused`) answers 400.
+    cancelled: Vec<u64>,
+    cancel_refused: Vec<u64>,
+    /// Every job id whose rerun was asked, in order.
+    reruns: Vec<u64>,
+    rerun_refused: bool,
+    /// After a successful rerun, the answers change to these (the shell's `RERUN_RUNS`/`RERUN_JOBS`).
+    after_rerun_runs: Option<Vec<Value>>,
+    after_rerun_jobs: Option<BTreeMap<u64, Vec<Value>>>,
+    /// `actions/runs?status=running...` unreadable (the shell's empty `$RUNNING` with curl failing).
+    running_unreadable: bool,
+}
+
+struct Scripted {
+    inner: Arc<Mutex<Script>>,
+}
+
+impl Scripted {
+    fn new(script: Script) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(script)),
+        }
+    }
+
+    fn http(&self) -> Arc<dyn cidf::http::Http> {
+        Arc::new(ScriptedHttp {
+            inner: self.inner.clone(),
+        })
+    }
+
+    fn api(&self) -> Box<dyn Api> {
+        connect(
+            Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap(),
+            self.http(),
+            Some(Token::new("tok")),
+        )
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut Script) -> R) -> R {
+        f(&mut self.inner.lock().unwrap())
+    }
+}
+
+struct ScriptedHttp {
+    inner: Arc<Mutex<Script>>,
+}
+
+fn answer(req: &Request, status: u16, body: Value) -> Response {
+    Response {
+        status,
+        headers: Vec::new(),
+        body: body.to_string().into_bytes(),
+        url: req.url.clone(),
+    }
+}
+
+fn not_found(req: &Request, what: &str) -> Response {
+    answer(
+        req,
+        404,
+        json!({"message": format!("{what}: resource does not exist"), "url": "https://forge.example/api/swagger"}),
+    )
+}
+
+impl cidf::http::Http for ScriptedHttp {
+    fn send(&self, request: &Request) -> cidf::Result<Response> {
+        let prefix = format!("{}/api/v1", FakeForgejo::BASE);
+        let below = request
+            .url
+            .strip_prefix(&prefix)
+            .ok_or_else(|| cidf::Error::Transport {
+                kind: cidf::TransportKind::Other,
+                detail: format!("no route for {}", request.url),
+            })?;
+        let (path, query) = below.split_once('?').unwrap_or((below, ""));
+        let mut q: BTreeMap<String, String> = BTreeMap::new();
+        for pair in query.split('&').filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            q.insert(k.to_owned(), v.to_owned());
+        }
+        let seg: Vec<&str> = path.trim_matches('/').split('/').collect();
+        let mut state = self.inner.lock().unwrap();
+        let _ = &state;
+        // repos/{owner}/{name}/actions/...
+        let rest: &[&str] = if seg.len() >= 5 && seg[0] == "repos" && seg[3] == "actions" {
+            &seg[4..]
+        } else {
+            &[]
+        };
+        let post = request.method == Method::Post;
+        match (post, rest) {
+            (false, ["runs"]) => {
+                let (list, total) = if let Some(status) = q.get("status") {
+                    if status == "running" && state.running_unreadable {
+                        return Ok(answer(
+                            request,
+                            500,
+                            json!({"message": "unreadable on purpose"}),
+                        ));
+                    }
+                    let empty: Vec<Value> = Vec::new();
+                    let source = if status == "running" {
+                        &state.running
+                    } else if status == "waiting" {
+                        &state.waiting
+                    } else {
+                        &empty
+                    };
+                    let page: usize = q.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+                    let limit: usize = q.get("limit").and_then(|p| p.parse().ok()).unwrap_or(30);
+                    let start = (page.saturating_sub(1)) * limit;
+                    let shown: Vec<Value> =
+                        source.iter().skip(start).take(limit).cloned().collect();
+                    (shown, source.len())
+                } else if let Some(sha) = q.get("head_sha") {
+                    let all: Vec<Value> = state
+                        .runs
+                        .iter()
+                        .filter(|r| r["commit_sha"].as_str() == Some(sha.as_str()))
+                        .cloned()
+                        .collect();
+                    let total = all.len();
+                    let page: usize = q.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+                    let limit: usize = q.get("limit").and_then(|p| p.parse().ok()).unwrap_or(30);
+                    let start = (page.saturating_sub(1)) * limit;
+                    (all.into_iter().skip(start).take(limit).collect(), total)
+                } else {
+                    (state.runs.clone(), state.runs.len())
+                };
+                Ok(answer(
+                    request,
+                    200,
+                    json!({"workflow_runs": list, "total_count": total}),
+                ))
+            }
+            (false, ["runs", id, "jobs"]) => {
+                let Some(run_id) = id.parse::<u64>().ok() else {
+                    return Ok(not_found(request, "run"));
+                };
+                let jobs = state.jobs.get(&run_id).cloned().unwrap_or_default();
+                Ok(answer(request, 200, json!(jobs)))
+            }
+            (false, ["jobs", id, "logs"]) => {
+                let Some(job_id) = id.parse::<u64>().ok() else {
+                    return Ok(not_found(request, "job"));
+                };
+                match state.logs.get(&job_id) {
+                    Some(text) => Ok(Response {
+                        status: 200,
+                        headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
+                        body: text.clone().into_bytes(),
+                        url: request.url.clone(),
+                    }),
+                    None => Ok(not_found(request, &format!("run job with id {job_id}"))),
+                }
+            }
+            (true, ["runs", id, "cancel"]) => {
+                let Some(run_id) = id.parse::<u64>().ok() else {
+                    return Ok(not_found(request, "run"));
+                };
+                state.cancelled.push(run_id);
+                if state.cancel_refused.contains(&run_id) {
+                    return Ok(answer(
+                        request,
+                        400,
+                        json!({"message": "the run has ended"}),
+                    ));
+                }
+                Ok(answer(request, 200, json!({})))
+            }
+            (true, ["jobs", id, "rerun"]) => {
+                let Some(job_id) = id.parse::<u64>().ok() else {
+                    return Ok(not_found(request, "job"));
+                };
+                state.reruns.push(job_id);
+                if state.rerun_refused {
+                    return Ok(answer(
+                        request,
+                        500,
+                        json!({"message": "refused on purpose"}),
+                    ));
+                }
+                if let Some(runs) = state.after_rerun_runs.clone() {
+                    // Fill in each run's missing commit so the head_sha filter finds it, as the canned forge did.
+                    state.runs = runs
+                        .into_iter()
+                        .map(|mut r| {
+                            if r["commit_sha"].is_null() {
+                                r["commit_sha"] = json!(SHA);
+                            }
+                            r
+                        })
+                        .collect();
+                }
+                if let Some(jobs) = state.after_rerun_jobs.clone() {
+                    state.jobs = jobs;
+                }
+                Ok(Response {
+                    status: 204,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    url: request.url.clone(),
+                })
+            }
+            _ => Err(cidf::Error::Transport {
+                kind: cidf::TransportKind::Other,
+                detail: format!("the scripted forge has no route for {below}"),
+            }),
+        }
+    }
+}
+
+fn hr(id: u64, workflow: &str, status: &str, prettyref: &str) -> Value {
+    json!({"id": id, "workflow_id": workflow, "status": status, "prettyref": prettyref, "commit_sha": SHA})
+}
+
+fn o(
+    id: u64,
+    workflow: &str,
+    prettyref: &str,
+    commit: &str,
+    event: &str,
+    payload_ref: &str,
+) -> Value {
+    json!({
+        "id": id, "workflow_id": workflow, "prettyref": prettyref, "commit_sha": commit,
+        "status": "running", "event": event,
+        "event_payload": json!({"ref": payload_ref}).to_string(),
+    })
+}
+
+// -----------------------------------------------------------------------------------------------
+
+#[test]
+fn case_1_the_stuck_run_of_2026_11_27_is_red_after_two_polls() {
+    // dns-vm failed (and, its connection gone, left no log), ci-verdict and publish blocked, the run blocked.
+    // The shell's canned forge answers no log here, so `failed_job` fails fast on the first poll (an unreadable
+    // log counts as ran) and `wait_ci` is red without waiting; the stalled run itself is also seen at once.
+    // The two-consecutive-polls stall path is pinned in `stalled_needs_two_consecutive_polls` below and, with a
+    // readable did-not-run log, in case 13's `wait_ci` through `settle_faults`.
+    let mut script = Script::default();
+    script.runs =
+        vec![json!({"id": 7, "workflow_id": "ci.yml", "status": "blocked", "commit_sha": SHA})];
+    script.jobs.insert(
+        7,
+        vec![
+            job_json(1, "nix-eval", "success"),
+            job_json(2, "dns-vm", "failure"),
+            job_json(3, "ci-verdict", "blocked"),
+            job_json(4, "publish", "blocked"),
+        ],
+    );
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let runs = cidq::ci::runs_on(&*api, &repo(), SHA).unwrap();
+    let jobs_of = |run_id: u64| api.run_jobs(&repo(), run_id).ok().flatten();
+    assert!(stalled_red(&runs, &jobs_of, "", &["ci.yml".to_owned()]));
+
+    let clock = FakeClock::new();
+    let mut said = new_said();
+    let outcome = wait_ci(
+        &*api,
+        &repo(),
+        SHA,
+        "",
+        &config(&["ci.yml"], 4, 1),
+        &clock,
+        &mut said.sink(),
+    );
+    assert_eq!(outcome, WaitOutcome::Red);
+    assert_eq!(outcome.code(), 1);
+    // Red on the first poll, never the whole wait.
+    assert_eq!(clock.total_slept(), Duration::ZERO);
+    assert_eq!(
+        said.take(),
+        vec![format!(
+            "queue: a gating job on {SHA} failed: red without waiting for the rest of the run"
+        )]
+    );
+}
+
+/// The two-consecutive-polls stall rule, with a failed job whose readable log shows it did not run (so
+/// `failed_job` stays quiet and only the stall counter can declare the run red).
+#[test]
+fn stalled_needs_two_consecutive_polls() {
+    let mut script = Script::default();
+    script.runs =
+        vec![json!({"id": 7, "workflow_id": "ci.yml", "status": "blocked", "commit_sha": SHA})];
+    script.jobs.insert(
+        7,
+        vec![
+            job_json(2, "dns-vm", "failure"),
+            job_json(3, "ci-verdict", "blocked"),
+        ],
+    );
+    script.logs.insert(2, FAULT_FLEET.to_owned());
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let clock = FakeClock::new();
+    let mut said = new_said();
+    let outcome = wait_ci(
+        &*api,
+        &repo(),
+        SHA,
+        "",
+        &config(&["ci.yml"], 4, 1),
+        &clock,
+        &mut said.sink(),
+    );
+    assert_eq!(outcome, WaitOutcome::Red);
+    // Seen on the second poll: exactly one poll interval slept, never the whole wait.
+    assert_eq!(clock.total_slept(), Duration::from_secs(1));
+    assert_eq!(
+        said.take(),
+        vec![
+            "queue: ci of ".to_owned()
+                + SHA
+                + " is stalled: a job failed and nothing runs or waits (red)"
+        ]
+    );
+}
+
+#[test]
+fn case_2_a_failed_job_is_red_at_once_and_cancels_only_the_batch_run() {
+    let mut script = Script::default();
+    script.runs = vec![
+        hr(7, "ci.yml", "running", "queue-batch/9-1"),
+        hr(8, "ci.yml", "running", "hold/orch/x"),
+    ];
+    script.jobs.insert(
+        7,
+        vec![
+            job_json(2, "dns-vm", "failure"),
+            job_json(5, "srv-gate", "running"),
+            job_json(3, "ci-verdict", "blocked"),
+        ],
+    );
+    script.jobs.insert(
+        8,
+        vec![
+            job_json(2, "dns-vm", "failure"),
+            job_json(5, "srv-gate", "running"),
+            job_json(3, "ci-verdict", "blocked"),
+        ],
+    );
+    script.logs.insert(2, REAL_FAIL.to_owned());
+    script.logs.insert(5, REAL_FAIL.to_owned());
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let jobs_of = |run_id: u64| api.run_jobs(&repo(), run_id).ok().flatten();
+    let log_of = |job_id: u64| {
+        api.job_log(&repo(), job_id)
+            .ok()
+            .flatten()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    let runs = cidq::ci::runs_on(&*api, &repo(), SHA).unwrap();
+    let scoped: Vec<_> = cidq::ci::runs_of(&runs, "queue-batch/9-1", &["ci.yml".to_owned()])
+        .into_iter()
+        .cloned()
+        .collect();
+    assert!(!stalled_red(
+        &scoped,
+        &jobs_of,
+        "queue-batch/9-1",
+        &["ci.yml".to_owned()]
+    ));
+    assert!(failed_job(
+        &scoped,
+        &jobs_of,
+        &log_of,
+        "queue-batch/9-1",
+        &["ci.yml".to_owned()]
+    ));
+
+    let clock = FakeClock::new();
+    let mut said = new_said();
+    let outcome = wait_ci(
+        &*api,
+        &repo(),
+        SHA,
+        "queue-batch/9-1",
+        &config(&["ci.yml"], 4, 1),
+        &clock,
+        &mut said.sink(),
+    );
+    assert_eq!(outcome, WaitOutcome::Red);
+    assert_eq!(outcome.code(), 1);
+    assert_eq!(clock.total_slept(), Duration::ZERO);
+    assert_eq!(forge.with(|s| s.cancelled.clone()), vec![7]);
+    assert_eq!(
+        said.take(),
+        vec![
+            format!(
+                "queue: a gating job on {SHA} failed: red without waiting for the rest of the run"
+            ),
+            "queue: cancelled run 7 of queue-batch/9-1 (its verdict is red already)".to_owned(),
+        ]
+    );
+
+    // A refused cancel is only said: still red.
+    forge.with(|s| {
+        s.cancelled.clear();
+        s.cancel_refused.push(7);
+    });
+    let mut said2 = new_said();
+    let outcome = wait_ci(
+        &*api,
+        &repo(),
+        SHA,
+        "queue-batch/9-1",
+        &config(&["ci.yml"], 4, 1),
+        &clock,
+        &mut said2.sink(),
+    );
+    assert_eq!(outcome.code(), 1);
+    assert_eq!(
+        said2.take(),
+        vec![
+            format!(
+                "queue: a gating job on {SHA} failed: red without waiting for the rest of the run"
+            ),
+            "queue: could not cancel run 7 of queue-batch/9-1 (it ends by itself)".to_owned(),
+        ]
+    );
+
+    // Without a batch ref nothing is cancelled.
+    forge.with(|s| {
+        s.cancelled.clear();
+        s.cancel_refused.clear();
+    });
+    let mut said3 = new_said();
+    let outcome = wait_ci(
+        &*api,
+        &repo(),
+        SHA,
+        "",
+        &config(&["ci.yml"], 4, 1),
+        &clock,
+        &mut said3.sink(),
+    );
+    assert_eq!(outcome.code(), 1);
+    assert!(forge.with(|s| s.cancelled.clone()).is_empty());
+}
+
+#[test]
+fn case_2b_a_failed_ci_verdict_alone_never_fails_fast_and_a_running_job_times_out() {
+    let mut script = Script::default();
+    script.runs =
+        vec![json!({"id": 7, "workflow_id": "ci.yml", "status": "running", "commit_sha": SHA})];
+    script.jobs.insert(
+        7,
+        vec![
+            job_json(5, "srv-gate", "running"),
+            job_json(3, "ci-verdict", "failure"),
+        ],
+    );
+    script.logs.insert(5, REAL_FAIL.to_owned());
+    script.logs.insert(3, REAL_FAIL.to_owned());
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let jobs_of = |run_id: u64| api.run_jobs(&repo(), run_id).ok().flatten();
+    let log_of = |job_id: u64| {
+        api.job_log(&repo(), job_id)
+            .ok()
+            .flatten()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    let runs = cidq::ci::runs_on(&*api, &repo(), SHA).unwrap();
+    assert!(!failed_job(
+        &runs,
+        &jobs_of,
+        &log_of,
+        "",
+        &["ci.yml".to_owned()]
+    ));
+
+    forge.with(|s| {
+        s.jobs.insert(
+            7,
+            vec![
+                job_json(5, "srv-gate", "running"),
+                job_json(3, "ci-verdict", "blocked"),
+            ],
+        );
+    });
+    let clock = FakeClock::new();
+    let mut said = new_said();
+    let outcome = wait_ci(
+        &*api,
+        &repo(),
+        SHA,
+        "queue-batch/9-1",
+        &config(&["ci.yml"], 4, 1),
+        &clock,
+        &mut said.sink(),
+    );
+    assert_eq!(outcome, WaitOutcome::Timeout);
+    assert_eq!(outcome.code(), 2);
+}
+
+#[test]
+fn case_3_ci_verdict_waiting_for_a_runner_is_not_stalled() {
+    let jobs = vec![cidq::ci::FaultJob {
+        workflow: "ci.yml".into(),
+        run_id: 7,
+        job_id: 2,
+        job_name: "dns-vm".into(),
+    }];
+    let _ = jobs;
+    let mut script = Script::default();
+    script.runs =
+        vec![json!({"id": 7, "workflow_id": "ci.yml", "status": "blocked", "commit_sha": SHA})];
+    script.jobs.insert(
+        7,
+        vec![
+            job_json(2, "dns-vm", "failure"),
+            job_json(3, "ci-verdict", "waiting"),
+        ],
+    );
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let runs = cidq::ci::runs_on(&*api, &repo(), SHA).unwrap();
+    let jobs_of = |run_id: u64| api.run_jobs(&repo(), run_id).ok().flatten();
+    assert!(!stalled_red(&runs, &jobs_of, "", &["ci.yml".to_owned()]));
+}
+
+#[test]
+fn case_4_nothing_failed_jobs_blocked_behind_running_ones_is_not_stalled() {
+    let mut script = Script::default();
+    script.runs =
+        vec![json!({"id": 7, "workflow_id": "ci.yml", "status": "blocked", "commit_sha": SHA})];
+    script.jobs.insert(
+        7,
+        vec![
+            job_json(1, "nix-eval", "running"),
+            job_json(3, "ci-verdict", "blocked"),
+        ],
+    );
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let runs = cidq::ci::runs_on(&*api, &repo(), SHA).unwrap();
+    let jobs_of = |run_id: u64| api.run_jobs(&repo(), run_id).ok().flatten();
+    assert!(!stalled_red(&runs, &jobs_of, "", &["ci.yml".to_owned()]));
+}
+
+#[test]
+fn case_5_a_finished_run_is_never_asked_for_its_jobs() {
+    let mut script = Script::default();
+    script.runs = vec![run_json("failure")];
+    let forge = Scripted::new(script.clone());
+    let api = forge.api();
+    let runs = cidq::ci::runs_on(&*api, &repo(), SHA).unwrap();
+    assert!(!stalled_red(
+        &runs,
+        &|_: u64| panic!("a finished run's jobs were read"),
+        "",
+        &["ci.yml".to_owned()]
+    ));
+    let clock = FakeClock::new();
+    let mut said = new_said();
+    assert_eq!(
+        wait_ci(
+            &*api,
+            &repo(),
+            SHA,
+            "",
+            &config(&["ci.yml"], 4, 1),
+            &clock,
+            &mut said.sink()
+        ),
+        WaitOutcome::Red
+    );
+    forge.with(|s| s.runs = vec![run_json("success")]);
+    let mut said2 = new_said();
+    assert_eq!(
+        wait_ci(
+            &*api,
+            &repo(),
+            SHA,
+            "",
+            &config(&["ci.yml"], 4, 1),
+            &clock,
+            &mut said2.sink()
+        ),
+        WaitOutcome::Green
+    );
+    let _ = script;
+}
+
+#[test]
+fn case_6_red_transient_unreadable_real_and_curl18_logs() {
+    let mut script = Script::default();
+    script.runs = vec![run_json("failure")];
+    script.jobs.insert(
+        7,
+        vec![
+            job_json(2, "dns-vm", "failure"),
+            job_json(3, "ci-verdict", "failure"),
+        ],
+    );
+    // Job 2 has no log: unreadable counts as a dropped connection.
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let runs = cidq::ci::runs_on(&*api, &repo(), SHA).unwrap();
+    let jobs_of = |run_id: u64| api.run_jobs(&repo(), run_id).ok().flatten();
+    let log_of = |job_id: u64| {
+        api.job_log(&repo(), job_id)
+            .ok()
+            .flatten()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    assert!(red_transient(
+        &runs,
+        &jobs_of,
+        &log_of,
+        "",
+        &["ci.yml".to_owned()]
+    ));
+
+    forge.with(|s| s.logs.insert(2, "error: attribute missing".to_owned()));
+    assert!(!red_transient(
+        &runs,
+        &jobs_of,
+        &log_of,
+        "",
+        &["ci.yml".to_owned()]
+    ));
+
+    forge.with(|s| {
+        s.logs.insert(
+            2,
+            "error: RPC failed; curl 18 transfer closed with outstanding read data remaining"
+                .to_owned(),
+        )
+    });
+    assert!(red_transient(
+        &runs,
+        &jobs_of,
+        &log_of,
+        "",
+        &["ci.yml".to_owned()]
+    ));
+
+    forge.with(|s| {
+        s.jobs.insert(7, vec![job_json(3, "ci-verdict", "failure")]);
+    });
+    assert!(!red_transient(
+        &runs,
+        &jobs_of,
+        &log_of,
+        "",
+        &["ci.yml".to_owned()]
+    ));
+}
+
+#[test]
+fn case_7_the_stalled_run_is_transient_and_red_jobs_names_the_job() {
+    let mut script = Script::default();
+    script.runs =
+        vec![json!({"id": 7, "workflow_id": "ci.yml", "status": "blocked", "commit_sha": SHA})];
+    script.jobs.insert(
+        7,
+        vec![
+            job_json(2, "dns-vm", "failure"),
+            job_json(3, "ci-verdict", "blocked"),
+        ],
+    );
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let runs = cidq::ci::runs_on(&*api, &repo(), SHA).unwrap();
+    let jobs_of = |run_id: u64| api.run_jobs(&repo(), run_id).ok().flatten();
+    let log_of = |job_id: u64| {
+        api.job_log(&repo(), job_id)
+            .ok()
+            .flatten()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    assert!(red_transient(
+        &runs,
+        &jobs_of,
+        &log_of,
+        "",
+        &["ci.yml".to_owned()]
+    ));
+    assert_eq!(
+        red_jobs(&runs, &jobs_of, "", &["ci.yml".to_owned()]),
+        "ci:dns-vm"
+    );
+}
+
+#[test]
+fn case_8_red_jobs_after_a_fail_fast_cancel_and_of_a_cancelled_run() {
+    let mut script = Script::default();
+    script.runs =
+        vec![json!({"id": 7, "workflow_id": "ci.yml", "status": "blocked", "commit_sha": SHA})];
+    script.jobs.insert(
+        7,
+        vec![
+            job_json(2, "static-checks", "failure"),
+            job_json(5, "nix-eval", "cancelled"),
+            job_json(3, "ci-verdict", "cancelled"),
+        ],
+    );
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let runs = cidq::ci::runs_on(&*api, &repo(), SHA).unwrap();
+    let jobs_of = |run_id: u64| api.run_jobs(&repo(), run_id).ok().flatten();
+    assert_eq!(
+        red_jobs(&runs, &jobs_of, "", &["ci.yml".to_owned()]),
+        "ci:static-checks"
+    );
+    forge.with(|s| s.jobs.insert(7, vec![job_json(5, "nix-eval", "cancelled")]));
+    assert_eq!(
+        red_jobs(&runs, &jobs_of, "", &["ci.yml".to_owned()]),
+        "ci:nix-eval"
+    );
+}
+
+#[test]
+fn case_12_only_the_batch_ref_counts_beside_the_hold_runs() {
+    let hold = [
+        hr(31, "ci.yml", "cancelled", "hold/orch/x"),
+        hr(32, "ci.yml", "failure", "hold/orch/x"),
+        hr(33, "ci.yml", "running", "hold/orch/x"),
+    ];
+    let mut script = Script::default();
+    script.runs = hold.to_vec();
+    script.jobs.insert(
+        33,
+        vec![
+            job_json(2, "static-checks", "failure"),
+            job_json(3, "ci-verdict", "blocked"),
+        ],
+    );
+    script.logs.insert(2, REAL_FAIL.to_owned());
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let jobs_of = |run_id: u64| api.run_jobs(&repo(), run_id).ok().flatten();
+    let log_of = |job_id: u64| {
+        api.job_log(&repo(), job_id)
+            .ok()
+            .flatten()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    let runs = cidq::ci::runs_on(&*api, &repo(), SHA).unwrap();
+    let scoped: Vec<_> = cidq::ci::runs_of(&runs, "queue-batch/12-1", &["ci.yml".to_owned()])
+        .into_iter()
+        .cloned()
+        .collect();
+    assert_eq!(
+        verdict(&scoped, &["ci.yml".to_owned()]),
+        cidq::ci::CiVerdict::None
+    );
+    assert!(!failed_job(
+        &scoped,
+        &jobs_of,
+        &log_of,
+        "queue-batch/12-1",
+        &["ci.yml".to_owned()]
+    ));
+    assert!(!stalled_red(
+        &scoped,
+        &jobs_of,
+        "queue-batch/12-1",
+        &["ci.yml".to_owned()]
+    ));
+    assert_eq!(
+        verdict(&runs, &["ci.yml".to_owned()]),
+        cidq::ci::CiVerdict::Failure
+    );
+
+    // The batch's own run, running.
+    forge.with(|s| {
+        s.runs.push(hr(34, "ci.yml", "running", "queue-batch/12-1"));
+        s.jobs.insert(34, vec![job_json(5, "nix-eval", "running")]);
+    });
+    let runs = cidq::ci::runs_on(&*api, &repo(), SHA).unwrap();
+    let scoped: Vec<_> = cidq::ci::runs_of(&runs, "queue-batch/12-1", &["ci.yml".to_owned()])
+        .into_iter()
+        .cloned()
+        .collect();
+    assert_eq!(
+        verdict(&scoped, &["ci.yml".to_owned()]),
+        cidq::ci::CiVerdict::Running
+    );
+
+    // The batch's own run, green beside a cancelled and a red hold run.
+    forge.with(|s| {
+        s.runs = hold
+            .iter()
+            .cloned()
+            .chain([hr(34, "ci.yml", "success", "queue-batch/12-1")])
+            .collect();
+    });
+    let clock = FakeClock::new();
+    let mut said = new_said();
+    assert_eq!(
+        wait_ci(
+            &*api,
+            &repo(),
+            SHA,
+            "queue-batch/12-1",
+            &config(&["ci.yml"], 4, 1),
+            &clock,
+            &mut said.sink()
+        ),
+        WaitOutcome::Green
+    );
+
+    // The batch's own run, red.
+    forge.with(|s| {
+        s.runs = hold
+            .iter()
+            .cloned()
+            .chain([hr(34, "ci.yml", "failure", "queue-batch/12-1")])
+            .collect();
+        s.jobs.insert(34, vec![job_json(2, "nix-eval", "failure")]);
+    });
+    let mut said2 = new_said();
+    assert_eq!(
+        wait_ci(
+            &*api,
+            &repo(),
+            SHA,
+            "queue-batch/12-1",
+            &config(&["ci.yml"], 4, 1),
+            &clock,
+            &mut said2.sink()
+        ),
+        WaitOutcome::Red
+    );
+    let runs = cidq::ci::runs_on(&*api, &repo(), SHA).unwrap();
+    let scoped: Vec<_> = cidq::ci::runs_of(&runs, "queue-batch/12-1", &["ci.yml".to_owned()])
+        .into_iter()
+        .cloned()
+        .collect();
+    assert_eq!(
+        red_jobs(
+            &scoped,
+            &jobs_of,
+            "queue-batch/12-1",
+            &["ci.yml".to_owned()]
+        ),
+        "ci:nix-eval"
+    );
+}
+
+/// Case 9, `own_red`: the newest run of a gating workflow on the ref's exact tip, outside the queue's batches,
+/// failed. The shell keys runs by the tip sha (`RUNSOF`); here each sha is its own commit on the fake forge and
+/// `own_red_api` reads it by `head_sha` filter, which the fake (and the scripted forge) honour.
+#[test]
+fn case_9_own_red_the_newest_gating_run_outside_batches() {
+    let gating = ["ci.yml", "render-fresh.yml"];
+    // a1: a green own run.
+    // b2: red ci, green render-fresh.
+    let mut script = Script::default();
+    script.runs = vec![
+        json!({"id": 10, "workflow_id": "ci.yml", "status": "success", "prettyref": "hold/orch/good", "commit_sha": SHA_B2}),
+        json!({"id": 11, "workflow_id": "ci.yml", "status": "failure", "prettyref": "hold/orch/bad", "commit_sha": SHA_BAD}),
+        json!({"id": 12, "workflow_id": "render-fresh.yml", "status": "success", "prettyref": "hold/orch/bad", "commit_sha": SHA_BAD}),
+    ];
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let wfs: Vec<String> = gating.iter().map(|s| s.to_string()).collect();
+    assert_eq!(own_red_api(&*api, &repo(), SHA_B2, &wfs), Some(false));
+    assert_eq!(own_red_api(&*api, &repo(), SHA_BAD, &wfs), Some(true));
+    assert_eq!(own_red_api(&*api, &repo(), SHA_OTHER, &wfs), Some(false));
+    assert_eq!(own_red_api(&*api, &repo(), SHA_GONE, &wfs), Some(false));
+
+    // An older red counts for nothing after a newer green.
+    forge.with(|s| {
+        s.runs = vec![
+            json!({"id": 11, "workflow_id": "ci.yml", "status": "failure", "prettyref": "hold/orch/bad", "commit_sha": SHA_BAD}),
+            json!({"id": 13, "workflow_id": "ci.yml", "status": "success", "prettyref": "hold/orch/bad", "commit_sha": SHA_BAD}),
+        ]
+    });
+    assert_eq!(own_red_api(&*api, &repo(), SHA_BAD, &wfs), Some(false));
+
+    // A cancelled newest run (the worker pushed again) is no verdict.
+    forge.with(|s| {
+        s.runs = vec![
+            json!({"id": 11, "workflow_id": "ci.yml", "status": "failure", "prettyref": "hold/orch/bad", "commit_sha": SHA_BAD}),
+            json!({"id": 14, "workflow_id": "ci.yml", "status": "cancelled", "prettyref": "hold/orch/bad", "commit_sha": SHA_BAD}),
+        ]
+    });
+    assert_eq!(own_red_api(&*api, &repo(), SHA_BAD, &wfs), Some(false));
+
+    // A red run of a queue batch is the bisect's business.
+    forge.with(|s| {
+        s.runs = vec![json!({"id": 15, "workflow_id": "ci.yml", "status": "failure", "prettyref": "queue-batch/9-1", "commit_sha": SHA_BAD})]
+    });
+    assert_eq!(own_red_api(&*api, &repo(), SHA_BAD, &wfs), Some(false));
+
+    // A red non-gating workflow is no reason.
+    forge.with(|s| {
+        s.runs = vec![json!({"id": 16, "workflow_id": "verify.yml", "status": "failure", "prettyref": "hold/orch/bad", "commit_sha": SHA_BAD})]
+    });
+    assert_eq!(own_red_api(&*api, &repo(), SHA_BAD, &wfs), Some(false));
+
+    // A red render-fresh run is seen.
+    forge.with(|s| {
+        s.runs = vec![
+            json!({"id": 17, "workflow_id": "ci.yml", "status": "success", "prettyref": "hold/orch/bad", "commit_sha": SHA_BAD}),
+            json!({"id": 18, "workflow_id": "render-fresh.yml", "status": "failure", "prettyref": "hold/orch/bad", "commit_sha": SHA_BAD}),
+        ]
+    });
+    assert_eq!(own_red_api(&*api, &repo(), SHA_BAD, &wfs), Some(true));
+
+    // The pure decision, over the same runs read by hand.
+    let pure = api.run_jobs(&repo(), 999);
+    assert!(pure.is_ok());
+    let runs = cidq::ci::runs_on(&*api, &repo(), SHA_BAD).unwrap();
+    assert!(own_red(&runs, &wfs));
+}
+
+/// Case 10, `isolate_and_process`: not ported as behaviour of `cidq::ci` (the brief's function list ends at
+/// `own_red`; isolating refs is the run's `process`, which stays with the future run module). The pure half —
+/// which refs are red on their own — is `own_red` above; partitioning by it is plain iterator filtering, pinned
+/// here over the pure decision so the ordering case is still covered.
+#[test]
+fn case_10_isolate_partition_keeps_order_and_never_asks_a_single_ref() {
+    let wfs = ["ci.yml".to_owned(), "render-fresh.yml".to_owned()];
+    let runs_a1 = vec![cidf::Run {
+        id: 10,
+        workflow: "ci.yml".into(),
+        status: cidf::RunStatus::Success,
+        git_ref: "hold/orch/good".into(),
+        commit: SHA_B2.into(),
+        event: "push".into(),
+        number: 0,
+        title: String::new(),
+        web_url: String::new(),
+        created: String::new(),
+        updated: String::new(),
+        event_payload: String::new(),
+    }];
+    let runs_b2 = vec![cidf::Run {
+        id: 11,
+        workflow: "ci.yml".into(),
+        status: cidf::RunStatus::Failure,
+        git_ref: "hold/orch/bad".into(),
+        commit: SHA_BAD.into(),
+        event: "push".into(),
+        number: 0,
+        title: String::new(),
+        web_url: String::new(),
+        created: String::new(),
+        updated: String::new(),
+        event_payload: String::new(),
+    }];
+    let partition = |refs: &[(&str, &[cidf::Run])]| -> (Vec<String>, Vec<String>) {
+        let mut batch = Vec::new();
+        let mut alone = Vec::new();
+        // A single ref is not asked, as in the shell.
+        if refs.len() > 1 {
+            for (name, runs) in refs {
+                if own_red(runs, &wfs) {
+                    alone.push(name.to_string());
+                } else {
+                    batch.push(name.to_string());
+                }
+            }
+        } else {
+            batch.extend(refs.iter().map(|(n, _)| n.to_string()));
+        }
+        (batch, alone)
+    };
+    let good = ("orch/good", runs_a1.as_slice());
+    let bad = ("orch/bad", runs_b2.as_slice());
+    let other = ("orch/other", &[][..]);
+    assert_eq!(
+        partition(&[good, bad, other]),
+        (
+            vec!["orch/good".to_owned(), "orch/other".to_owned()],
+            vec!["orch/bad".to_owned()]
+        )
+    );
+    assert_eq!(
+        partition(&[good, other]),
+        (
+            vec!["orch/good".to_owned(), "orch/other".to_owned()],
+            vec![]
+        )
+    );
+    assert_eq!(partition(&[bad]), (vec!["orch/bad".to_owned()], vec![]));
+    // Every ref red: the batch is empty (the shell calls `process` with no batch refs first).
+    assert_eq!(
+        partition(&[bad, bad]),
+        (vec![], vec!["orch/bad".to_owned(), "orch/bad".to_owned()])
+    );
+}
+
+#[test]
+fn case_11_cancel_orphans_cancels_deleted_and_moved_refs_only() {
+    let mut script = Script::default();
+    script.running = vec![
+        o(
+            21,
+            "ci.yml",
+            "hold/orch/gone",
+            SHA_A,
+            "push",
+            "refs/heads/hold/orch/gone",
+        ),
+        o(
+            22,
+            "ci.yml",
+            "hold/orch/moved",
+            SHA_A,
+            "workflow_dispatch",
+            "refs/heads/hold/orch/moved",
+        ),
+        o(
+            23,
+            "candidate-render.yml",
+            "hold/orch/tip",
+            SHA_B,
+            "push",
+            "refs/heads/hold/orch/tip",
+        ),
+        o(24, "ci.yml", "main", SHA_A, "push", "refs/heads/main"),
+        o(
+            25,
+            "queue.yml",
+            "queue/orch/x",
+            SHA_A,
+            "push",
+            "refs/heads/queue/orch/x",
+        ),
+        o(
+            26,
+            "ci.yml",
+            "queue-batch/9-1",
+            SHA_A,
+            "push",
+            "refs/heads/queue-batch/9-1",
+        ),
+        o(27, "ci.yml", "v1", SHA_A, "push", "refs/tags/v1"),
+        o(
+            28,
+            "history.yml",
+            "hold/orch/gone",
+            SHA_A,
+            "pull_request",
+            "refs/heads/hold/orch/gone",
+        ),
+    ];
+    script.waiting = vec![o(
+        29,
+        "render-fresh.yml",
+        "hold/orch/moved",
+        SHA_A,
+        "push",
+        "refs/heads/hold/orch/moved",
+    )];
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let mut heads: BTreeMap<String, String> = BTreeMap::new();
+    heads.insert("hold/orch/moved".to_owned(), SHA_B.to_owned());
+    heads.insert("hold/orch/tip".to_owned(), SHA_B.to_owned());
+    heads.insert("main".to_owned(), SHA_C.to_owned());
+
+    let notices = cancel_orphans(&*api, &repo(), Some(&heads));
+    let said_lines: Vec<String> = notices.iter().filter_map(cidn::Notice::line).collect();
+    assert_eq!(forge.with(|s| s.cancelled.clone()), vec![21, 22, 29]);
+    assert!(said_lines.contains(&"queue: cancelled run 21 of hold/orch/gone (deleted)".to_owned()));
+    assert!(said_lines.contains(&format!(
+        "queue: cancelled run 22 of hold/orch/moved (moved to {SHA_B})"
+    )));
+    assert!(said_lines.contains(&format!(
+        "queue: cancelled run 29 of hold/orch/moved (moved to {SHA_B})"
+    )));
+
+    // An unreadable ls-remote cancels nothing.
+    forge.with(|s| s.cancelled.clear());
+    let notices = cancel_orphans(&*api, &repo(), None);
+    assert!(notices.is_empty());
+    assert!(forge.with(|s| s.cancelled.clone()).is_empty());
+
+    // An unreadable listing cancels nothing.
+    forge.with(|s| s.running_unreadable = true);
+    let notices = cancel_orphans(&*api, &repo(), Some(&heads));
+    assert!(notices.is_empty());
+    assert!(forge.with(|s| s.cancelled.clone()).is_empty());
+    forge.with(|s| s.running_unreadable = false);
+
+    // A refused cancel is only said.
+    forge.with(|s| {
+        s.cancelled.clear();
+        s.cancel_refused.push(21);
+    });
+    let notices = cancel_orphans(&*api, &repo(), Some(&heads));
+    let said_lines: Vec<String> = notices.iter().filter_map(cidn::Notice::line).collect();
+    assert!(said_lines.contains(
+        &"queue: could not cancel run 21 of hold/orch/gone (it ends by itself)".to_owned()
+    ));
+}
+
+#[test]
+fn case_13_did_not_run_log_by_content_not_by_size() {
+    assert!(did_not_run_log(FAULT_FLEET));
+    assert!(did_not_run_log(FAULT_HISTORY));
+    assert!(!did_not_run_log(REAL_FAIL));
+    let two = format!("{FAULT_FLEET}2026-12-19T15:21:44.9Z context canceled");
+    assert!(did_not_run_log(&two));
+    let crlf = FAULT_FLEET.replace('\n', "\r\n");
+    assert!(did_not_run_log(&crlf));
+    assert!(!did_not_run_log(""));
+    assert!(!did_not_run_log(
+        "2026-12-19T15:21:44.8Z Runner a (version:v13) received task 1 of job fleet, triggered by event: workflow_dispatch\n2026-12-19T15:21:44.8Z workflow prepared\n"
+    ));
+    assert!(!did_not_run_log(
+        "2026-12-19T15:21:44.8Z Runner a (version:v13) received task 1 of job fleet, triggered by event: workflow_dispatch\n2026-12-19T15:21:44.8Z workflow prepared\n2026-12-19T15:21:44.8Z Run Main Run fleet\n2026-12-19T15:21:44.9Z context canceled\n"
+    ));
+    assert!(!did_not_run_log(
+        "2026-12-19T15:21:44.8Z workflow prepared\n2026-12-19T15:21:44.9Z context canceled\n2026-12-19T15:21:44.9Z context canceled\n"
+    ));
+    let extra = format!("{FAULT_FLEET}2026-12-19T15:21:45Z error: attribute missing");
+    assert!(!did_not_run_log(&extra));
+}
+
+fn fault_script() -> Script {
+    let mut script = Script::default();
+    script.runs = vec![hr(7, "ci.yml", "running", "queue-batch/13-1")];
+    script.jobs.insert(
+        7,
+        vec![
+            job_json(2, "fleet", "failure"),
+            job_json(5, "srv-gate", "running"),
+            job_json(3, "ci-verdict", "blocked"),
+        ],
+    );
+    script.logs.insert(2, FAULT_FLEET.to_owned());
+    script
+}
+
+#[test]
+fn case_13b_failed_job_did_not_run_is_no_fail_fast_unreadable_counts_as_ran() {
+    let forge = Scripted::new(fault_script());
+    let api = forge.api();
+    let runs = cidq::ci::runs_on(&*api, &repo(), SHA).unwrap();
+    let scoped: Vec<_> = cidq::ci::runs_of(&runs, "queue-batch/13-1", &["ci.yml".to_owned()])
+        .into_iter()
+        .cloned()
+        .collect();
+    let jobs_of = |run_id: u64| api.run_jobs(&repo(), run_id).ok().flatten();
+    let log_of = |job_id: u64| {
+        api.job_log(&repo(), job_id)
+            .ok()
+            .flatten()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    assert!(!failed_job(
+        &scoped,
+        &jobs_of,
+        &log_of,
+        "queue-batch/13-1",
+        &["ci.yml".to_owned()]
+    ));
+
+    forge.with(|s| s.logs.insert(2, REAL_FAIL.to_owned()));
+    assert!(failed_job(
+        &scoped,
+        &jobs_of,
+        &log_of,
+        "queue-batch/13-1",
+        &["ci.yml".to_owned()]
+    ));
+
+    forge.with(|s| {
+        s.logs.remove(&2);
+    });
+    assert!(failed_job(
+        &scoped,
+        &jobs_of,
+        &log_of,
+        "queue-batch/13-1",
+        &["ci.yml".to_owned()]
+    ));
+}
+
+#[test]
+fn case_13c_fault_jobs_lists_only_finished_faults() {
+    let mut script = Script::default();
+    script.runs = vec![
+        hr(41, "fleet.yml", "failure", "queue-batch/13-1"),
+        hr(42, "history.yml", "running", "queue-batch/13-1"),
+        hr(43, "verify.yml", "success", "queue-batch/13-1"),
+    ];
+    let mut j41 = job_json(2, "fleet", "failure");
+    j41["run_id"] = json!(41);
+    let mut j41v = job_json(3, "ci-verdict", "failure");
+    j41v["run_id"] = json!(41);
+    script.jobs.insert(41, vec![j41, j41v]);
+    script.logs.insert(2, FAULT_FLEET.to_owned());
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let runs = cidq::ci::runs_on(&*api, &repo(), SHA).unwrap();
+    let scoped: Vec<_> = cidq::ci::runs_of(
+        &runs,
+        "queue-batch/13-1",
+        &[
+            "ci.yml".to_owned(),
+            "fleet.yml".to_owned(),
+            "history.yml".to_owned(),
+            "verify.yml".to_owned(),
+        ],
+    )
+    .into_iter()
+    .cloned()
+    .collect();
+    let jobs_of = |run_id: u64| api.run_jobs(&repo(), run_id).ok().flatten();
+    let log_of = |job_id: u64| {
+        api.job_log(&repo(), job_id)
+            .ok()
+            .flatten()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    let wfs = &["ci.yml".to_owned()];
+    // The shell asks with the batch's gating workflows; here fleet.yml is the gating one.
+    let faults = fault_jobs(
+        &scoped,
+        &jobs_of,
+        &log_of,
+        "queue-batch/13-1",
+        &["fleet.yml".to_owned()],
+    );
+    assert_eq!(
+        faults.map(|f| f.iter().map(|x| x.line()).collect::<Vec<_>>().join("\n")),
+        Some("fleet.yml 41 2 fleet".to_owned())
+    );
+    let _ = wfs;
+
+    forge.with(|s| s.logs.insert(2, REAL_FAIL.to_owned()));
+    assert_eq!(
+        fault_jobs(
+            &scoped,
+            &jobs_of,
+            &log_of,
+            "queue-batch/13-1",
+            &["fleet.yml".to_owned()]
+        ),
+        None
+    );
+
+    forge.with(|s| {
+        s.logs.remove(&2);
+    });
+    assert_eq!(
+        fault_jobs(
+            &scoped,
+            &jobs_of,
+            &log_of,
+            "queue-batch/13-1",
+            &["fleet.yml".to_owned()]
+        ),
+        None
+    );
+
+    forge.with(|s| {
+        s.logs.insert(2, FAULT_FLEET.to_owned());
+        let mut verdict = job_json(3, "ci-verdict", "failure");
+        verdict["run_id"] = json!(41);
+        s.jobs.insert(41, vec![verdict]);
+    });
+    assert_eq!(
+        fault_jobs(
+            &scoped,
+            &jobs_of,
+            &log_of,
+            "queue-batch/13-1",
+            &["fleet.yml".to_owned()]
+        ),
+        None
+    );
+
+    forge.with(|s| {
+        s.runs = vec![hr(43, "verify.yml", "success", "queue-batch/13-1")];
+    });
+    let runs = cidq::ci::runs_on(&*api, &repo(), SHA).unwrap();
+    let scoped: Vec<_> = cidq::ci::runs_of(&runs, "queue-batch/13-1", &["fleet.yml".to_owned()])
+        .into_iter()
+        .cloned()
+        .collect();
+    assert_eq!(
+        fault_jobs(
+            &scoped,
+            &jobs_of,
+            &log_of,
+            "queue-batch/13-1",
+            &["fleet.yml".to_owned()]
+        ),
+        None
+    );
+}
+
+fn settle_script() -> Script {
+    let mut script = Script::default();
+    script.runs = vec![
+        hr(51, "fleet.yml", "failure", "queue-batch/13-2"),
+        hr(52, "history.yml", "failure", "queue-batch/13-2"),
+    ];
+    let mut f2 = job_json(2, "fleet", "failure");
+    f2["run_id"] = json!(51);
+    let mut f3 = job_json(3, "ci-verdict", "failure");
+    f3["run_id"] = json!(51);
+    let mut h6 = job_json(6, "history", "failure");
+    h6["run_id"] = json!(52);
+    let mut h7 = job_json(7, "ci-verdict", "failure");
+    h7["run_id"] = json!(52);
+    script.jobs.insert(51, vec![f2, f3]);
+    script.jobs.insert(52, vec![h6, h7]);
+    script.logs.insert(2, FAULT_FLEET.to_owned());
+    script.logs.insert(6, FAULT_HISTORY.to_owned());
+    script
+}
+
+fn settle_cfg() -> CiConfig {
+    config(&["fleet.yml", "history.yml"], 4, 1)
+}
+
+#[test]
+fn case_13d_settle_faults_reruns_once_and_the_batch_goes_green() {
+    let mut script = settle_script();
+    script.after_rerun_runs = Some(vec![
+        hr(51, "fleet.yml", "success", "queue-batch/13-2"),
+        hr(52, "history.yml", "success", "queue-batch/13-2"),
+    ]);
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let clock = FakeClock::new();
+    let mut said = new_said();
+    let outcome = settle_faults(
+        &*api,
+        &*forge.http(),
+        &repo(),
+        SHA,
+        "queue-batch/13-2",
+        &settle_cfg(),
+        &clock,
+        &mut said.sink(),
+    );
+    assert_eq!(
+        outcome,
+        SettleOutcome::Verdict {
+            rc: WaitOutcome::Green
+        }
+    );
+    assert!(!outcome.settled());
+    assert_eq!(forge.with(|s| s.reruns.clone()), vec![2, 6]);
+    assert_eq!(
+        said.take(),
+        vec![
+            "queue: runner fault, not a verdict: re-running fleet.yml 51".to_owned(),
+            "queue: runner fault, not a verdict: re-running history.yml 52".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn case_13e_the_fault_coming_again_is_left_queued_after_one_rerun() {
+    let mut script = settle_script();
+    script.after_rerun_runs = Some(vec![
+        hr(51, "fleet.yml", "failure", "queue-batch/13-2"),
+        hr(52, "history.yml", "failure", "queue-batch/13-2"),
+    ]);
+    script.after_rerun_jobs = Some(script.jobs.clone());
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let clock = FakeClock::new();
+    let mut said = new_said();
+    let outcome = settle_faults(
+        &*api,
+        &*forge.http(),
+        &repo(),
+        SHA,
+        "queue-batch/13-2",
+        &settle_cfg(),
+        &clock,
+        &mut said.sink(),
+    );
+    assert_eq!(
+        outcome,
+        SettleOutcome::RunnerFault {
+            last_red: "did not run 2 times: runner fault (fleet:fleet history:history)".to_owned()
+        }
+    );
+    assert!(outcome.settled());
+    assert_eq!(forge.with(|s| s.reruns.clone()), vec![2, 6]);
+    assert_eq!(
+        said.take(),
+        vec![
+            "queue: runner fault, not a verdict: re-running fleet.yml 51".to_owned(),
+            "queue: runner fault, not a verdict: re-running history.yml 52".to_owned(),
+            "queue: did not run 2 times: runner fault (fleet:fleet history:history); the refs stay queued".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn case_13f_a_refused_rerun_leaves_the_refs_queued_never_judged() {
+    let mut script = settle_script();
+    script.rerun_refused = true;
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let clock = FakeClock::new();
+    let mut said = new_said();
+    let outcome = settle_faults(
+        &*api,
+        &*forge.http(),
+        &repo(),
+        SHA,
+        "queue-batch/13-2",
+        &settle_cfg(),
+        &clock,
+        &mut said.sink(),
+    );
+    match &outcome {
+        SettleOutcome::RunnerFault { last_red } => {
+            assert_eq!(
+                last_red,
+                "did not run: runner fault (fleet:fleet history:history), the forge refused the re-run"
+            );
+            assert!(!last_red.contains("red"));
+        }
+        other => panic!("wanted a runner fault left queued, got {other:?}"),
+    }
+    assert!(outcome.settled());
+    let lines = said.take();
+    assert!(lines.contains(
+        &"queue: could not re-run fleet.yml 51 (the forge refused); the refs stay queued"
+            .to_owned()
+    ));
+}
+
+#[test]
+fn case_13g_a_job_that_ran_is_a_verdict_beside_or_instead_of_a_fault() {
+    // A real failure beside a fault: nothing is re-run, red.
+    let mut script = settle_script();
+    script.logs.insert(2, REAL_FAIL.to_owned());
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let clock = FakeClock::new();
+    let mut said = new_said();
+    let outcome = settle_faults(
+        &*api,
+        &*forge.http(),
+        &repo(),
+        SHA,
+        "queue-batch/13-2",
+        &settle_cfg(),
+        &clock,
+        &mut said.sink(),
+    );
+    assert_eq!(
+        outcome,
+        SettleOutcome::Verdict {
+            rc: WaitOutcome::Red
+        }
+    );
+    assert!(forge.with(|s| s.reruns.clone()).is_empty());
+
+    // A fault beside a real failure: still a verdict.
+    let mut script2 = settle_script();
+    script2.logs.insert(6, REAL_FAIL.to_owned());
+    let forge2 = Scripted::new(script2);
+    let api2 = forge2.api();
+    let mut said2 = new_said();
+    let outcome2 = settle_faults(
+        &*api2,
+        &*forge2.http(),
+        &repo(),
+        SHA,
+        "queue-batch/13-2",
+        &settle_cfg(),
+        &clock,
+        &mut said2.sink(),
+    );
+    assert_eq!(
+        outcome2,
+        SettleOutcome::Verdict {
+            rc: WaitOutcome::Red
+        }
+    );
+    assert!(forge2.with(|s| s.reruns.clone()).is_empty());
+
+    // A green batch has nothing to settle.
+    let mut script3 = settle_script();
+    script3.runs = vec![
+        hr(51, "fleet.yml", "success", "queue-batch/13-2"),
+        hr(52, "history.yml", "success", "queue-batch/13-2"),
+    ];
+    let forge3 = Scripted::new(script3);
+    let api3 = forge3.api();
+    let mut said3 = new_said();
+    let outcome3 = settle_faults(
+        &*api3,
+        &*forge3.http(),
+        &repo(),
+        SHA,
+        "queue-batch/13-2",
+        &settle_cfg(),
+        &clock,
+        &mut said3.sink(),
+    );
+    assert_eq!(
+        outcome3,
+        SettleOutcome::Verdict {
+            rc: WaitOutcome::Red
+        }
+    );
+    assert!(forge3.with(|s| s.reruns.clone()).is_empty());
+}
+
+#[test]
+fn case_1_through_fake_forgejo_drives_the_real_api() {
+    // The same stuck run through `cidf`'s own fake (no wrapper): the pure decisions over the API the fake serves.
+    // The failed dns-vm has no log on the fake (404), so it counts as ran and fails fast on the first poll.
+    let fake = Arc::new(FakeForgejo::new());
+    fake.run(
+        REPO,
+        json!({"id": 7, "workflow_id": "ci.yml", "status": "blocked", "commit_sha": SHA}),
+    );
+    fake.job(
+        REPO,
+        json!({"id": 1, "name": "nix-eval", "status": "success", "run_id": 7}),
+    );
+    fake.job(
+        REPO,
+        json!({"id": 2, "name": "dns-vm", "status": "failure", "run_id": 7}),
+    );
+    fake.job(
+        REPO,
+        json!({"id": 3, "name": "ci-verdict", "status": "blocked", "run_id": 7}),
+    );
+    fake.job(
+        REPO,
+        json!({"id": 4, "name": "publish", "status": "blocked", "run_id": 7}),
+    );
+    let api = api_for(fake.clone());
+    let clock = FakeClock::new();
+    let mut said = new_said();
+    let outcome = wait_ci(
+        &*api,
+        &repo(),
+        SHA,
+        "",
+        &config(&["ci.yml"], 4, 1),
+        &clock,
+        &mut said.sink(),
+    );
+    assert_eq!(outcome, WaitOutcome::Red);
+    assert_eq!(clock.total_slept(), Duration::ZERO);
+    assert_eq!(
+        said.take(),
+        vec![format!(
+            "queue: a gating job on {SHA} failed: red without waiting for the rest of the run"
+        )]
+    );
+    // The system clock exists and does not lie about ordering (no sleeping on it here).
+    let system = SystemClock;
+    assert!(system.now() <= Instant::now());
+    let _ = cancel_runs(&*api, &repo(), SHA, "");
+}
+
+#[test]
+fn verdict_failure_error_and_cancelled_words_are_failure() {
+    for word in ["failure", "error", "cancelled"] {
+        let mut script = Script::default();
+        script.runs = vec![run_json(word)];
+        let forge = Scripted::new(script);
+        let api = forge.api();
+        let clock = FakeClock::new();
+        let mut said = new_said();
+        assert_eq!(
+            wait_ci(
+                &*api,
+                &repo(),
+                SHA,
+                "",
+                &config(&["ci.yml"], 4, 1),
+                &clock,
+                &mut said.sink()
+            ),
+            WaitOutcome::Red,
+            "{word}"
+        );
+    }
+}

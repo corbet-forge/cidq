@@ -33,11 +33,17 @@ testing = []
 
 [dependencies]
 cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", branch = "main" }
+cidn = { git = "https://git.corbet.ch/corbet-forge/cidn", branch = "main" }
 cidqt = { path = "../cidqt" }
+regex = "1"
 rustix = { version = "1.1", features = ["fs", "process"] }
 serde_json = "1"
 signal-hook = "0.4.6"
 tempfile = "3"
+
+[dev-dependencies]
+# The tests drive `cidf::Api` against a scripted fake (`cidf`'s `testing` feature); the program itself never links it.
+cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", branch = "main", features = ["testing"] }
 
 [lints.rust]
 unsafe_code = "forbid"
