@@ -1,11 +1,11 @@
 //! `cidq::qbatch` replay: reviewed chains cherry-picked onto a work checkout with the
-//! same-lines proof, the union merge for list files, the parse check, the signing check and
+//! same-lines proof, the appends to list files, the parse check, the signing check and
 //! the verdict lines. Every test names its outcome: the refusal kind, HEAD and the tree.
 
 use cidq::gitproc::Git;
 use cidq::qbatch::{
-    classify, load_candidates, prepare_union, replay_one, same_lines, Config, Kind, ReplayConfig,
-    ReplayError,
+    classify, load_candidates, replay_one, same_lines, Config, Kind, ReplayConfig, ReplayError,
+    Trailer,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -170,7 +170,6 @@ impl Fixture {
                 &[HOT_TOML.to_owned(), "forge-state.json".to_owned()],
             ),
             lines: same_lines(&diff),
-            ipmi: diff.contains("ipmi"),
             name: name.to_owned(),
             tip: tip.to_owned(),
             reviewer: reviewer.to_owned(),
@@ -184,7 +183,7 @@ impl Fixture {
 fn cfg(sign: bool) -> Config {
     Config {
         chains_dir: PathBuf::from("/nonexistent/chains"),
-        source_dir_name: "infra-corbet-ch".to_owned(),
+        source_dir_name: "app".to_owned(),
         group: 6,
         hot_suffixes: vec![HOT_TOML.to_owned(), "forge-state.json".to_owned()],
         sign,
@@ -193,77 +192,55 @@ fn cfg(sign: bool) -> Config {
 }
 
 fn rcfg() -> ReplayConfig {
-    ReplayConfig::defaults()
+    ReplayConfig {
+        repo: "lab/app".to_owned(),
+        trailer: None,
+    }
 }
 
 // ---------- ReplayConfig (through from_env) ----------
 
 #[test]
-fn replay_config_defaults_and_env_overrides() {
-    let r = ReplayConfig::from_env(&|_name: &str| None);
-    assert_eq!(r.repo, "corbet-infra/infra-corbet-ch");
+fn replay_config_names_the_repository_and_takes_a_whole_trailer_rule() {
+    let none = |_name: &str| None;
+    assert_eq!(ReplayConfig::from_env(&none).unwrap_err(), "QUEUE_REPO");
+
+    let env = |name: &str| match name {
+        "QUEUE_REPO" => Some("lab/app".to_owned()),
+        "QUEUE_QBATCH_REPO" => Some("  ".to_owned()),
+        _ => None,
+    };
+    let r = ReplayConfig::from_env(&env).unwrap();
+    assert_eq!(r.repo, "lab/app");
+    assert_eq!(r.trailer, None, "no trailer is built in");
+
+    let env = |name: &str| match name {
+        "QUEUE_QBATCH_REPO" => Some("example/repo".to_owned()),
+        "QUEUE_QBATCH_TRAILER_WHEN" => Some("needle".to_owned()),
+        "QUEUE_QBATCH_TRAILER" => Some("Allow: x".to_owned()),
+        _ => None,
+    };
+    let r = ReplayConfig::from_env(&env).unwrap();
     assert_eq!(
-        r.ipmi_trailer,
-        "Srv-Allow-Units: ^ipmi\\-metrics\\.service$"
+        r.trailer,
+        Some(Trailer {
+            when: "needle".to_owned(),
+            line: "Allow: x".to_owned()
+        })
     );
 
-    let r = ReplayConfig::from_env(&|name: &str| match name {
-        "QUEUE_QBATCH_REPO" => Some("example/repo".into()),
-        "QUEUE_QBATCH_IPMI_TRAILER" => Some("Allow: x".into()),
-        _ => None,
-    });
-    assert_eq!(r.repo, "example/repo");
-    assert_eq!(r.ipmi_trailer, "Allow: x");
-
-    // An empty value falls back to the default, as Config::from_env does for its strings.
-    let r = ReplayConfig::from_env(&|name: &str| match name {
-        "QUEUE_QBATCH_REPO" => Some("  ".into()),
-        _ => None,
-    });
-    assert_eq!(r.repo, "corbet-infra/infra-corbet-ch");
-}
-
-// ---------- prepare_union ----------
-
-#[test]
-fn prepare_union_lists_each_present_hot_file_once() {
-    let f = Fixture::new();
-    let hot = vec![HOT_TOML.to_owned(), "absent.toml".to_owned()];
-    assert_eq!(prepare_union(&f.work_git, &hot), 0);
-    let attrs = fs::read_to_string(f.work.join(".git/info/attributes")).unwrap();
-    assert_eq!(attrs, format!("{HOT_TOML} merge=union\n"));
-    // A second call does not list it twice.
-    assert_eq!(prepare_union(&f.work_git, &hot), 0);
-    let attrs = fs::read_to_string(f.work.join(".git/info/attributes")).unwrap();
-    assert_eq!(attrs, format!("{HOT_TOML} merge=union\n"));
-    assert_eq!(f.head(), f.head());
-    assert!(f.clean());
-}
-
-#[test]
-fn prepare_union_matches_nested_files_by_default_suffixes() {
-    // The defaults are bare suffixes: `configs/forge/release-permit.toml` is present in the
-    // checkout, so the suffix match must list the tracked path, never the bare suffix.
-    let f = Fixture::new();
-    let hot = vec![
-        "release-permit.toml".to_owned(),
-        "forge-state.json".to_owned(),
-    ];
-    assert_eq!(prepare_union(&f.work_git, &hot), 0);
-    let attrs = fs::read_to_string(f.work.join(".git/info/attributes")).unwrap();
-    assert!(
-        attrs.contains(&format!("{HOT_TOML} merge=union")),
-        "nested hot path listed by its tracked path: {attrs}"
-    );
-    assert!(
-        attrs.contains("forge-state.json merge=union"),
-        "root hot path listed: {attrs}"
-    );
-    assert!(
-        !attrs.contains("\nrelease-permit.toml merge=union")
-            && !attrs.starts_with("release-permit.toml merge=union"),
-        "the bare suffix is never written as a path: {attrs}"
-    );
+    // Half a rule is a mistake, and the other half is named.
+    for (set, missing) in [
+        ("QUEUE_QBATCH_TRAILER_WHEN", "QUEUE_QBATCH_TRAILER"),
+        ("QUEUE_QBATCH_TRAILER", "QUEUE_QBATCH_TRAILER_WHEN"),
+    ] {
+        let env = |name: &str| match name {
+            "QUEUE_REPO" => Some("lab/app".to_owned()),
+            n if n == set => Some("x".to_owned()),
+            _ => None,
+        };
+        assert_eq!(ReplayConfig::from_env(&env).unwrap_err(), missing);
+    }
 }
 
 // ---------- 1. happy path ----------
@@ -288,7 +265,7 @@ fn replay_happy_path_lands_verdicts_and_a_clean_tree() {
     assert_eq!(
         played.verdicts,
         vec![format!(
-            "LAND corbet-infra/infra-corbet-ch {} alice-samelines-{} {}",
+            "LAND lab/app {} alice-samelines-{} {}",
             played.commits[0],
             &tip[..8],
             NOW
@@ -311,7 +288,7 @@ fn replay_conflicting_with_an_earlier_replay_is_refused_and_resets() {
     let (base2, tip2, src2) = f.source("second", &[vec![("hosts/x.nix", "x = 3;\n")]]);
     let cand2 = f.candidate("second", &base2, &tip2, &src2, "bob");
     let err = replay_one(&f.work_git, &cand2, &cfg(false), &rcfg(), NOW).unwrap_err();
-    assert_eq!(err, ReplayError::Conflict);
+    assert_eq!(err, ReplayError::Conflict(vec!["hosts/x.nix".to_owned()]));
     assert_eq!(f.head(), after_first);
     assert!(f.clean());
     assert!(!f.work.join(".git/CHERRY_PICK_HEAD").exists());
@@ -321,68 +298,149 @@ fn replay_conflicting_with_an_earlier_replay_is_refused_and_resets() {
     );
 }
 
-// ---------- 3. lines changed (replay the same candidate twice) ----------
+// ---------- 3. nothing left of a chain ----------
 
 #[test]
-fn replaying_the_same_candidate_twice_is_lines_changed_and_never_advances() {
+fn a_change_only_an_unlanded_chain_made_is_deferred_not_called_landed() {
     let f = Fixture::new();
+    git(
+        &f.work,
+        &["update-ref", "refs/remotes/origin/main", &f.start],
+    );
     let (base, tip, src) = f.source("again", &[vec![("hosts/x.nix", "x = 2;\n")]]);
     let cand = f.candidate("again", &base, &tip, &src, "alice");
     replay_one(&f.work_git, &cand, &cfg(false), &rcfg(), NOW).unwrap();
     let after = f.head();
     let err = replay_one(&f.work_git, &cand, &cfg(false), &rcfg(), NOW).unwrap_err();
-    assert_eq!(err, ReplayError::LinesChanged);
+    assert_eq!(err, ReplayError::EmptyInEntry);
     assert_eq!(f.head(), after);
     assert!(f.clean());
     assert!(!f.work.join(".git/CHERRY_PICK_HEAD").exists());
 }
 
-// ---------- 4. union ----------
+#[test]
+fn a_chain_main_already_holds_says_so_and_is_no_conflict() {
+    let f = Fixture::new();
+    let (base, tip, src) = f.source("landed", &[vec![("hosts/x.nix", "x = 2;\n")]]);
+    let cand = f.candidate("landed", &base, &tip, &src, "alice");
+    replay_one(&f.work_git, &cand, &cfg(false), &rcfg(), NOW).unwrap();
+    // It has landed: main is where the replay left the checkout.
+    let landed = f.head();
+    git(
+        &f.work,
+        &["update-ref", "refs/remotes/origin/main", &landed],
+    );
+    let err = replay_one(&f.work_git, &cand, &cfg(false), &rcfg(), NOW).unwrap_err();
+    assert_eq!(err, ReplayError::AlreadyInMain);
+    assert_eq!(f.head(), landed);
+    assert!(f.clean());
+}
+
+// ---------- 4. appends to a list file ----------
+
+/// A list file of the shape that `merge=union` broke: stanzas that all end alike.
+const LIST: &str = "schema = 1\n\n[[repository]]\nname = \"a\"\nchannels = []\n";
+
+fn stanza(name: &str) -> String {
+    format!("\n[[repository]]\nname = \"{name}\"\nchannels = []\n")
+}
+
+/// The fixture with [`LIST`] as its list file, on main.
+fn with_list() -> Fixture {
+    let mut f = Fixture::new();
+    write(&f.work.join(HOT_TOML), LIST);
+    git(&f.work, &["commit", "-q", "-am", "list"]);
+    f.start = f.head();
+    git(
+        &f.work,
+        &["update-ref", "refs/remotes/origin/main", &f.start],
+    );
+    f
+}
 
 #[test]
-fn two_hots_appending_entries_both_replay_after_prepare_union() {
-    // List files grow by appending lines (one entry per line). Two candidates each append a
-    // different entry to the same hot TOML: both appends land at the same place, which is a
-    // conflict without union and a union (both lines kept) with it — failure 6 made impossible.
-    // The same-lines proof still holds under union for appends: the replayed diff carries
-    // exactly the appended line of the second candidate, as its fingerprint says.
-    let entry_a = "[rules]\npermit = 1\nmode = \"base\"\nentry_a = true\n";
-    let entry_b = "[rules]\npermit = 1\nmode = \"base\"\nentry_b = true\n";
-    let f2 = Fixture::new();
-    let (b1, t1, s1) = f2.source("union-a", &[vec![(HOT_TOML, entry_a)]]);
-    let c1 = f2.candidate("union-a", &b1, &t1, &s1, "alice");
-    let (b2, t2, s2) = f2.source("union-b", &[vec![(HOT_TOML, entry_b)]]);
-    let c2 = f2.candidate("union-b", &b2, &t2, &s2, "bob");
-    assert_ne!(c2.lines, c1.lines);
-
-    // Without union the second replay conflicts: both appended at the same anchor.
-    replay_one(&f2.work_git, &c1, &cfg(false), &rcfg(), NOW).unwrap();
-    let after_first = f2.head();
-    let err = replay_one(&f2.work_git, &c2, &cfg(false), &rcfg(), NOW).unwrap_err();
-    assert_eq!(
-        err,
-        ReplayError::Conflict,
-        "no union yet: same-anchor appends conflict"
+fn two_appended_stanzas_both_land_whole_and_every_line_stays() {
+    let f = with_list();
+    let (b1, t1, s1) = f.source(
+        "list-b",
+        &[vec![(HOT_TOML, &format!("{LIST}{}", stanza("b")))]],
     );
-    assert_eq!(f2.head(), after_first);
+    let c1 = f.candidate("list-b", &b1, &t1, &s1, "alice");
+    let (b2, t2, s2) = f.source(
+        "list-c",
+        &[vec![(HOT_TOML, &format!("{LIST}{}", stanza("c")))]],
+    );
+    let c2 = f.candidate("list-c", &b2, &t2, &s2, "bob");
 
-    // With union both entries land and the file still parses as TOML.
-    let f3 = Fixture::new();
-    let (b1, t1, s1) = f3.source("union-a", &[vec![(HOT_TOML, entry_a)]]);
-    let c1 = f3.candidate("union-a", &b1, &t1, &s1, "alice");
-    let (b2, t2, s2) = f3.source("union-b", &[vec![(HOT_TOML, entry_b)]]);
-    let c2 = f3.candidate("union-b", &b2, &t2, &s2, "bob");
-    assert_eq!(prepare_union(&f3.work_git, &[HOT_TOML.to_owned()]), 0);
-    replay_one(&f3.work_git, &c1, &cfg(false), &rcfg(), NOW).unwrap();
-    replay_one(&f3.work_git, &c2, &cfg(false), &rcfg(), NOW).unwrap();
-    let text = fs::read_to_string(f3.work.join(HOT_TOML)).unwrap();
-    assert!(text.contains("entry_a = true"), "{text}");
-    assert!(text.contains("entry_b = true"), "{text}");
-    let parsed: toml::Table = text.parse().unwrap();
-    assert_eq!(parsed["rules"]["permit"].as_integer(), Some(1));
-    assert_eq!(parsed["rules"]["entry_a"].as_bool(), Some(true));
-    assert_eq!(parsed["rules"]["entry_b"].as_bool(), Some(true));
-    assert!(f3.clean());
+    replay_one(&f.work_git, &c1, &cfg(false), &rcfg(), NOW).unwrap();
+    let played = replay_one(&f.work_git, &c2, &cfg(false), &rcfg(), NOW).unwrap();
+    assert_eq!(played.commits, vec![f.head()]);
+    assert_eq!(
+        fs::read_to_string(f.work.join(HOT_TOML)).unwrap(),
+        format!("{LIST}{}{}", stanza("b"), stanza("c"))
+    );
+    // The replayed commit keeps the reviewed message and author.
+    assert_eq!(
+        git(&f.work, &["log", "-1", "--format=%an|%ae|%ad|%s"]),
+        git(&s2, &["log", "-1", "--format=%an|%ae|%ad|%s"])
+    );
+    assert!(f.clean());
+    assert!(!f.work.join(".git/info/attributes").exists());
+    assert!(!f.work.join(".git/CHERRY_PICK_HEAD").exists());
+}
+
+#[test]
+fn an_append_main_already_took_is_not_appended_twice() {
+    let f = with_list();
+    let (base, tip, src) = f.source(
+        "list-b",
+        &[vec![(HOT_TOML, &format!("{LIST}{}", stanza("b")))]],
+    );
+    let cand = f.candidate("list-b", &base, &tip, &src, "alice");
+    // Main took the stanza, and another one after it.
+    write(
+        &f.work.join(HOT_TOML),
+        &format!("{LIST}{}{}", stanza("b"), stanza("z")),
+    );
+    git(&f.work, &["commit", "-q", "-am", "landed, and more"]);
+    let main = f.head();
+    git(&f.work, &["update-ref", "refs/remotes/origin/main", &main]);
+    let err = replay_one(&f.work_git, &cand, &cfg(false), &rcfg(), NOW).unwrap_err();
+    assert_eq!(err, ReplayError::AlreadyInMain);
+    assert_eq!(f.head(), main);
+    assert!(f.clean());
+}
+
+#[test]
+fn two_descriptions_of_one_name_stay_a_conflict() {
+    let f = with_list();
+    let (b1, t1, s1) = f.source(
+        "one",
+        &[vec![(HOT_TOML, &format!("{LIST}{}", stanza("b")))]],
+    );
+    let other = format!("{LIST}\n[[repository]]\nname = \"b\"\nchannels = [\"x\"]\n");
+    let (b2, t2, s2) = f.source("two", &[vec![(HOT_TOML, &other)]]);
+    let c1 = f.candidate("one", &b1, &t1, &s1, "alice");
+    let c2 = f.candidate("two", &b2, &t2, &s2, "bob");
+    replay_one(&f.work_git, &c1, &cfg(false), &rcfg(), NOW).unwrap();
+    let after = f.head();
+    let err = replay_one(&f.work_git, &c2, &cfg(false), &rcfg(), NOW).unwrap_err();
+    assert_eq!(err, ReplayError::Conflict(vec![HOT_TOML.to_owned()]));
+    assert_eq!(f.head(), after);
+    assert!(f.clean());
+}
+
+#[test]
+fn a_file_not_declared_a_list_is_never_appended_to() {
+    let f = Fixture::new();
+    let (b1, t1, s1) = f.source("one", &[vec![("hosts/x.nix", "x = 1;\nb = 1;\n")]]);
+    let (b2, t2, s2) = f.source("two", &[vec![("hosts/x.nix", "x = 1;\nc = 1;\n")]]);
+    let c1 = f.candidate("one", &b1, &t1, &s1, "alice");
+    let c2 = f.candidate("two", &b2, &t2, &s2, "bob");
+    replay_one(&f.work_git, &c1, &cfg(false), &rcfg(), NOW).unwrap();
+    let err = replay_one(&f.work_git, &c2, &cfg(false), &rcfg(), NOW).unwrap_err();
+    assert_eq!(err, ReplayError::Conflict(vec!["hosts/x.nix".to_owned()]));
+    assert!(f.clean());
 }
 
 // ---------- 5. broken list ----------
@@ -404,8 +462,8 @@ fn a_replay_leaving_a_hot_file_unparseable_is_list_broken_and_resets() {
 }
 
 #[test]
-fn replay_with_default_hot_suffixes_checks_the_nested_list_files() {
-    // With the bare default suffixes the hot parse check must find the nested
+fn replay_with_bare_list_suffixes_checks_the_nested_list_files() {
+    // With bare suffixes the hot parse check must find the nested
     // `configs/forge/release-permit.toml` (suffix match over tracked paths), not read
     // `release-permit.toml` at the root and fail ListBroken on every replay.
     let f = Fixture::new();
@@ -418,43 +476,74 @@ fn replay_with_default_hot_suffixes_checks_the_nested_list_files() {
     );
     let mut cand = f.candidate("defaults", &base, &tip, &src, "alice");
     cand.kind = Kind::H;
-    let default_cfg = Config {
+    let bare_cfg = Config {
         hot_suffixes: vec![
             "release-permit.toml".to_owned(),
             "forge-state.json".to_owned(),
         ],
         ..cfg(false)
     };
-    let _ = prepare_union(&f.work_git, &default_cfg.hot_suffixes);
-    let played = replay_one(&f.work_git, &cand, &default_cfg, &rcfg(), NOW)
-        .expect("default suffixes resolve nested hot files");
+    let played = replay_one(&f.work_git, &cand, &bare_cfg, &rcfg(), NOW)
+        .expect("bare suffixes resolve nested list files");
     assert_eq!(played.commits.len(), 1);
     assert!(f.clean());
 }
 
-// ---------- 6. ipmi trailer ----------
+// ---------- 6. trailers ----------
+
+/// Only a chain replayed onto another commit than its base is a textual merge: it is marked,
+/// so that the queue regenerates the generated files.
+#[test]
+fn a_replay_off_the_chains_base_is_marked_for_regeneration() {
+    let f = Fixture::new();
+    let (b1, t1, s1) = f.source("one", &[vec![("hosts/x.nix", "x = 2;\n")]]);
+    let (b2, t2, s2) = f.source("two", &[vec![("hosts/y.nix", "y = 2;\n")]]);
+    let c1 = f.candidate("one", &b1, &t1, &s1, "alice");
+    let c2 = f.candidate("two", &b2, &t2, &s2, "bob");
+    let mark = || {
+        git(
+            &f.work,
+            &["log", "-1", "--format=%(trailers:key=Queue-Replayed)"],
+        )
+    };
+    replay_one(&f.work_git, &c1, &cfg(false), &rcfg(), NOW).unwrap();
+    assert_eq!(mark(), "", "on its own base nothing is merged");
+    let played = replay_one(&f.work_git, &c2, &cfg(false), &rcfg(), NOW).unwrap();
+    assert_eq!(mark(), "Queue-Replayed: true");
+    assert_eq!(
+        played.commits,
+        vec![f.head()],
+        "the verdict names the marked commit"
+    );
+}
+
+// ---------- 6b. a declared trailer ----------
 
 #[test]
-fn ipmi_candidate_gains_the_trailer_and_a_plain_one_does_not() {
+fn a_tip_whose_diff_holds_the_declared_text_gains_the_declared_trailer() {
+    let rcfg = ReplayConfig {
+        trailer: Some(Trailer {
+            when: "needle".to_owned(),
+            line: "Allow-Restart: ^needle\\.service$".to_owned(),
+        }),
+        ..rcfg()
+    };
     let f = Fixture::new();
-    let (base, tip, src) = f.source("ipmi", &[vec![("hosts/x.nix", "x = 1;\nipmi = true;\n")]]);
-    let cand = f.candidate("ipmi", &base, &tip, &src, "alice");
-    assert!(cand.ipmi);
-    replay_one(&f.work_git, &cand, &cfg(false), &rcfg(), NOW).unwrap();
+    let (base, tip, src) = f.source("with", &[vec![("hosts/x.nix", "x = 1;\nneedle = true;\n")]]);
+    let cand = f.candidate("with", &base, &tip, &src, "alice");
+    replay_one(&f.work_git, &cand, &cfg(false), &rcfg, NOW).unwrap();
     let trailers = git(&f.work, &["log", "-1", "--format=%(trailers)"]);
     assert!(
-        trailers.contains("Srv-Allow-Units: ^ipmi\\-metrics\\.service$"),
+        trailers.contains("Allow-Restart: ^needle\\.service$"),
         "{trailers}"
     );
 
-    // A candidate whose diff carries no `ipmi` gets no trailer.
     let f2 = Fixture::new();
     let (b, t, s) = f2.source("plain", &[vec![("hosts/x.nix", "x = 2;\n")]]);
     let plain = f2.candidate("plain", &b, &t, &s, "bob");
-    assert!(!plain.ipmi);
-    replay_one(&f2.work_git, &plain, &cfg(false), &rcfg(), NOW).unwrap();
+    replay_one(&f2.work_git, &plain, &cfg(false), &rcfg, NOW).unwrap();
     let trailers = git(&f2.work, &["log", "-1", "--format=%(trailers)"]);
-    assert!(!trailers.contains("Srv-Allow-Units"), "{trailers}");
+    assert!(!trailers.contains("Allow-Restart"), "{trailers}");
 }
 
 // ---------- 7. unsigned (signing unavailable in the scratch checkout) ----------
@@ -498,7 +587,7 @@ fn a_loaded_candidate_replays_with_the_same_lines_proof() {
     // Lay the chain out as slice 01 finds it, under a chains directory.
     let chains = f.root.join("chains");
     let chain_dir = chains.join("loaded");
-    let layout_src = chain_dir.join("infra-corbet-ch");
+    let layout_src = chain_dir.join("app");
     fs::create_dir_all(&layout_src).unwrap();
     for entry in fs::read_dir(&src).unwrap() {
         let entry = entry.unwrap();
@@ -521,7 +610,7 @@ fn a_loaded_candidate_replays_with_the_same_lines_proof() {
     );
     let loaded = Config {
         chains_dir: chains.clone(),
-        source_dir_name: "infra-corbet-ch".to_owned(),
+        source_dir_name: "app".to_owned(),
         group: 6,
         hot_suffixes: vec![HOT_TOML.to_owned(), "forge-state.json".to_owned()],
         sign: false,

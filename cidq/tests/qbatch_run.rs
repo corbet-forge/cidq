@@ -1,14 +1,19 @@
-//! `cidq::qbatch` run: the `h`/`m`/`g` grouping, the `--dry-classify` half, and the whole
-//! round over real git with fake injected commands. The runner suite is a stub script echoing
-//! `runner-suite: job render exit 0`; the no-home-names check runs `nix build …` in the work
-//! checkout, so the test PATH-shadows a `nix` stub that exits 0 through the driver's own
-//! environment (the `PATH` the `get` closure reports — a stub only, no real nix is invoked, and
-//! the test process's own `PATH` is never mutated); the hand-over push command appends
-//! `<tag> <tip>` to a file. The clone origin is a local bare repository. Every test names its
-//! outcome.
+//! `cidq qbatch` over whole rounds and real git: the grouping, the entries, the repository's
+//! check, the hand-over, the queue's verdicts taken in by `settle`, and one test for each
+//! reason a server repository's queue refused entries on one day of 2026-12:
+//!
+//! 1. entries stacked on each other or sharing a file conflicted in the queue;
+//! 2. `merge=union` lost lines of the shared list files;
+//! 3. one red entry took every entry stacked on it down, and was queued again as it was;
+//! 4. a stack that fast-forwarded was never regenerated (the queue's side: `batch.rs`);
+//! 5. a chain already on main was called a conflict;
+//! 6. a dropped connection was taken for a verdict (the queue's dispatch: `run.rs`).
+//!
+//! The check and the hand-over are stub scripts; the clone origin is a local bare
+//! repository. No forge and no nix is involved.
 
 use cidq::qbatch::{group_entries, utc_label, Candidate, Kind};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -71,11 +76,24 @@ fn cand(name: &str, kind: Kind) -> Candidate {
         files: Vec::new(),
         kind,
         lines: Vec::new(),
-        ipmi: false,
     }
 }
 
 // ---------- 1. pure grouping ----------
+
+fn with_files(name: &str, kind: Kind, files: &[&str]) -> Candidate {
+    Candidate {
+        files: files.iter().map(|f| (*f).to_owned()).collect(),
+        ..cand(name, kind)
+    }
+}
+
+fn entry(tag: &str, names: &[&str]) -> (String, Vec<String>) {
+    (
+        tag.to_owned(),
+        names.iter().map(|n| (*n).to_owned()).collect(),
+    )
+}
 
 #[test]
 fn group_entries_tags_and_chunks_h_m_g_with_group_six() {
@@ -89,42 +107,78 @@ fn group_entries_tags_and_chunks_h_m_g_with_group_six() {
     for i in 0..7 {
         cands.push(cand(&format!("g{i}"), Kind::G));
     }
-    let got = group_entries(&cands, "r9", 6);
+    let got = group_entries(&cands, "r9", 6, &[], &HashSet::new());
     assert_eq!(
-        got,
+        got.entries,
         vec![
-            (
-                "hr9".to_owned(),
-                "main".to_owned(),
-                vec!["h0".to_owned(), "h1".to_owned()]
-            ),
-            (
-                "mr9x1".to_owned(),
-                "h".to_owned(),
-                (0..6).map(|i| format!("m{i}")).collect::<Vec<_>>()
-            ),
-            ("mr9x2".to_owned(), "h".to_owned(), vec!["m6".to_owned()]),
-            (
-                "gr9x1".to_owned(),
-                "main".to_owned(),
-                (0..6).map(|i| format!("g{i}")).collect::<Vec<_>>()
-            ),
-            ("gr9x2".to_owned(), "main".to_owned(), vec!["g6".to_owned()]),
+            entry("hr9", &["h0", "h1"]),
+            entry("mr9x1", &["m0", "m1", "m2", "m3", "m4", "m5"]),
+            entry("mr9x2", &["m6"]),
+            entry("gr9x1", &["g0", "g1", "g2", "g3", "g4", "g5"]),
+            entry("gr9x2", &["g6"]),
         ]
     );
+    assert!(got.deferred.is_empty());
     // Empty kinds produce no entries.
-    assert!(group_entries(&[], "r9", 6).is_empty());
-    assert_eq!(
-        group_entries(&[cand("only", Kind::G)], "r9", 6),
-        vec![(
-            "gr9x1".to_owned(),
-            "main".to_owned(),
-            vec!["only".to_owned()]
-        )]
-    );
+    assert!(group_entries(&[], "r9", 6, &[], &HashSet::new())
+        .entries
+        .is_empty());
     // The UTC label the driver stamps, by days-from-civil.
     assert_eq!(utc_label(0), "1970-01-01T00:00:00Z");
     assert_eq!(utc_label(1704067200), "2024-01-01T00:00:00Z");
+}
+
+#[test]
+fn no_file_is_in_two_entries_and_list_files_are_shared_in_one() {
+    let hot = ["list.toml".to_owned()];
+    let cands = [
+        with_files("h1", Kind::H, &["c/list.toml"]),
+        with_files("m1", Kind::M, &["c/list.toml", "a"]),
+        with_files("g1", Kind::G, &["b"]),
+        // Shares `a` with m1, which is no list file: it waits.
+        with_files("g2", Kind::G, &["a"]),
+        // Shares `b` with g1's entry, and only g1's: it waits all the same.
+        with_files("g3", Kind::G, &["b", "d"]),
+    ];
+    let got = group_entries(&cands, "1", 6, &hot, &HashSet::new());
+    assert_eq!(
+        got.entries,
+        vec![entry("h1", &["h1", "m1"]), entry("g1x1", &["g1"])]
+    );
+    assert_eq!(
+        got.deferred,
+        vec![
+            ("g2".to_owned(), vec!["a".to_owned()]),
+            ("g3".to_owned(), vec!["b".to_owned()]),
+        ]
+    );
+}
+
+#[test]
+fn a_chain_that_must_go_alone_gets_an_entry_of_its_own_and_goes_first() {
+    let hot = ["list.toml".to_owned()];
+    let cands = [
+        with_files("g1", Kind::G, &["a"]),
+        with_files("g2", Kind::G, &["b"]),
+        with_files("g3", Kind::G, &["c"]),
+        with_files("h1", Kind::H, &["list.toml"]),
+        with_files("h2", Kind::H, &["list.toml"]),
+    ];
+    let alone = ["g3".to_owned(), "h2".to_owned()].into_iter().collect();
+    let got = group_entries(&cands, "1", 6, &hot, &alone);
+    assert_eq!(
+        got.entries,
+        vec![
+            entry("h1x1", &["h2"]),
+            entry("g1x1", &["g3"]),
+            entry("g1x2", &["g1", "g2"]),
+        ]
+    );
+    // h1 cannot join the lone list entry.
+    assert_eq!(
+        got.deferred,
+        vec![("h1".to_owned(), vec!["list.toml".to_owned()])]
+    );
 }
 
 // ---------- the round fixture ----------
@@ -138,8 +192,7 @@ struct Round {
     verdicts: PathBuf,
     pushed: PathBuf,
     push_stub: PathBuf,
-    suite: PathBuf,
-    stubbin: PathBuf,
+    check_stub: PathBuf,
 }
 
 impl Round {
@@ -181,34 +234,30 @@ impl Round {
         let chains = root.join("chains");
         fs::create_dir_all(&chains).unwrap();
         let state = root.join("state");
-        let work = state.join("infra");
+        let work = state.join("work");
         let verdicts = root.join("verdicts.txt");
         let pushed = root.join("pushed.txt");
 
-        // Fake runner suite: green render, unless the entry tip's tree carries the
-        // marker file the red test plants (`red.txt`), in which case render fails.
-        let suite = root.join("runner-suite-stub.sh");
+        // The repository's check: red when the entry tip's tree carries the marker file a
+        // red chain plants (`red.txt`). It runs in the work checkout with the checkout and
+        // the tip as its arguments.
+        let check_stub = root.join("check-stub.sh");
         exec(
-            &suite,
+            &check_stub,
             "#!/bin/sh\n\
-             if [ -f \"$1/red.txt\" ]; then echo 'runner-suite: job render exit 1'; else echo 'runner-suite: job render exit 0'; fi\n",
+             test \"$(git -C \"$1\" rev-parse HEAD)\" = \"$2\" || { echo 'not the tip'; exit 9; }\n\
+             if [ -f \"$1/red.txt\" ]; then echo 'red.txt is in the tree'; exit 1; fi\n",
         );
-        // The fake push command: the driver runs it as `sh -c '<cmd> "$1" "$2"' -- <tag>
-        // <tip>`, so the stub script receives the tag and tip as its own "$1" "$2".
+        // The push command: the driver runs it as `sh -c '<cmd> "$1" "$2"' -- <tag> <tip>`.
+        // It queues the entry on the origin, as a real hand-over does, and notes it.
         let push_stub = root.join("push-stub.sh");
         exec(
             &push_stub,
             &format!(
-                "#!/bin/sh\nprintf '%s %s\\n' \"$1\" \"$2\" >> {}\n",
+                "#!/bin/sh\ngit push -q -f origin \"$2:refs/heads/queue/lane/$1\" && printf '%s %s\\n' \"$1\" \"$2\" >> {}\n",
                 pushed.display()
             ),
         );
-        // The nix build runs in the work checkout; PATH-shadow a nix that exits 0 through
-        // the driver's environment (`PATH` from the `get` closure, applied by the driver to
-        // the child it spawns) — the test process's own PATH is never mutated, so parallel
-        // tests cannot interfere.
-        let stubbin = root.join("stubbin");
-        exec(&stubbin.join("nix"), "#!/bin/sh\nexit 0\n");
 
         Self {
             _dir: dir,
@@ -219,15 +268,14 @@ impl Round {
             verdicts,
             pushed,
             push_stub,
-            suite,
-            stubbin,
+            check_stub,
         }
     }
 
-    /// One chain under `chains`: a source checkout branched from the bare origin's start,
-    /// with `changes` applied in one commit. Returns its tip.
-    fn chain(&self, name: &str, reviewer: &str, changes: &[(&str, &str)]) -> String {
-        let src = self.chains.join(name).join("infra-corbet-ch");
+    /// One chain under `chains`: a source checkout branched from the bare origin's main
+    /// branch as it is now, with `changes` applied in one commit. Returns its tip.
+    fn chain(&self, name: &str, changes: &[(&str, &str)]) -> String {
+        let src = self.chains.join(name).join("repo");
         fs::create_dir_all(&src).unwrap();
         git(&src, &["init", "-q", "-b", "main"]);
         git(&src, &["config", "commit.gpgsign", "false"]);
@@ -247,7 +295,6 @@ impl Round {
             &self.chains.join(name).join("ctx/BASE"),
             &format!("{base}\n"),
         );
-        let _ = reviewer;
         tip
     }
 
@@ -261,55 +308,116 @@ impl Round {
         write(&self.chains.join("SUMMARY.tsv"), &text);
     }
 
-    /// The environment closure of the driver: real git identity env (so the work checkout
-    /// the program clones carries the test's identity through its config files), the stubs,
-    /// and the state paths. `QUEUE_QBATCH_HOT` is left unset, so the driver runs with the
-    /// bare default suffixes and the nested `configs/forge/release-permit.toml` must be
-    /// resolved by suffix — the masking full-path form is gone.
-    fn env(&self) -> impl Fn(&str) -> Option<String> {
-        let m: HashMap<String, String> = [
-            (
-                "QUEUE_QBATCH_CHAINS",
-                self.chains.to_string_lossy().into_owned(),
-            ),
-            (
-                "QUEUE_QBATCH_STATE",
-                self.state.to_string_lossy().into_owned(),
-            ),
+    /// The environment of the driver. The list files are declared by suffix, so the nested
+    /// `configs/forge/release-permit.toml` must be resolved by it.
+    fn vars(&self) -> HashMap<String, String> {
+        [
+            ("QUEUE_QBATCH_CHAINS", self.chains.display().to_string()),
+            ("QUEUE_QBATCH_STATE", self.state.display().to_string()),
             (
                 "QUEUE_QBATCH_VERDICTS_FILE",
-                self.verdicts.to_string_lossy().into_owned(),
+                self.verdicts.display().to_string(),
             ),
             (
                 "QUEUE_QBATCH_PUSH_CMD",
-                self.push_stub.to_string_lossy().into_owned(),
+                self.push_stub.display().to_string(),
             ),
             (
-                "QUEUE_QBATCH_RUNNER_SUITE",
-                self.suite.to_string_lossy().into_owned(),
+                "QUEUE_QBATCH_CHECK_CMD",
+                self.check_stub.display().to_string(),
             ),
+            ("QUEUE_QBATCH_CLONE_URL", self.origin.display().to_string()),
             (
-                "QUEUE_QBATCH_CLONE_URL",
-                self.origin.to_string_lossy().into_owned(),
+                "QUEUE_QBATCH_HOT",
+                "release-permit.toml forge-state.json".to_owned(),
             ),
+            ("QUEUE_QBATCH_LANE", "lane".to_owned()),
+            ("QUEUE_QBATCH_RETRY_WAIT", "0".to_owned()),
             ("QUEUE_QBATCH_SIGN", "0".to_owned()),
-            ("QUEUE_QBATCH_REPO", "test/repo".to_owned()),
+            ("QUEUE_REPO", "test/repo".to_owned()),
             ("QUEUE_GIT_NAME", "t".to_owned()),
             ("QUEUE_GIT_EMAIL", "t@invalid".to_owned()),
-            ("HOME", "/nonexistent".to_owned()),
-            (
-                "PATH",
-                format!(
-                    "{}:{}",
-                    self.stubbin.display(),
-                    std::env::var_os("PATH").unwrap().to_string_lossy()
-                ),
-            ),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v))
-        .collect();
+        .collect()
+    }
+
+    fn env(&self) -> impl Fn(&str) -> Option<String> {
+        let m = self.vars();
         move |name| m.get(name).cloned()
+    }
+
+    /// Run one round; its exit code.
+    fn round(&self, round: &str) -> i32 {
+        cidq::qbatch::run(&self.env(), round, false, NOW)
+    }
+
+    fn settle(&self, round: &str) -> i32 {
+        cidq::qbatch::settle(&self.env(), round)
+    }
+
+    /// The tip the hand-over of `tag` queued.
+    fn queued(&self, tag: &str) -> String {
+        git(
+            &self.origin,
+            &["rev-parse", &format!("refs/heads/queue/lane/{tag}")],
+        )
+    }
+
+    /// The queue lands the entry `tag`: main takes it, merged when main has moved.
+    fn land(&self, tag: &str) {
+        let tip = self.queued(tag);
+        let dir = self.state.parent().unwrap().join(format!("land-{tag}"));
+        git(
+            self.state.parent().unwrap(),
+            &[
+                "clone",
+                "-q",
+                self.origin.to_str().unwrap(),
+                dir.to_str().unwrap(),
+            ],
+        );
+        git(
+            &dir,
+            &["fetch", "-q", "origin", &format!("queue/lane/{tag}")],
+        );
+        git(&dir, &["merge", "-q", "--no-edit", &tip]);
+        git(&dir, &["push", "-q", "origin", "HEAD:main"]);
+        git(
+            &self.origin,
+            &["update-ref", "-d", &format!("refs/heads/queue/lane/{tag}")],
+        );
+    }
+
+    /// The queue refuses the entry `tag`.
+    fn reject(&self, tag: &str) {
+        let tip = self.queued(tag);
+        git(
+            &self.origin,
+            &[
+                "update-ref",
+                &format!("refs/heads/queue-rejected/lane/{tag}"),
+                &tip,
+            ],
+        );
+        git(
+            &self.origin,
+            &["update-ref", "-d", &format!("refs/heads/queue/lane/{tag}")],
+        );
+    }
+
+    /// The names a state file's lines start with.
+    fn names(&self, file: &str) -> Vec<String> {
+        self.read(&self.state.join(file))
+            .lines()
+            .filter_map(|l| l.split('\t').next().map(str::to_owned))
+            .collect()
+    }
+
+    /// A file of main on the origin.
+    fn on_main(&self, path: &str) -> String {
+        git(&self.origin, &["show", &format!("refs/heads/main:{path}")])
     }
 
     fn main_tip(&self) -> String {
@@ -328,12 +436,10 @@ fn dry_classify_prints_counts_and_creates_only_the_log() {
     let r = Round::new();
     let th = r.chain(
         "chain-hot",
-        "alice",
         &[(HOT_TOML, "[rules]\npermit = 2\nmode = \"base\"\n")],
     );
     let tm = r.chain(
         "chain-mixed",
-        "bob",
         &[
             (
                 HOT_TOML,
@@ -342,7 +448,7 @@ fn dry_classify_prints_counts_and_creates_only_the_log() {
             ("hosts/x.nix", "x = 2;\n"),
         ],
     );
-    let tg = r.chain("chain-other", "carol", &[("hosts/y.nix", "y = 2;\n")]);
+    let tg = r.chain("chain-other", &[("hosts/y.nix", "y = 2;\n")]);
     r.summary(&[
         ("chain-hot".to_owned(), th, "alice"),
         ("chain-mixed".to_owned(), tm, "bob"),
@@ -371,16 +477,14 @@ fn dry_classify_prints_counts_and_creates_only_the_log() {
 // ---------- 3. end-to-end ----------
 
 #[test]
-fn round_pushes_h_m_g_stacked_with_verdicts_sent_and_refs() {
+fn a_round_pushes_independent_entries_with_verdicts_sent_and_refs() {
     let r = Round::new();
     let th = r.chain(
         "chain-hot",
-        "alice",
         &[(HOT_TOML, "[rules]\npermit = 2\nmode = \"base\"\n")],
     );
     let tm = r.chain(
         "chain-mixed",
-        "bob",
         &[
             (
                 HOT_TOML,
@@ -389,37 +493,29 @@ fn round_pushes_h_m_g_stacked_with_verdicts_sent_and_refs() {
             ("hosts/x.nix", "x = 2;\n"),
         ],
     );
-    let tg = r.chain("chain-other", "carol", &[("hosts/y.nix", "y = 2;\n")]);
+    let tg = r.chain("chain-other", &[("hosts/y.nix", "y = 2;\n")]);
     r.summary(&[
         ("chain-hot".to_owned(), th.clone(), "alice"),
         ("chain-mixed".to_owned(), tm.clone(), "bob"),
         ("chain-other".to_owned(), tg.clone(), "carol"),
     ]);
-    let env = r.env();
-    let code = cidq::qbatch::run(&env, "r1", false, NOW);
-    assert_eq!(code, 0);
+    assert_eq!(r.round("r1"), 0);
 
     let pushed = r.read(&r.pushed);
-    let rows: Vec<Vec<&str>> = pushed
-        .lines()
-        .map(|l| l.split_whitespace().collect())
-        .collect();
-    assert_eq!(rows.len(), 3, "pushed: {pushed}");
-    let tip_of = |tag: &str| -> String {
-        rows.iter()
-            .find(|row| row[0] == tag)
-            .unwrap_or_else(|| panic!("no {tag} row in {pushed}"))[1]
-            .to_owned()
-    };
-    let (ht, mt, gt) = (tip_of("hr1"), tip_of("mr1x1"), tip_of("gr1x1"));
-    let parent = |sha: &str| git(&r.work, &["rev-parse", &format!("{sha}^")]);
-    assert_eq!(parent(&ht), r.main_tip(), "h starts on origin/main");
-    assert_eq!(parent(&mt), ht, "m is stacked on h's tip");
-    assert_eq!(parent(&gt), r.main_tip(), "g is independent on origin/main");
+    assert_eq!(pushed.lines().count(), 2, "pushed: {pushed}");
+    let (ht, gt) = (r.queued("hr1"), r.queued("gr1x1"));
+    let parent = |sha: &str, up: &str| git(&r.work, &["rev-parse", &format!("{sha}{up}")]);
+    // The two chains on the list file share one entry; no entry stands on another.
+    assert_eq!(parent(&ht, "~2"), r.main_tip());
+    assert_eq!(parent(&gt, "^"), r.main_tip());
 
     let verdicts = r.read(&r.verdicts);
     assert_eq!(verdicts.lines().count(), 3, "verdicts: {verdicts}");
-    for (sha, who, tip) in [(&ht, "alice", &th), (&mt, "bob", &tm), (&gt, "carol", &tg)] {
+    for (sha, who, tip) in [
+        (parent(&ht, "^"), "alice", &th),
+        (ht.clone(), "bob", &tm),
+        (gt.clone(), "carol", &tg),
+    ] {
         let line = format!("LAND test/repo {sha} {who}-samelines-{} {NOW}", &tip[..8]);
         assert!(verdicts.contains(&line), "missing {line} in {verdicts}");
     }
@@ -427,7 +523,7 @@ fn round_pushes_h_m_g_stacked_with_verdicts_sent_and_refs() {
     let sent = r.read(&r.state.join("sent"));
     for (name, tag) in [
         ("chain-hot", "hr1"),
-        ("chain-mixed", "mr1x1"),
+        ("chain-mixed", "hr1"),
         ("chain-other", "gr1x1"),
     ] {
         assert!(
@@ -436,110 +532,83 @@ fn round_pushes_h_m_g_stacked_with_verdicts_sent_and_refs() {
         );
     }
     let refs = r.read(&r.state.join("refs"));
-    for tag in ["hr1", "mr1x1", "gr1x1"] {
-        assert!(
-            refs.contains(&format!("{tag}\t")),
-            "refs missing {tag}: {refs}"
-        );
-    }
-    assert!(refs.contains("\t0\t"), "a rc 0 refs row: {refs}");
-    // The work branch is left at the last entry's tip.
-    assert_eq!(git(&r.work, &["rev-parse", "HEAD"]), gt);
+    assert!(
+        refs.contains(&format!("hr1\t{ht}\t0\tchain-hot\tchain-mixed\n")),
+        "{refs}"
+    );
+    assert!(
+        refs.contains(&format!("gr1x1\t{gt}\t0\tchain-other\n")),
+        "{refs}"
+    );
+
+    // The same round name is not used twice: its tags are taken.
+    assert_eq!(r.round("r1"), 2);
+    assert_eq!(r.read(&r.pushed), pushed, "nothing was pushed again");
 }
 
 // ---------- 4. one entry red ----------
 
 #[test]
-fn a_red_m_entry_logs_out_and_is_never_pushed_or_recorded() {
+fn a_red_entry_logs_out_and_is_never_pushed_or_recorded() {
     let r = Round::new();
     let th = r.chain(
         "chain-hot",
-        "alice",
         &[(HOT_TOML, "[rules]\npermit = 2\nmode = \"base\"\n")],
     );
     let tm = r.chain(
-        "chain-mixed",
-        "bob",
-        &[
-            (
-                HOT_TOML,
-                "[rules]\npermit = 1\nmode = \"base\"\nentry_m = true\n",
-            ),
-            ("hosts/x.nix", "x = 2;\nred = true;\n"),
-            ("red.txt", "red\n"),
-        ],
+        "chain-red",
+        &[("hosts/x.nix", "x = 2;\n"), ("red.txt", "red\n")],
     );
-    let tg = r.chain("chain-other", "carol", &[("hosts/y.nix", "y = 2;\n")]);
     r.summary(&[
         ("chain-hot".to_owned(), th, "alice"),
-        ("chain-mixed".to_owned(), tm, "bob"),
-        ("chain-other".to_owned(), tg, "carol"),
+        ("chain-red".to_owned(), tm, "bob"),
     ]);
-    let env = r.env();
-    let code = cidq::qbatch::run(&env, "r1", false, NOW);
-    assert_eq!(code, 0);
+    assert_eq!(r.round("r1"), 0);
 
     let pushed = r.read(&r.pushed);
     assert!(pushed.contains("hr1 "), "h pushed: {pushed}");
-    assert!(pushed.contains("gr1x1 "), "g pushed: {pushed}");
-    assert!(!pushed.contains("mr1x1"), "m never pushed: {pushed}");
-
+    assert!(!pushed.contains("gr1x1"), "g never pushed: {pushed}");
     let out = r.read(&r.state.join("out"));
     assert!(
-        out.contains("chain-mixed\tlocal check failed in mr1x1"),
-        "out: {out}"
+        out.contains("chain-red\tlocal check failed in gr1x1"),
+        "{out}"
     );
+    let log = r.read(&r.state.join("check.gr1x1.log"));
+    assert!(log.contains("red.txt is in the tree"), "{log}");
     let verdicts = r.read(&r.verdicts);
-    assert!(
-        !verdicts.contains("bob-samelines-"),
-        "no m verdict: {verdicts}"
-    );
+    assert!(!verdicts.contains("bob-samelines-"), "{verdicts}");
     assert!(verdicts.contains("alice-samelines-"));
-    assert!(verdicts.contains("carol-samelines-"));
-    let sent = r.read(&r.state.join("sent"));
-    assert!(!sent.contains("chain-mixed"), "sent: {sent}");
-    assert!(sent.contains("chain-hot\t") && sent.contains("chain-other\t"));
-    let refs = r.read(&r.state.join("refs"));
-    assert!(!refs.contains("mr1x1"), "refs: {refs}");
+    assert_eq!(r.names("sent"), vec!["chain-hot"]);
+    assert!(!r.read(&r.state.join("refs")).contains("gr1x1"));
 }
 
-// ---------- 5. replay conflict inside an entry ----------
+// ---------- 5. a chain that no longer fits ----------
 
 #[test]
-fn a_replay_conflict_abandons_its_entry_and_the_round_completes() {
+fn a_chain_in_conflict_with_main_is_left_out_alone_and_names_the_file() {
     let r = Round::new();
-    // Two other chains both rewrite hosts/x.nix from the same base: the second conflicts
-    // with the first inside the g entry, which is abandoned; h still lands.
-    let th = r.chain(
-        "chain-hot",
-        "alice",
-        &[(HOT_TOML, "[rules]\npermit = 2\nmode = \"base\"\n")],
+    let stale = r.chain("chain-stale", &[("hosts/x.nix", "x = 3;\n")]);
+    let fine = r.chain("chain-fine", &[("hosts/y.nix", "y = 2;\n")]);
+    // Main moves under the first chain.
+    let mover = r.chain("mover", &[("hosts/x.nix", "x = 2;\n")]);
+    let src = r.chains.join("mover/repo");
+    git(
+        &src,
+        &[
+            "push",
+            "-q",
+            r.origin.to_str().unwrap(),
+            &format!("{mover}:main"),
+        ],
     );
-    let t1 = r.chain("chain-first", "bob", &[("hosts/x.nix", "x = 2;\n")]);
-    let t2 = r.chain("chain-second", "carol", &[("hosts/x.nix", "x = 3;\n")]);
     r.summary(&[
-        ("chain-hot".to_owned(), th, "alice"),
-        ("chain-first".to_owned(), t1, "bob"),
-        ("chain-second".to_owned(), t2, "carol"),
+        ("chain-stale".to_owned(), stale, "alice"),
+        ("chain-fine".to_owned(), fine, "bob"),
     ]);
-    let env = r.env();
-    let code = cidq::qbatch::run(&env, "r1", false, NOW);
-    assert_eq!(code, 0);
-
+    assert_eq!(r.round("r1"), 0);
     let out = r.read(&r.state.join("out"));
-    assert!(out.contains("chain-second\tconflict"), "out: {out}");
-    let pushed = r.read(&r.pushed);
-    assert!(pushed.contains("hr1 "), "h pushed: {pushed}");
-    assert!(
-        !pushed.contains("gr1x1"),
-        "the g entry is abandoned: {pushed}"
-    );
-    let verdicts = r.read(&r.verdicts);
-    assert!(verdicts.contains("alice-samelines-"));
-    assert!(!verdicts.contains("bob-samelines-"));
-    let sent = r.read(&r.state.join("sent"));
-    assert!(sent.contains("chain-hot\t"));
-    assert!(!sent.contains("chain-first"));
+    assert!(out.contains("chain-stale\tconflict [hosts/x.nix]"), "{out}");
+    assert_eq!(r.names("sent"), vec!["chain-fine"]);
 }
 
 #[test]
@@ -547,11 +616,10 @@ fn a_duplicate_ready_line_replays_once_and_a_space_separated_skip_excludes() {
     let r = Round::new();
     let th = r.chain(
         "chain-hot",
-        "alice",
         &[(HOT_TOML, "[rules]\npermit = 2\nmode = \"base\"\n")],
     );
-    let tg = r.chain("chain-other", "carol", &[("hosts/y.nix", "y = 2;\n")]);
-    let ts = r.chain("chain-skipme", "dave", &[("hosts/x.nix", "x = 9;\n")]);
+    let tg = r.chain("chain-other", &[("hosts/y.nix", "y = 2;\n")]);
+    let ts = r.chain("chain-skipme", &[("hosts/x.nix", "x = 9;\n")]);
     // The hot chain has two READY lines (the second must win, once); the skipped chain is
     // named in a space-separated skip file, which the whitespace split must exclude.
     r.summary(&[
@@ -589,72 +657,17 @@ fn a_duplicate_ready_line_replays_once_and_a_space_separated_skip_excludes() {
 }
 
 #[test]
-fn a_replay_failure_logs_every_name_of_the_abandoned_entry() {
-    let r = Round::new();
-    // Two other chains both rewrite hosts/x.nix from the same base: the second conflicts,
-    // the g entry is abandoned, and BOTH names are logged in `out` with the entry's reason.
-    let t1 = r.chain("chain-first", "bob", &[("hosts/x.nix", "x = 2;\n")]);
-    let t2 = r.chain("chain-second", "carol", &[("hosts/x.nix", "x = 3;\n")]);
-    r.summary(&[
-        ("chain-first".to_owned(), t1, "bob"),
-        ("chain-second".to_owned(), t2, "carol"),
-    ]);
-    let env = r.env();
-    let code = cidq::qbatch::run(&env, "r1", false, NOW);
-    assert_eq!(code, 0);
-    let out = r.read(&r.state.join("out"));
-    assert!(out.contains("chain-second\tconflict"), "out: {out}");
-    assert!(out.contains("chain-first\tconflict"), "out: {out}");
-    assert!(!r.pushed.exists() || !r.read(&r.pushed).contains("gr1x1"));
-    let sent = r.read(&r.state.join("sent"));
-    assert!(!sent.contains("chain-first"), "sent: {sent}");
-}
-
-#[test]
 fn a_forge_with_a_scheme_derives_a_single_scheme_clone_url() {
     let r = Round::new();
     let th = r.chain(
         "chain-hot",
-        "alice",
         &[(HOT_TOML, "[rules]\npermit = 2\nmode = \"base\"\n")],
     );
     r.summary(&[("chain-hot".to_owned(), th, "alice")]);
     // No QUEUE_QBATCH_CLONE_URL: the URL derives from QUEUE_FORGE + repo. With a scheme the
     // derivation must not prepend a second one (`https://https://…` never clones).
-    let mut m: HashMap<String, String> = [
-        (
-            "QUEUE_QBATCH_CHAINS",
-            r.chains.to_string_lossy().into_owned(),
-        ),
-        ("QUEUE_QBATCH_STATE", r.state.to_string_lossy().into_owned()),
-        (
-            "QUEUE_QBATCH_VERDICTS_FILE",
-            r.verdicts.to_string_lossy().into_owned(),
-        ),
-        (
-            "QUEUE_QBATCH_PUSH_CMD",
-            r.push_stub.to_string_lossy().into_owned(),
-        ),
-        (
-            "QUEUE_QBATCH_RUNNER_SUITE",
-            r.suite.to_string_lossy().into_owned(),
-        ),
-        ("QUEUE_QBATCH_SIGN", "0".to_owned()),
-        ("QUEUE_QBATCH_REPO", "test/repo".to_owned()),
-        ("QUEUE_GIT_NAME", "t".to_owned()),
-        ("QUEUE_GIT_EMAIL", "t@invalid".to_owned()),
-        (
-            "PATH",
-            format!(
-                "{}:{}",
-                r.stubbin.display(),
-                std::env::var_os("PATH").unwrap().to_string_lossy()
-            ),
-        ),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_owned(), v))
-    .collect();
+    let mut m = r.vars();
+    m.remove("QUEUE_QBATCH_CLONE_URL");
     // The local bare origin stands for the forge web address, scheme and all: laid out as
     // `<forge>/test/repo.git`, so the derived clone URL (scheme kept, `<repo>.git` appended)
     // reaches it.
@@ -679,7 +692,6 @@ fn an_unwritable_verdicts_file_fails_the_round_instead_of_pushing_unrecorded() {
     let r = Round::new();
     let th = r.chain(
         "chain-hot",
-        "alice",
         &[(HOT_TOML, "[rules]\npermit = 2\nmode = \"base\"\n")],
     );
     r.summary(&[("chain-hot".to_owned(), th, "alice")]);
@@ -745,4 +757,255 @@ fn a_missing_state_variable_exits_two_and_creates_nothing() {
         "stderr names QUEUE_QBATCH_STATE"
     );
     assert!(out.stdout.is_empty());
+}
+
+// ---------- 7. the reasons the queue refused entries ----------
+
+const LIST: &str = "schema = 1\n\n[[repository]]\nname = \"a\"\nchannels = []\n";
+
+fn stanza(name: &str) -> String {
+    format!("\n[[repository]]\nname = \"{name}\"\nchannels = []\n")
+}
+
+/// Commit `changes` straight to the origin's main, as a landing elsewhere would.
+fn move_main(r: &Round, name: &str, changes: &[(&str, &str)]) {
+    let tip = r.chain(name, changes);
+    let src = r.chains.join(name).join("repo");
+    git(
+        &src,
+        &[
+            "push",
+            "-q",
+            r.origin.to_str().unwrap(),
+            &format!("{tip}:main"),
+        ],
+    );
+}
+
+/// Cause 1: chains on one file never meet in a round, stacked or not; the second is taken
+/// once the first is on main.
+#[test]
+fn chains_on_one_file_take_two_rounds_and_every_entry_starts_on_main() {
+    let r = Round::new();
+    move_main(&r, "seed", &[("hosts/z.nix", "a\nb\nc\nd\ne\nf\ng\n")]);
+    let first = r.chain("chain-first", &[("hosts/z.nix", "A\nb\nc\nd\ne\nf\ng\n")]);
+    let second = r.chain("chain-second", &[("hosts/z.nix", "a\nb\nc\nd\ne\nf\nG\n")]);
+    r.summary(&[
+        ("chain-first".to_owned(), first, "alice"),
+        ("chain-second".to_owned(), second, "bob"),
+    ]);
+    assert_eq!(r.round("r1"), 0);
+    let out = r.read(&r.state.join("out"));
+    assert!(
+        out.contains("chain-second\tdeferred: shares [hosts/z.nix] with another entry"),
+        "{out}"
+    );
+    assert_eq!(r.names("sent"), vec!["chain-first"]);
+    r.land("gr1x1");
+    assert_eq!(r.settle("r1"), 0);
+
+    assert_eq!(r.round("r2"), 0);
+    assert_eq!(r.names("sent"), vec!["chain-first", "chain-second"]);
+    let tip = r.queued("gr2x1");
+    assert_eq!(
+        git(&r.work, &["rev-parse", &format!("{tip}^")]),
+        r.main_tip()
+    );
+}
+
+/// Cause 2: two chains appending stanzas that end alike lose no line of either, and no
+/// `merge=union` is left in the work checkout, not even one written before.
+#[test]
+fn appends_to_a_list_file_keep_every_line_without_union() {
+    let r = Round::new();
+    move_main(&r, "seed", &[(HOT_TOML, LIST)]);
+    let b = r.chain("chain-b", &[(HOT_TOML, &format!("{LIST}{}", stanza("b")))]);
+    let c = r.chain("chain-c", &[(HOT_TOML, &format!("{LIST}{}", stanza("c")))]);
+    git(
+        r.state.parent().unwrap(),
+        &[
+            "clone",
+            "-q",
+            r.origin.to_str().unwrap(),
+            r.work.to_str().unwrap(),
+        ],
+    );
+    write(
+        &r.work.join(".git/info/attributes"),
+        &format!("{HOT_TOML} merge=union\n*.bin binary\n"),
+    );
+    r.summary(&[
+        ("chain-b".to_owned(), b, "alice"),
+        ("chain-c".to_owned(), c, "bob"),
+    ]);
+    assert_eq!(r.round("r1"), 0);
+    r.land("hr1");
+    assert_eq!(
+        r.on_main(HOT_TOML),
+        format!("{LIST}{}{}", stanza("b"), stanza("c")).trim_end()
+    );
+    assert_eq!(
+        r.read(&r.work.join(".git/info/attributes")),
+        "*.bin binary\n"
+    );
+}
+
+/// Cause 3: a red entry's chains each go alone in the next round, the innocent ones land,
+/// and the one that is red again is set aside until it has a new tip.
+#[test]
+fn a_red_entry_is_taken_apart_and_its_red_chain_set_aside() {
+    let r = Round::new();
+    let a = r.chain("chain-a", &[("a.nix", "a\n")]);
+    let red = r.chain("chain-red", &[("red.txt", "red\n")]);
+    let z = r.chain("chain-z", &[("z.nix", "z\n")]);
+    r.summary(&[
+        ("chain-a".to_owned(), a.clone(), "alice"),
+        ("chain-red".to_owned(), red, "bob"),
+        ("chain-z".to_owned(), z.clone(), "carol"),
+    ]);
+    assert_eq!(r.round("r1"), 0);
+    assert!(r.names("sent").is_empty(), "one red chain, one red entry");
+
+    assert_eq!(r.round("r2"), 0);
+    assert_eq!(r.names("sent"), vec!["chain-a", "chain-z"]);
+    let out = r.read(&r.state.join("out"));
+    assert!(
+        out.contains("chain-red\tlocal check failed in gr2x2"),
+        "{out}"
+    );
+
+    assert_eq!(r.round("r3"), 0);
+    let out = r.read(&r.state.join("out"));
+    assert!(
+        out.contains("chain-red\tset aside: red twice at this tip"),
+        "{out}"
+    );
+    assert_eq!(
+        r.read(&r.pushed).lines().count(),
+        2,
+        "nothing red was pushed"
+    );
+
+    // Repaired under the same name, it is a chain like any other.
+    let repaired = r.chain("chain-red", &[("fixed.nix", "ok\n")]);
+    r.summary(&[("chain-red".to_owned(), repaired, "bob")]);
+    assert_eq!(r.round("r4"), 0);
+    assert!(r.queued("gr4x1").len() == 40);
+}
+
+/// Cause 3, the queue's side: a refused entry of one chain sets it aside, a refused bundle
+/// sends each of its chains alone, and a waiting entry settles nothing.
+#[test]
+fn settle_takes_in_the_queues_verdicts_once() {
+    let r = Round::new();
+    let a = r.chain(
+        "chain-a",
+        &[(HOT_TOML, "[rules]\npermit = 2\nmode = \"base\"\n")],
+    );
+    let b = r.chain("chain-b", &[("b.nix", "b\n")]);
+    let c = r.chain("chain-c", &[("c.nix", "c\n")]);
+    r.summary(&[
+        ("chain-a".to_owned(), a, "alice"),
+        ("chain-b".to_owned(), b, "bob"),
+        ("chain-c".to_owned(), c, "carol"),
+    ]);
+    // The list chain is alone in its entry, the two others share one.
+    assert_eq!(r.round("r1"), 0);
+    let before = r.read(&r.state.join("sent"));
+    assert_eq!(r.settle("r1"), 3, "both entries still wait");
+    assert_eq!(r.read(&r.state.join("sent")), before);
+    assert!(!r.state.join("settled").exists());
+
+    r.reject("hr1");
+    r.reject("gr1x1");
+    assert_eq!(r.settle("r1"), 0);
+    assert!(r.names("sent").is_empty());
+    let fails = r.read(&r.state.join("fails"));
+    let weight = |name: &str| {
+        fails
+            .lines()
+            .find(|l| l.starts_with(name))
+            .and_then(|l| l.split('\t').nth(2))
+            .unwrap_or_else(|| panic!("{name} not in {fails}"))
+            .to_owned()
+    };
+    assert_eq!(weight("chain-a"), "2", "alone and refused");
+    assert_eq!(weight("chain-b"), "1");
+    assert_eq!(weight("chain-c"), "1");
+    // Settled once: a restart of the loop counts nothing again.
+    assert_eq!(r.settle("r1"), 0);
+    assert_eq!(r.read(&r.state.join("fails")), fails);
+
+    assert_eq!(r.round("r2"), 0);
+    assert_eq!(r.names("sent"), vec!["chain-b", "chain-c"]);
+    assert!(r.queued("gr2x1") != r.queued("gr2x2"));
+}
+
+/// Cause 5: what main already holds is said, recorded and not tried again; it is judged
+/// against main, not against the entry being built.
+#[test]
+fn a_chain_already_on_main_is_recorded_and_no_conflict() {
+    let r = Round::new();
+    move_main(&r, "seed", &[(HOT_TOML, LIST)]);
+    let code = r.chain("chain-code", &[("hosts/x.nix", "x = 2;\n")]);
+    let list = r.chain(
+        "chain-list",
+        &[(HOT_TOML, &format!("{LIST}{}", stanza("b")))],
+    );
+    // Both landed by another way, and the list grew again since.
+    move_main(&r, "same-code", &[("hosts/x.nix", "x = 2;\n")]);
+    move_main(
+        &r,
+        "same-list",
+        &[(HOT_TOML, &format!("{LIST}{}{}", stanza("b"), stanza("z")))],
+    );
+    r.summary(&[
+        ("chain-code".to_owned(), code, "alice"),
+        ("chain-list".to_owned(), list, "bob"),
+    ]);
+    assert_eq!(r.round("r1"), 0);
+    let out = r.read(&r.state.join("out"));
+    assert!(out.contains("chain-code\talready in main"), "{out}");
+    assert!(out.contains("chain-list\talready in main"), "{out}");
+    assert!(!out.contains("conflict"), "{out}");
+    assert!(!r.pushed.exists(), "nothing to hand over");
+    assert_eq!(
+        r.read(&r.state.join("sent")),
+        "chain-list\talready-in-main\nchain-code\talready-in-main\n"
+    );
+}
+
+/// Cause 6: a hand-over that drops twice and then works is one hand-over; one that keeps
+/// failing leaves its chains for the next round and counts against nobody.
+#[test]
+fn a_dropped_hand_over_is_tried_again_and_is_no_verdict() {
+    let r = Round::new();
+    let a = r.chain("chain-a", &[("a.nix", "a\n")]);
+    r.summary(&[("chain-a".to_owned(), a, "alice")]);
+    let tries = r.state.parent().unwrap().join("tries");
+    let flaky = r.state.parent().unwrap().join("flaky.sh");
+    exec(
+        &flaky,
+        &format!(
+            "#!/bin/sh\necho t >> {t}\n[ \"$(wc -l < {t})\" -ge 3 ] || exit 35\nexec {push} \"$@\"\n",
+            t = tries.display(),
+            push = r.push_stub.display()
+        ),
+    );
+    let mut vars = r.vars();
+    vars.insert("QUEUE_QBATCH_PUSH_CMD".into(), flaky.display().to_string());
+    let env = |name: &str| vars.get(name).cloned();
+    assert_eq!(cidq::qbatch::run(&env, "r1", false, NOW), 0);
+    assert_eq!(r.read(&tries).lines().count(), 3);
+    assert_eq!(r.names("sent"), vec!["chain-a"]);
+
+    let b = r.chain("chain-b", &[("b.nix", "b\n")]);
+    r.summary(&[("chain-b".to_owned(), b, "bob")]);
+    vars.insert("QUEUE_QBATCH_PUSH_CMD".into(), "false".to_owned());
+    let env = |name: &str| vars.get(name).cloned();
+    assert_eq!(cidq::qbatch::run(&env, "r2", false, NOW), 0);
+    assert!(r.read(&r.state.join("refs")).contains("gr2x1\t"));
+    assert_eq!(r.names("sent"), vec!["chain-a"]);
+    assert_eq!(r.settle("r2"), 0, "nothing of round r2 was queued");
+    assert!(!r.state.join("fails").exists() || r.read(&r.state.join("fails")).is_empty());
 }

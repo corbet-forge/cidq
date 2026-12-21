@@ -16,7 +16,7 @@ This letter holds the packages of the queue, each in a directory of one Cargo wo
 
 | Package | Kind | What |
 |---|---|---|
-| `cidq` | library and binary | `cidq land <sha40>`, `cidq land-remote <sha40>`, `cidq run`, `cidq waiting`, `cidq regen [--config <path>] [--list \| --check]`, `cidq qbatch <round> [--dry-classify]` |
+| `cidq` | library and binary | `cidq land <sha40>`, `cidq land-remote <sha40>`, `cidq run`, `cidq waiting`, `cidq regen [--config <path>] [--list \| --check]`, `cidq qbatch <round> [--dry-classify \| --settle]` |
 | `cidqt` | library | the library behind `cidq waiting` (its waiting-ref age probe) and `cidq regen` (its declared generated-file regeneration) |
 | `cidqglass` | library and binary | `queue-break-glass` (the one manual path to main; standalone, depending on neither `cidq` nor `cidf`) |
 | `cfrgq` | library | the landing queue and read-only facts port of `cfrg` |
@@ -92,7 +92,9 @@ One whole queue run: take the queue lock (`refs/queue-lock/<run id>` on the forg
 rounds. Each round builds a batch on a `queue-batch/<run id>-<seq>` ref, lets the declared workflows judge it, bisects on red (splitting refs known red on their own tip off
 to run alone), and lands a green batch through `$QUEUE_LAND_CMD`. The verdict of a tree that was green before is reused through `refs/verdicts/<tree>`. A run hands its
 waiting refs to a fresh `queue.yml` run after 50 rounds or when the hold budget is spent, and gives up after the same refs fail twice on the same picture (a follow-up
-run at `attempt + 1`, or a final failed-twice line from the second attempt on). Exit `0` normally — including a give-up and a hand-over — and `1` when the first lock
+run at `attempt + 1`, or a final failed-twice line from the second attempt on). A workflow dispatch the forge drops (a broken connection, a `5xx`) is tried three times,
+and not again once the batch commit's run is there. Generated files are regenerated in one commit when the batch holds a merge commit, a `Queue-Replayed: true` trailer
+(see `cidq qbatch`) or a `Generated-by: flake-update` trailer. Exit `0` normally — including a give-up and a hand-over — and `1` when the first lock
 acquire fails because another run holds the lock, or when a required variable is missing.
 
 The required variables are `QUEUE_FORGE`, `QUEUE_REPO`, `QUEUE_TOKEN` and `QUEUE_LAND_CMD`. The lander is invoked as `sh -c '<cmd> "$1"' -- <sha>`, so an arbitrary command
@@ -114,44 +116,61 @@ string with arguments works.
 | `QUEUE_GIT_NAME`, `QUEUE_GIT_EMAIL` | optional: the identity of the batch merge commits; defaults are the repository's queue identity |
 | `QUEUE_AUTOMATION_TRAILER` | optional: the trailer `batch` stamps on its merge commits; default from `cidq::batch` |
 
-## `cidq qbatch <round> [--dry-classify]`
+## `cidq qbatch <round> [--dry-classify | --settle]`
 
-One reviewed round of the queue: classify the reviewed chains (`h` list-only, `m` mixed, `g` other), replay them into small queue entries in a work checkout the program owns, locally check each entry, and hand the green entries to the landing queue (`cidq run` owns landing; this command only pushes entries to it). An entry holds at most `QUEUE_QBATCH_GROUP` chains (default 6), so one red change rejects alone. Every candidate either lands in an entry, is excluded by the state directory's `sent`/`skip` lists, or is logged in the state directory's `out` file with its reason — nothing waits unowned.
+One reviewed round of the queue, for any repository: classify the reviewed chains (`h` list files only, `m` list files and others, `g` other), replay them onto `origin/main` into a few entries in a work checkout the program owns, check each entry with the repository's own check, and hand the green entries to the landing queue (`cidq run` owns landing; this command only pushes entries to it). Nothing about one repository is built in.
 
-Entry shape, for round `r1`:
+A chain is named by a line `name<TAB>note<TAB>tip <sha40> READY for the queue LAND by <reviewer>` in `<chains>/SUMMARY.tsv`; `<chains>/<name>/ctx/BASE` holds its base and `<chains>/<name>/<source dir>` its checkout.
 
-| Tag | Holds | Starts on |
-|---|---|---|
-| `h<r1>` | every list-only chain, union-merged | `origin/main` |
-| `m<r1>x<k>` | `group` mixed chains per entry, `x1`, `x2`, … | stacked cumulatively on top of `h` |
-| `g<r1>x<k>` | `group` other chains per entry, `x1`, `x2`, … | `origin/main` (each entry independent) |
+What an entry is, and what keeps the queue from refusing it:
 
-The local check of an entry (before hand-over) is its tip's runner suite: the `render` job must pass and no other job may fail except `history`/`verify`, and the no-home-names check (`nix build --no-link --no-write-lock-file <no_home_attr>`) must pass. A failed entry logs every accepted name with `local check failed in <tag>`; its chains get no verdict lines and no `sent` lines. A candidate whose replay conflicts is logged with its reason and its entry is abandoned; the round still exits `0`.
+| Rule | Effect |
+|---|---|
+| No entry stands on another | every entry starts on `origin/main`, so one red entry rejects only itself |
+| No file is in two entries of a round | a chain that shares a file with an entry joins it when all they share are list files and the entry has room; otherwise it is deferred to a later round |
+| List files are never merged with `merge=union` | a conflict that is two appends to a declared list file is resolved by putting the reviewed block, byte for byte, after what the file holds; anything else (JSON, a key outside a table of its own, the same `name` twice) stays a conflict |
+| Replays are proven | each replayed commit must carry the added and removed lines of the reviewed one, and every declared `.toml`/`.json` list file must still parse |
+| Replays are marked | a chain replayed onto another commit than its base gains the trailer `Queue-Replayed: true`, on which `cidq run` regenerates generated files |
+| The repository's check runs on every entry | a red entry is not handed over; its chains go alone in the next round |
+| Red twice | a tip that was red twice (or once, alone, in the queue) is set aside until it has a new tip |
+| Already landed | a chain whose changes `origin/main` holds is recorded `already-in-main`, not called a conflict |
+| Dropped connections | clone, fetch and hand-over are tried three times; a hand-over that still fails leaves its chains for the next round and counts against nobody |
 
-On success the verdicts (`LAND …-samelines-…` lines, one per replayed commit) are appended to `QUEUE_QBATCH_VERDICTS_FILE` — committing that file stays the caller's step — the entry is pushed with `sh -c '<QUEUE_QBATCH_PUSH_CMD> "$1" "$2"' -- <tag> <tip>` in the work checkout, `refs` records `tag<TAB>tip<TAB>rc<TAB>names…`, and only `rc = 0` appends `name<TAB>tag` lines to `sent`. The state directory holds `log` (candidate counts per kind, per-entry local-check outcome and push rc), `out`, `refs`, `sent` and an optional `skip`. With `--dry-classify` only the candidates load and the counts line prints and logs; no checkout is created and nothing is pushed.
+Every candidate is handed over, set aside, or logged in the state directory's `out` file with its reason. At most `QUEUE_QBATCH_GROUP` chains that change more than list files share an entry; tags are `h<r>` (the list entry), `m<r>x<k>`, `g<r>x<k>`, and a chain that goes alone has an entry of its own. A round name is used once.
+
+On success the verdicts (`LAND …-samelines-…` lines, one per replayed commit) are appended to `QUEUE_QBATCH_VERDICTS_FILE` (committing that file stays the caller's step), the entry is pushed with `sh -c '<QUEUE_QBATCH_PUSH_CMD> "$1" "$2"' -- <tag> <tip>` in the work checkout, `refs` records `tag<TAB>tip<TAB>rc<TAB>names…`, and only `rc = 0` appends `name<TAB>tag` lines to `sent`.
+
+The check is `sh -c '<QUEUE_QBATCH_CHECK_CMD> "$1" "$2"' -- <work checkout> <tip>`, run in the work checkout with the entry checked out; exit `0` passes, and its output is kept in `<state>/check.<tag>.log`. Make it run what the queue's CI runs on the entry, as far as it can run here; a repository with generated files should include `cidq regen --check`.
+
+`--settle` takes in the queue's verdicts on a round that was handed over: an entry is landed when its tip is on `origin/main`, rejected when `queue-rejected/<lane>/<tag>` names it, waiting when `queue/<lane>/<tag>` does. While one waits nothing changes (exit `3`). Otherwise the chains of entries that did not land leave `sent`, a rejected entry counts against its chains, and the round is settled once.
+
+With `--dry-classify` only the candidates load and the counts line prints and logs; no checkout is created and nothing is pushed.
 
 | Variable | Meaning |
 |---|---|
 | `QUEUE_QBATCH_CHAINS` | required: where the chains and their `SUMMARY.tsv` live |
-| `QUEUE_QBATCH_STATE` | required: the one state directory (`log`, `out`, `refs`, `sent`) |
+| `QUEUE_QBATCH_REPO`, `QUEUE_REPO` | one is required: the repository as `owner/name`, named in verdict lines |
+| `QUEUE_QBATCH_STATE` | required: the one state directory (`log`, `out`, `refs`, `sent`, `members`, `fails`, `settled`, an optional `skip`) |
 | `QUEUE_QBATCH_VERDICTS_FILE` | required: where verdict lines of accepted chains are appended |
+| `QUEUE_QBATCH_CHECK_CMD` | required unless `--dry-classify`: the check of one entry, run as `<it> <work checkout> <tip>` |
 | `QUEUE_QBATCH_PUSH_CMD` | required unless `--dry-classify`: the hand-over command run as `<it> <tag> <tip>` |
-| `QUEUE_QBATCH_RUNNER_SUITE` | required unless `--dry-classify`: the runner-suite binary, invoked by path |
-| `QUEUE_QBATCH_WORK` | optional: the work checkout; default `<state>/infra` |
-| `QUEUE_QBATCH_CLONE_URL` | optional: clone source when the work checkout is missing; derived from `QUEUE_FORGE` and `QUEUE_QBATCH_REPO` |
+| `QUEUE_QBATCH_LANE` | required by `--settle`: the lane under `queue/` the hand-over pushes to |
+| `QUEUE_QBATCH_WORK` | optional: the work checkout; default `<state>/work` |
+| `QUEUE_QBATCH_CLONE_URL` | optional: clone source when the work checkout is missing; derived from `QUEUE_FORGE` and the repository |
+| `QUEUE_QBATCH_SOURCE_DIR` | optional: a chain's source checkout name inside its directory; default the repository's name |
 | `QUEUE_QBATCH_GROUP` | optional: chains per entry; default `6` |
-| `QUEUE_QBATCH_HOT` | optional: the shared list files, space-separated; default `release-permit.toml forge-state.json` |
-| `QUEUE_QBATCH_SOURCE_DIR` | optional: a chain's source checkout name inside its directory; default `infra-corbet-ch` |
+| `QUEUE_QBATCH_HOT` | optional: the list files, space-separated path suffixes; default none |
+| `QUEUE_QBATCH_TRAILER_WHEN`, `QUEUE_QBATCH_TRAILER` | optional, both or neither: a tip whose diff holds the first text gains the second as a trailer |
 | `QUEUE_QBATCH_SIGN` | optional: `0` turns the replay's signing off; default on |
-| `QUEUE_QBATCH_REPO` | optional: the repository named in verdict lines; default `corbet-infra/infra-corbet-ch` |
-| `QUEUE_QBATCH_NO_HOME_ATTR` | optional: the no-home-names attribute; default `.#checks.x86_64-linux.no-home-in-names` |
-| `QUEUE_QBATCH_IPMI_TRAILER` | optional: the trailer an `ipmi` tip gains; default from `cidq::qbatch` |
+| `QUEUE_QBATCH_RETRY_WAIT` | optional: seconds between tries of a network step; default `5` |
+| `QUEUE_GIT_NAME`, `QUEUE_GIT_EMAIL` | optional: the identity of the work checkout |
 
 | Exit | Meaning |
 |---|---|
-| 0 | the round completed (entries may individually fail) |
-| 1 | a fatal setup error (state directory, clone, fetch, `origin/main`) |
-| 2 | a required variable is missing; it is named |
+| 0 | the round completed (entries may individually fail); with `--settle`, the round is settled |
+| 1 | a fatal setup error (state directory, clone, fetch, `origin/main`, a record that cannot be written) |
+| 2 | a required variable is missing (it is named), or the round name was used before |
+| 3 | `--settle` only: an entry still waits in the queue |
 
 ## `cidq waiting`
 
@@ -242,7 +261,7 @@ is killed that way, main stays open and the same manual request closes it.
 
 ## Differences from the shell scripts this replaces
 
-The proof shows every other line, request and exit code equal. These differ on purpose, each with a scenario in the proof:
+The proof shows every other line, request and exit code equal. These differ on purpose, each with a scenario in the proof (those of `cidq run`, which the proof does not reach, with a test in `cidq/tests`):
 
 | Input | Shell script | `cidq` |
 |---|---|---|
@@ -257,6 +276,8 @@ The proof shows every other line, request and exit code equal. These differ on p
 | `queue-break-glass` stopped by TERM or HUP to its pid alone | the whitelist restored at once, the child left running, exit 143 / 129 | the same: main closes at once and the child keeps running (`term-wrapper`, `hup-wrapper`) |
 | `queue-break-glass` stopped by INT to its pid alone | nothing happens until the child ends, then the close, exit is the child's | the same (`int-wrapper`) |
 | `queue-break-glass` stopped by INT or TERM to its whole group | the child dies too, close at once, killed by the signal (group INT exited 0 in the shell) | the same, except group INT exits 130 after the restore (`int-group`, `term-group`) |
+| the forge drops a workflow dispatch (connection, `5xx`) | the run fails at once | up to three tries, none once the batch commit's run is there |
+| a batch of replayed commits with no merge commit (`Queue-Replayed: true`) | generated files left as they are | regenerated, as after a merge |
 | TERM to the command alone | close at once, exit 143 | the same (`child-term`) |
 | a failed closing request | only curl's error line, no `closed` line, main left open, curl's 22 replaces the command's code | a `main is STILL OPEN \u2026` line naming the previous list as JSON, exit 3 whatever the command did (`stillopen_close_fails_command_7`, `stillopen_close_fails_command_0`) |
 | a failed opening request | closes anyway, ends 22 | closes anyway, ends 1 (`open-refused_exits_1`) |

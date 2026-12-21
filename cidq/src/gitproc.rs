@@ -87,6 +87,11 @@ impl Git {
         }
     }
 
+    /// Whether `rev` names an object here; says nothing either way.
+    pub fn succeeds_quietly(&self, rev: &str) -> bool {
+        self.run_silent(&["rev-parse", "--verify", "-q", rev]) == 0
+    }
+
     /// Whether git succeeds (exit 0): every other answer, an error included, is "no", as in a shell's `if`.
     pub fn succeeds(&self, args: &[&str]) -> bool {
         self.run(args) == 0

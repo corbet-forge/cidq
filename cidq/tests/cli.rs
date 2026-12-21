@@ -1,6 +1,6 @@
 use std::process::{Command, Output};
 
-const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40> | cidq run | cidq waiting | cidq regen [--config <path>] [--list | --check] | cidq qbatch <round> [--dry-classify]";
+const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40> | cidq run | cidq waiting | cidq regen [--config <path>] [--list | --check] | cidq qbatch <round> [--dry-classify | --settle]";
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cidq"))
@@ -141,6 +141,7 @@ fn qbatch_usage_and_arity_are_enforced() {
         &["qbatch"][..],
         &["qbatch", "r1", "extra", "extra"][..],
         &["qbatch", "--dry-classify"][..],
+        &["qbatch", "--settle"][..],
         &["qbatch", "r1", "--bogus"][..],
     ] {
         let out = run(args);

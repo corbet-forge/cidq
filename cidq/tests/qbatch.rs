@@ -99,6 +99,35 @@ fn same_lines_keeps_sorted_plus_minus_drops_headers() {
     );
 }
 
+/// A removed `-- comment` reads `--- comment` and an added `++x` reads `+++x`: inside a
+/// hunk they are changed lines like any other, not file headers.
+#[test]
+fn same_lines_counts_lines_that_look_like_headers_inside_a_hunk() {
+    let diff = "\
+diff --git a/q.sql b/q.sql
+--- a/q.sql
++++ b/q.sql
+@@ -1,3 +1,3 @@
+ select 1;
+--- the old remark
++++counter;
+ select 2;
+@@ -9 +9 @@
+-a
++b
+diff --git a/r b/r
+--- a/r
++++ b/r
+@@ -0,0 +1 @@
++new
+\\ No newline at end of file
+";
+    assert_eq!(
+        same_lines(diff),
+        vec!["+++counter;", "+b", "+new", "--- the old remark", "-a"]
+    );
+}
+
 #[test]
 fn same_lines_is_order_independent_across_hunks() {
     let a = "--- a/f\n+++ b/f\n-one\n+two\n--- a/g\n+++ b/g\n-three\n+four\n";
@@ -156,25 +185,24 @@ fn config_defaults_and_env_overrides() {
     let get = |name: &str| -> Option<String> {
         match name {
             "QUEUE_QBATCH_CHAINS" => Some("/some/chains".into()),
+            "QUEUE_REPO" => Some("lab/app".into()),
             _ => None,
         }
     };
     let c = Config::from_env(&get).unwrap();
     assert_eq!(c.chains_dir, Path::new("/some/chains"));
-    assert_eq!(c.source_dir_name, "infra-corbet-ch");
+    assert_eq!(c.repo, "lab/app");
+    assert_eq!(c.source_dir_name, "app", "the repository's own name");
     assert_eq!(c.group, 6);
-    assert_eq!(
-        c.hot_suffixes,
-        vec![
-            "release-permit.toml".to_owned(),
-            "forge-state.json".to_owned()
-        ]
-    );
+    assert!(c.hot_suffixes.is_empty(), "no list file is built in");
     assert!(c.sign);
+    assert!(c.check_cmd.is_empty() && c.push_cmd.is_empty());
 
     let get = |name: &str| -> Option<String> {
         match name {
             "QUEUE_QBATCH_CHAINS" => Some("/some/chains".into()),
+            "QUEUE_QBATCH_REPO" => Some("lab/other".into()),
+            "QUEUE_REPO" => Some("lab/app".into()),
             "QUEUE_QBATCH_SOURCE_DIR" => Some("src".into()),
             "QUEUE_QBATCH_GROUP" => Some("2".into()),
             "QUEUE_QBATCH_HOT" => Some("custom.toml other.json".into()),
@@ -183,6 +211,7 @@ fn config_defaults_and_env_overrides() {
         }
     };
     let c = Config::from_env(&get).unwrap();
+    assert_eq!(c.repo, "lab/other");
     assert_eq!(c.source_dir_name, "src");
     assert_eq!(c.group, 2);
     assert_eq!(
@@ -191,9 +220,22 @@ fn config_defaults_and_env_overrides() {
     );
     assert!(!c.sign);
 
-    // The chains directory is required.
+    // The chains directory and the repository are required.
     let get = |_name: &str| None;
     assert_eq!(Config::from_env(&get).unwrap_err(), "QUEUE_QBATCH_CHAINS");
+    let get = |name: &str| (name == "QUEUE_QBATCH_CHAINS").then(|| "/c".to_owned());
+    assert_eq!(Config::from_env(&get).unwrap_err(), "QUEUE_REPO");
+}
+
+/// The environment of the loading tests.
+fn loading(chains: &Path) -> Config {
+    Config::from_env(&|name: &str| match name {
+        "QUEUE_QBATCH_CHAINS" => Some(chains.to_string_lossy().into_owned()),
+        "QUEUE_REPO" => Some("lab/app".to_owned()),
+        "QUEUE_QBATCH_HOT" => Some("release-permit.toml".to_owned()),
+        _ => None,
+    })
+    .unwrap()
 }
 
 // ---------- load_candidates (real git processes) ----------
@@ -206,7 +248,7 @@ fn make_chain(
     changes: &[(&str, &str)],
     with_base: bool,
 ) -> (String, String) {
-    let src = chains.join(name).join("infra-corbet-ch");
+    let src = chains.join(name).join("app");
     fs::create_dir_all(&src).unwrap();
     git(&src, &["init", "-q", "-b", "main"]);
     write(
@@ -241,10 +283,7 @@ fn load_candidates_returns_the_unsent_parseable_chains_classified() {
     let (base_mixed, tip_mixed) = make_chain(
         &chains,
         "chain-mixed",
-        &[
-            (hot, "permit = 2\n"),
-            ("hosts/x.nix", "x = 2;\nipmi = true;\n"),
-        ],
+        &[(hot, "permit = 2\n"), ("hosts/x.nix", "x = 2;\n")],
         true,
     );
     let (base_other, tip_other) =
@@ -272,11 +311,7 @@ fn load_candidates_returns_the_unsent_parseable_chains_classified() {
     );
     write(&chains.join("SUMMARY.tsv"), &summary);
 
-    let cfg = Config::from_env(&|name: &str| match name {
-        "QUEUE_QBATCH_CHAINS" => Some(chains.to_string_lossy().into_owned()),
-        _ => None,
-    })
-    .unwrap();
+    let cfg = loading(&chains);
     let sent: HashSet<String> = ["chain-sent".to_owned()].into_iter().collect();
     let skip: HashSet<String> = ["chain-skip".to_owned()].into_iter().collect();
     let candidates = load_candidates(&cfg, &sent, &skip);
@@ -290,10 +325,9 @@ fn load_candidates_returns_the_unsent_parseable_chains_classified() {
     assert_eq!(c.tip, tip_hot);
     assert_eq!(c.reviewer, "alice");
     assert_eq!(c.base, base_hot);
-    assert_eq!(c.source_dir, chains.join("chain-hot/infra-corbet-ch"));
+    assert_eq!(c.source_dir, chains.join("chain-hot/app"));
     assert_eq!(c.files, vec!["configs/forge/release-permit.toml"]);
     assert_eq!(c.kind, Kind::H);
-    assert!(!c.ipmi);
 
     let c = by_name("chain-mixed");
     assert_eq!(c.tip, tip_mixed);
@@ -304,7 +338,6 @@ fn load_candidates_returns_the_unsent_parseable_chains_classified() {
         vec!["configs/forge/release-permit.toml", "hosts/x.nix"]
     );
     assert_eq!(c.kind, Kind::M);
-    assert!(c.ipmi, "the mixed tip carries an ipmi line");
 
     let c = by_name("chain-other");
     assert_eq!(c.tip, tip_other);
@@ -312,7 +345,6 @@ fn load_candidates_returns_the_unsent_parseable_chains_classified() {
     assert_eq!(c.base, base_other);
     assert_eq!(c.files, vec!["hosts/y.nix"]);
     assert_eq!(c.kind, Kind::G);
-    assert!(!c.ipmi);
 
     // The fingerprint of each candidate is exactly same_lines of the real git diff.
     for c in &candidates {
@@ -331,7 +363,7 @@ fn load_candidates_deduplicates_by_name_last_ready_wins_and_sorts() {
     let (_ba, tip_alpha) = make_chain(&chains, "chain-alpha", &[("hosts/x.nix", "x = 8;\n")], true);
     let (_bd, tip_dup1) = make_chain(&chains, "chain-dup", &[("hosts/x.nix", "x = 7;\n")], true);
     // A second tip for the same chain, committed on top of the first in its source checkout.
-    let dup_src = chains.join("chain-dup/infra-corbet-ch");
+    let dup_src = chains.join("chain-dup/app");
     write(&dup_src.join("hosts/y.nix"), "y = 7;\n");
     git(&dup_src, &["add", "-A"]);
     git(&dup_src, &["commit", "-q", "-m", "tip2"]);
@@ -346,11 +378,7 @@ fn load_candidates_deduplicates_by_name_last_ready_wins_and_sorts() {
     );
     write(&chains.join("SUMMARY.tsv"), &summary);
 
-    let cfg = Config::from_env(&|name: &str| match name {
-        "QUEUE_QBATCH_CHAINS" => Some(chains.to_string_lossy().into_owned()),
-        _ => None,
-    })
-    .unwrap();
+    let cfg = loading(&chains);
     let candidates = load_candidates(&cfg, &HashSet::new(), &HashSet::new());
     let names: Vec<&str> = candidates.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, vec!["chain-alpha", "chain-dup", "chain-zeta"]);
@@ -364,7 +392,7 @@ fn load_candidates_without_a_summary_reads_no_chains() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config {
         chains_dir: dir.path().to_owned(),
-        source_dir_name: "infra-corbet-ch".to_owned(),
+        source_dir_name: "app".to_owned(),
         group: 6,
         hot_suffixes: vec!["release-permit.toml".to_owned()],
         sign: true,
