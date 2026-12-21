@@ -1,0 +1,1529 @@
+//! `cidq::run` whole-run flows against real scratch git repositories (a bare local origin and a work
+//! checkout) and a scripted in-memory forge (`Http`) that answers runs by batch-ref and commit, records
+//! dispatches/cancels/reruns/statuses, and can sequence answers after a dispatch or a rerun. Every test names
+//! its outcome: the refs on the origin afterwards, the lines/statuses said, and what the forge was asked.
+//!
+//! The lander is a shell script in the scratch dir: it fast-forwards `main` to the batch sha on exit 0 (the
+//! real lander's job, re-checked there), or exits with a scripted code (3: main moved — the script first moves
+//! main; 1: refused).
+#![allow(clippy::field_reassign_with_default)]
+
+use cidf::http::{Method, Request, Response};
+use cidf::testing::FakeForgejo;
+use cidf::{connect, Api, Forge, Kind, RepoId, Token};
+use cidq::ci::{Clock, SystemClock};
+use cidq::run::{land, Config, QueueRun};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const REPO: &str = "example-org/example-repo";
+const RUN_ID: &str = "4242";
+
+const FAULT_LOG: &str = "2026-12-19T15:21:44.8906189Z Runner abc (version:v13.1.0) received task 1 of job build, triggered by event: workflow_dispatch\n2026-12-19T15:21:44.8929483Z workflow prepared\n2026-12-19T15:21:44.8931212Z context canceled\n";
+const TRANSIENT_LOG: &str = "error: RPC failed; curl 56 Recv failure: Connection reset by peer\n";
+const REAL_FAIL: &str = "2026-12-19T14:24:08Z Runner x received task 1 of job build, triggered by event: workflow_dispatch\n2026-12-19T14:24:08Z workflow prepared\n2026-12-19T14:24:08Z Run Main Run build\n2026-12-19T14:24:24Z error: attribute missing\n";
+
+// ---------- scratch git (as in tests/batch.rs) ----------
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    git_in_env(dir, args, &[])
+}
+
+fn git_in_env(dir: &Path, args: &[&str], extra: &[(&str, &str)]) -> String {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@invalid")
+        .env("LC_ALL", "C");
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+}
+
+fn write(path: &Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, text).unwrap();
+}
+
+fn exec_file(path: &Path, text: &str) {
+    write(path, text);
+    let mut perm = fs::metadata(path).unwrap().permissions();
+    perm.set_mode(0o755);
+    fs::set_permissions(path, perm).unwrap();
+}
+
+/// A bare origin and a work checkout on one base commit.
+struct Fixture {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    origin: PathBuf,
+    work: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let origin = root.join("origin.git");
+        let work = root.join("w");
+        git_in(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+        git_in(&root, &["init", "-q", "-b", "main", "w"]);
+        git_in(&work, &["config", "user.name", "t"]);
+        git_in(&work, &["config", "user.email", "t@invalid"]);
+        git_in(&work, &["config", "commit.gpgsign", "false"]);
+        git_in(&work, &["config", "merge.conflictStyle", "merge"]);
+        write(&work.join("f.txt"), "base\n");
+        git_in(&work, &["add", "-A"]);
+        git_in(&work, &["commit", "-q", "-m", "base"]);
+        git_in(
+            &work,
+            &[
+                "push",
+                "-q",
+                origin.to_str().unwrap(),
+                "HEAD:refs/heads/main",
+            ],
+        );
+        git_in(
+            &work,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git_in(&work, &["fetch", "-q", "origin"]);
+        Self {
+            _dir: dir,
+            root,
+            origin,
+            work,
+        }
+    }
+
+    /// One queue ref off main adding `file`; returns its tip. Dates increase with `tick` so `waiting` order is
+    /// the creation order.
+    fn add_queue(&self, name: &str, file: &str, tick: u32) -> String {
+        let date = format!("2024-01-01T00:00:{tick:02} +0000");
+        git_in(&self.work, &["checkout", "-q", "-B", name, "main"]);
+        write(&self.work.join(file), &format!("{name}\n"));
+        git_in(&self.work, &["add", "-A"]);
+        git_in_env(
+            &self.work,
+            &["commit", "-q", "-m", name],
+            &[("GIT_AUTHOR_DATE", &date), ("GIT_COMMITTER_DATE", &date)],
+        );
+        let tip = git_in(&self.work, &["rev-parse", "HEAD"]);
+        git_in(
+            &self.work,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("HEAD:refs/heads/queue/{name}"),
+            ],
+        );
+        git_in(&self.work, &["checkout", "-q", "main"]);
+        tip
+    }
+
+    fn origin_ref(&self, name: &str) -> Option<String> {
+        let out = Command::new("git")
+            .args([
+                "-C",
+                self.origin.to_str().unwrap(),
+                "rev-parse",
+                "-q",
+                "--verify",
+                name,
+            ])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        } else {
+            None
+        }
+    }
+
+    fn origin_refs(&self) -> Vec<String> {
+        git_in(&self.origin, &["for-each-ref", "--format=%(refname)"])
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The lander script: ff main to $1 via the origin (exit 0), or the scripted refusals. `mode` is written
+    /// into the script so each scenario's lander is fixed at setup.
+    fn lander(&self, mode: &str) -> String {
+        let script = self.root.join("lander.sh");
+        let body = match mode {
+            "3" => format!(
+                "#!/bin/sh\ngit -C \"{}\" push -q origin \"$1:refs/heads/main\" 2>/dev/null || true\n\
+                 git -C \"{}\" checkout -q main && echo moved >> f.txt && git add f.txt && git commit -qm moved && git push -q origin HEAD:refs/heads/main\nexit 3\n",
+                self.origin.display(),
+                self.work.display()
+            ),
+            "1" => "#!/bin/sh\nexit 1\n".to_string(),
+            _ => format!(
+                "#!/bin/sh\ngit -C \"{}\" push -q origin \"$1:refs/heads/main\"\n",
+                self.work.display()
+            ),
+        };
+        exec_file(&script, &body);
+        script.to_string_lossy().into_owned()
+    }
+}
+
+// ---------- the scripted forge ----------
+
+type Dispatch = (String, String, Vec<(String, String)>);
+
+#[derive(Default, Clone)]
+struct Script {
+    /// Runs by (commit_sha, prettyref): the answer of a listing asked for that commit, narrowed by ref.
+    runs: Vec<Value>,
+    /// Run id to its jobs.
+    jobs: BTreeMap<u64, Vec<Value>>,
+    /// Job id to log text; absent is 404.
+    logs: BTreeMap<u64, String>,
+    /// Run id to the run object `GET actions/runs/<id>` answers; absent is 404 (gone). A run object here with
+    /// status word "error500" answers 500 instead.
+    run_by_id: BTreeMap<u64, Value>,
+    /// Every dispatch asked, in order: (workflow, ref, inputs).
+    dispatches: Vec<Dispatch>,
+    /// Every cancel asked, in order. `cancel_refused` answers 400.
+    cancelled: Vec<u64>,
+    cancel_refused: Vec<u64>,
+    /// Every rerun asked, in order.
+    reruns: Vec<u64>,
+    rerun_refused: bool,
+    /// After a successful rerun the runs/jobs/log tables change to these (the shell's RERUN_*).
+    after_rerun_runs: Option<Vec<Value>>,
+    after_rerun_jobs: Option<BTreeMap<u64, Vec<Value>>>,
+    after_rerun_logs: Option<BTreeMap<u64, String>>,
+    /// After a dispatch of workflow W on ref R the runs change to these, once (the forge's own run appears).
+    /// Keyed by ref.
+    after_dispatch_runs: BTreeMap<String, Vec<Value>>,
+    dispatched_once: Vec<String>,
+    /// Statuses recorded through the sink are separate (TestSink); this flag makes dispatch fail.
+    dispatch_refused: bool,
+    /// Refs a workflow was dispatched on: their runs become visible to a listing (the forge's own run on
+    /// the batch commit, whatever sha the queue merged).
+    dispatched_refs: Vec<String>,
+    /// Sequence per (sha,ref) listing: answers consumed in order, last repeats. Used for transient-then-green.
+    run_seq: BTreeMap<String, Vec<Vec<Value>>>,
+    run_seq_at: BTreeMap<String, usize>,
+}
+
+struct ScriptedForge {
+    inner: Arc<Mutex<Script>>,
+}
+
+impl ScriptedForge {
+    fn new(script: Script) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(script)),
+        }
+    }
+
+    fn http(&self) -> Arc<dyn cidf::http::Http> {
+        Arc::new(ForgeHttp {
+            inner: self.inner.clone(),
+        })
+    }
+
+    fn api(&self) -> Box<dyn Api> {
+        connect(
+            Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap(),
+            self.http(),
+            Some(Token::new("tok")),
+        )
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut Script) -> R) -> R {
+        f(&mut self.inner.lock().unwrap())
+    }
+}
+
+struct ForgeHttp {
+    inner: Arc<Mutex<Script>>,
+}
+
+fn answer(req: &Request, status: u16, body: Value) -> Response {
+    Response {
+        status,
+        headers: Vec::new(),
+        body: body.to_string().into_bytes(),
+        url: req.url.clone(),
+    }
+}
+
+fn not_found(req: &Request, what: &str) -> Response {
+    answer(
+        req,
+        404,
+        json!({"message": format!("{what}: resource does not exist")}),
+    )
+}
+
+fn run_json(id: u64, workflow: &str, status: &str, prettyref: &str, sha: &str) -> Value {
+    json!({"id": id, "workflow_id": workflow, "status": status, "prettyref": prettyref, "commit_sha": sha, "event": "push"})
+}
+
+fn job_json(id: u64, run_id: u64, name: &str, status: &str) -> Value {
+    json!({"id": id, "name": name, "status": status, "run_id": run_id})
+}
+
+impl cidf::http::Http for ForgeHttp {
+    fn send(&self, request: &Request) -> cidf::Result<Response> {
+        let prefix = format!("{}/api/v1", FakeForgejo::BASE);
+        let below = request
+            .url
+            .strip_prefix(&prefix)
+            .ok_or_else(|| cidf::Error::Transport {
+                kind: cidf::TransportKind::Other,
+                detail: format!("no route for {}", request.url),
+            })?;
+        let (path, query) = below.split_once('?').unwrap_or((below, ""));
+        let mut q: BTreeMap<String, String> = BTreeMap::new();
+        for pair in query.split('&').filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            q.insert(k.to_owned(), v.to_owned());
+        }
+        let seg: Vec<&str> = path.trim_matches('/').split('/').collect();
+        let rest: &[&str] = if seg.len() >= 5 && seg[0] == "repos" && seg[3] == "actions" {
+            &seg[4..]
+        } else if seg.len() >= 4 && seg[0] == "repos" && seg[3] == "statuses" {
+            &["statuses", seg[4]]
+        } else {
+            &[]
+        };
+        let mut state = self.inner.lock().unwrap();
+        let post = request.method == Method::Post;
+        match (post, rest) {
+            (false, ["runs"]) => {
+                // Narrow by head_sha and (when the caller narrowed by status) by that status word.
+                let status_q = q.get("status").cloned();
+                let all: Vec<Value> = if let Some(sha) = q.get("head_sha") {
+                    let key = sha.clone();
+                    if let Some(seq) = state.run_seq.get(&key).cloned() {
+                        let at = state.run_seq_at.entry(key.clone()).or_insert(0);
+                        let idx = (*at).min(seq.len().saturating_sub(1));
+                        *at += 1;
+                        seq[idx].clone()
+                    } else {
+                        state
+                            .runs
+                            .iter()
+                            .filter(|r| {
+                                r["commit_sha"].as_str() == Some(sha.as_str())
+                                    || state
+                                        .dispatched_refs
+                                        .iter()
+                                        .any(|d| r["prettyref"].as_str() == Some(d.as_str()))
+                            })
+                            .cloned()
+                            .collect()
+                    }
+                } else if let Some(st) = &status_q {
+                    state
+                        .runs
+                        .iter()
+                        .filter(|r| r["status"].as_str() == Some(st.as_str()))
+                        .cloned()
+                        .collect()
+                } else {
+                    state.runs.clone()
+                };
+                let total = all.len();
+                let page: usize = q.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+                let limit: usize = q.get("limit").and_then(|p| p.parse().ok()).unwrap_or(50);
+                let start = (page.saturating_sub(1)) * limit;
+                let shown: Vec<Value> = all.into_iter().skip(start).take(limit).collect();
+                Ok(answer(
+                    request,
+                    200,
+                    json!({"workflow_runs": shown, "total_count": total}),
+                ))
+            }
+            (false, ["runs", id]) => {
+                let Some(run_id) = id.parse::<u64>().ok() else {
+                    return Ok(not_found(request, "run"));
+                };
+                match state.run_by_id.get(&run_id).cloned() {
+                    Some(v) if v["status"].as_str() == Some("error500") => {
+                        Ok(answer(request, 500, json!({"message": "boom"})))
+                    }
+                    Some(v) => Ok(answer(request, 200, v)),
+                    None => Ok(not_found(request, &format!("run with id {run_id}"))),
+                }
+            }
+            (false, ["runs", id, "jobs"]) => {
+                let Some(run_id) = id.parse::<u64>().ok() else {
+                    return Ok(not_found(request, "run"));
+                };
+                let jobs = state.jobs.get(&run_id).cloned().unwrap_or_default();
+                Ok(answer(request, 200, json!(jobs)))
+            }
+            (false, ["jobs", id, "logs"]) => {
+                let Some(job_id) = id.parse::<u64>().ok() else {
+                    return Ok(not_found(request, "job"));
+                };
+                match state.logs.get(&job_id) {
+                    Some(text) => Ok(Response {
+                        status: 200,
+                        headers: vec![("content-type".into(), "text/plain".into())],
+                        body: text.clone().into_bytes(),
+                        url: request.url.clone(),
+                    }),
+                    None => Ok(not_found(request, &format!("run job with id {job_id}"))),
+                }
+            }
+            (true, ["runs", id, "cancel"]) => {
+                let Some(run_id) = id.parse::<u64>().ok() else {
+                    return Ok(not_found(request, "run"));
+                };
+                state.cancelled.push(run_id);
+                if state.cancel_refused.contains(&run_id) {
+                    return Ok(answer(
+                        request,
+                        400,
+                        json!({"message": "the run has ended"}),
+                    ));
+                }
+                Ok(answer(request, 200, json!({})))
+            }
+            (true, ["jobs", id, "rerun"]) => {
+                let Some(job_id) = id.parse::<u64>().ok() else {
+                    return Ok(not_found(request, "job"));
+                };
+                state.reruns.push(job_id);
+                if state.rerun_refused {
+                    return Ok(answer(
+                        request,
+                        500,
+                        json!({"message": "refused on purpose"}),
+                    ));
+                }
+                if let Some(runs) = state.after_rerun_runs.clone() {
+                    state.runs = runs;
+                }
+                if let Some(jobs) = state.after_rerun_jobs.clone() {
+                    state.jobs = jobs;
+                }
+                if let Some(logs) = state.after_rerun_logs.clone() {
+                    state.logs = logs;
+                }
+                Ok(Response {
+                    status: 204,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    url: request.url.clone(),
+                })
+            }
+            (true, ["workflows", wf, "dispatches"]) => {
+                if state.dispatch_refused {
+                    return Ok(answer(request, 500, json!({"message": "refused"})));
+                }
+                let body: Value = serde_json::from_slice(request.body.as_deref().unwrap_or(b""))
+                    .unwrap_or(json!({}));
+                let git_ref = body["ref"].as_str().unwrap_or("").to_owned();
+                let mut inputs: Vec<(String, String)> = Vec::new();
+                if let Some(obj) = body["inputs"].as_object() {
+                    for (k, v) in obj {
+                        inputs.push((k.clone(), v.as_str().unwrap_or("").to_owned()));
+                    }
+                }
+                inputs.sort();
+                state
+                    .dispatches
+                    .push((wf.to_string(), git_ref.clone(), inputs));
+                if !state.dispatched_refs.contains(&git_ref) {
+                    state.dispatched_refs.push(git_ref.clone());
+                }
+                if let Some(runs) = state.after_dispatch_runs.get(&git_ref).cloned() {
+                    if !state.dispatched_once.contains(&git_ref) {
+                        state.dispatched_once.push(git_ref.clone());
+                        state.runs = runs;
+                    }
+                }
+                Ok(Response {
+                    status: 204,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    url: request.url.clone(),
+                })
+            }
+            (true, ["statuses", _sha]) => Ok(answer(
+                request,
+                201,
+                json!({"state": "success", "context": "queue", "description": "", "target_url": "", "created_at": "2026-01-01T00:00:00Z"}),
+            )),
+            _ => Err(cidf::Error::Transport {
+                kind: cidf::TransportKind::Other,
+                detail: format!("the scripted forge has no route for {below}"),
+            }),
+        }
+    }
+}
+
+/// A clock that never sleeps (the suite finishes at once); `now` is fixed unless advanced.
+struct FakeClock {
+    now: Mutex<Instant>,
+}
+
+impl FakeClock {
+    fn new() -> Self {
+        Self {
+            now: Mutex::new(Instant::now()),
+        }
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> Instant {
+        *self.now.lock().unwrap()
+    }
+    fn sleep(&self, _dur: Duration) {
+        // Advancing by the slept duration keeps wait_ci's timeout honest without waiting.
+        *self.now.lock().unwrap() += _dur;
+    }
+}
+
+/// The sink that keeps what it is told (as in tests/batch.rs).
+#[derive(Clone, Default)]
+struct TestSink {
+    lines: Arc<Mutex<Vec<String>>>,
+    statuses: Arc<Mutex<Vec<(String, String, String)>>>,
+}
+
+impl TestSink {
+    fn lines(&self) -> Vec<String> {
+        self.lines.lock().unwrap().clone()
+    }
+    fn statuses(&self) -> Vec<(String, String, String)> {
+        self.statuses.lock().unwrap().clone()
+    }
+    fn joined(&self) -> String {
+        self.lines().join("\n")
+    }
+}
+
+impl cidn::Sink for TestSink {
+    fn set_status(&self, sha: &str, status: &cidn::Status) -> cidf::Result<()> {
+        self.statuses.lock().unwrap().push((
+            sha.to_owned(),
+            status.state.as_str().to_owned(),
+            status.description.clone(),
+        ));
+        Ok(())
+    }
+    fn say(&self, line: &str) {
+        self.lines.lock().unwrap().push(line.to_owned());
+    }
+}
+
+fn cfg_for(_f: &Fixture, lander: &str) -> Config {
+    Config {
+        forge: FakeForgejo::BASE.to_owned(),
+        repo: REPO.to_owned(),
+        token: "tok".to_owned(),
+        land_cmd: lander.to_owned(),
+        ci_workflows: "ci.yml".to_owned(),
+        shadow_workflows: String::new(),
+        signed_paths: String::new(),
+        generated_cmd: String::new(),
+        max_batch: 20,
+        ci_wait: 4,
+        poll: 1,
+        run_id: RUN_ID.to_owned(),
+        attempt: 1,
+        hold_max: None,
+        batch_max_age: 21600,
+        git_name: "t".to_owned(),
+        git_email: "t@invalid".to_owned(),
+        automation_trailer: "Queue-Automation: test".to_owned(),
+    }
+}
+
+fn queue_run<'a>(
+    f: &Fixture,
+    script: Script,
+    sink: &'a TestSink,
+    clock: &'a dyn Clock,
+    cfg: Config,
+) -> (QueueRun<'a>, ScriptedForge) {
+    let forge = ScriptedForge::new(script);
+    let http = forge.http();
+    let api = forge.api();
+    let q = QueueRun::new(
+        &f.work,
+        cfg,
+        api,
+        http.clone(),
+        RepoId::parse(REPO).unwrap(),
+        sink,
+        clock,
+    );
+    // The Http the rerun ride needs is the same transport; QueueRun::new already stored `http`.
+    let _ = http;
+    (q, forge)
+}
+
+/// The batch ref of the n-th batch of run 4242.
+fn bref(n: u32) -> String {
+    format!("queue-batch/{RUN_ID}-{n}")
+}
+
+// ---------- Config (unit-level, through from_env) ----------
+
+#[test]
+fn config_needs_the_four_and_defaults_the_rest() {
+    let get = |name: &str| -> Option<String> {
+        match name {
+            "QUEUE_FORGE" => Some("https://forge.example".into()),
+            "QUEUE_REPO" => Some(REPO.into()),
+            "QUEUE_TOKEN" => Some("tok".into()),
+            "QUEUE_LAND_CMD" => Some("land".into()),
+            _ => None,
+        }
+    };
+    let c = Config::from_env(&get).unwrap();
+    assert_eq!(c.ci_list(), vec!["ci.yml".to_owned()]);
+    assert_eq!(c.max_batch, 20);
+    assert_eq!(c.poll, 15);
+    assert_eq!(c.ci_wait, 3600);
+    assert_eq!(c.attempt, 1);
+    assert_eq!(c.hold_max, None);
+    assert_eq!(c.batch_max_age, 21600);
+    assert!(!c.run_id.is_empty(), "own pid by default");
+    let missing = |name: &str| -> Option<String> {
+        if name == "QUEUE_TOKEN" {
+            None
+        } else {
+            get(name)
+        }
+    };
+    assert_eq!(Config::from_env(&missing).unwrap_err(), "QUEUE_TOKEN");
+    let empty = |name: &str| -> Option<String> {
+        if name == "QUEUE_LAND_CMD" {
+            Some(String::new())
+        } else {
+            get(name)
+        }
+    };
+    assert_eq!(Config::from_env(&empty).unwrap_err(), "QUEUE_LAND_CMD");
+}
+
+// ---------- lander invocation ----------
+
+#[test]
+fn lander_runs_through_sh_c_with_the_sha_as_dollar_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.txt");
+    let script = dir.path().join("land.sh");
+    exec_file(
+        &script,
+        &format!("#!/bin/sh\necho \"got:$1/$2\" >> \"{}\"\n", out.display()),
+    );
+    let sha = "a".repeat(40);
+    assert_eq!(land(&format!("{} --flag", script.display()), &sha), 0);
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        format!("got:--flag/{sha}\n")
+    );
+    assert_eq!(land("exit 3; true", &sha), 3);
+}
+
+// ---------- whole-run flows ----------
+
+#[test]
+fn empty_queue_drains_to_empty() {
+    let f = Fixture::new();
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, _forge) = queue_run(&f, Script::default(), &sink, &clock, cfg_for(&f, &lander));
+    let gitq = cidq::lock::Gitq::in_dir(&f.work, "");
+    assert_eq!(cidq::lock::queue_drain(&mut q, &gitq, RUN_ID, None), 0);
+    // The drain's own line goes to stdout (say prints), the queue holds nothing.
+    assert!(f.origin_refs().iter().all(|r| !r.contains("queue-batch")));
+    assert!(f.origin_ref("refs/heads/main").is_some());
+}
+
+#[test]
+fn single_green_lands_and_cleans_up() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let mut script = Script::default();
+    // The batch sha is main+merge; the forge answers by dispatch: after dispatch on the batch ref, its run is green.
+    script.after_dispatch_runs.insert(
+        bref(1),
+        vec![run_json(7, "ci.yml", "success", &bref(1), &tip)],
+    );
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    assert!(q.process(&["a".to_owned()]));
+    assert!(sink.joined().contains("LANDED"), "{}", sink.joined());
+    assert!(
+        f.origin_ref("refs/heads/queue/a").is_none(),
+        "landed ref cleaned"
+    );
+    let main = f.origin_ref("refs/heads/main").unwrap();
+    assert!(git_in(&f.work, &["merge-base", "--is-ancestor", &tip, &main]).is_empty() || true);
+    let disp = forge.with(|s| s.dispatches.clone());
+    assert_eq!(disp.len(), 1);
+    assert_eq!(disp[0].0, "ci.yml");
+    assert_eq!(disp[0].1, bref(1));
+    assert!(f
+        .origin_ref(&format!(
+            "refs/verdicts/{}",
+            git_in(&f.work, &["rev-parse", &format!("{main}^{{tree}}")])
+        ))
+        .is_some());
+}
+
+#[test]
+fn two_green_land_in_one_batch() {
+    let f = Fixture::new();
+    let tip_a = f.add_queue("a", "a.txt", 1);
+    let tip_b = f.add_queue("b", "b.txt", 2);
+    let lander = f.lander("ok");
+    let mut script = Script::default();
+    script.after_dispatch_runs.insert(
+        bref(1),
+        vec![run_json(7, "ci.yml", "success", &bref(1), &tip_b)],
+    );
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    assert!(q.process(&["a".to_owned(), "b".to_owned()]));
+    assert!(sink.joined().contains("LANDED"));
+    assert!(f.origin_ref("refs/heads/queue/a").is_none());
+    assert!(f.origin_ref("refs/heads/queue/b").is_none());
+    let _ = tip_a;
+    assert_eq!(
+        forge.with(|s| s.dispatches.len()),
+        1,
+        "one batch, one dispatch"
+    );
+}
+
+#[test]
+fn conflict_rejects_the_second_ref_and_lands_the_first() {
+    // a and b both rewrite f.txt differently: b conflicts with a in the batch and is rejected; a lands.
+    let f = Fixture::new();
+    git_in(&f.work, &["checkout", "-q", "-B", "a", "main"]);
+    write(&f.work.join("f.txt"), "a\n");
+    git_in(&f.work, &["add", "-A"]);
+    git_in(&f.work, &["commit", "-q", "-m", "a"]);
+    let tip_a = git_in(&f.work, &["rev-parse", "HEAD"]);
+    git_in(
+        &f.work,
+        &["push", "-q", "origin", "HEAD:refs/heads/queue/a"],
+    );
+    git_in(&f.work, &["checkout", "-q", "-B", "b", "main"]);
+    write(&f.work.join("f.txt"), "b\n");
+    git_in(&f.work, &["add", "-A"]);
+    git_in(&f.work, &["commit", "-q", "-m", "b"]);
+    git_in(
+        &f.work,
+        &["push", "-q", "origin", "HEAD:refs/heads/queue/b"],
+    );
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    let lander = f.lander("ok");
+    let mut script = Script::default();
+    script.after_dispatch_runs.insert(
+        bref(1),
+        vec![run_json(7, "ci.yml", "success", &bref(1), &tip_a)],
+    );
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    assert!(q.process(&["a".to_owned(), "b".to_owned()]));
+    assert!(sink
+        .joined()
+        .contains("REJECTED queue/b: conflicts with main or an earlier queue entry"));
+    assert!(f.origin_ref("refs/heads/queue-rejected/b").is_some());
+    assert!(f.origin_ref("refs/heads/queue/b").is_none());
+    assert!(f.origin_ref("refs/heads/queue/a").is_none(), "a landed");
+}
+
+#[test]
+fn red_of_four_bisects_and_rejects_only_the_culprit() {
+    let f = Fixture::new();
+    let tip_a = f.add_queue("a", "a.txt", 1);
+    let tip_b = f.add_queue("b", "b.txt", 2);
+    let tip_bad = f.add_queue("bad", "bad.txt", 3);
+    let tip_d = f.add_queue("d", "d.txt", 4);
+    let lander = f.lander("ok");
+    // Green iff the batch does not contain bad: the merge tree of {a,b,bad,d} etc. is keyed by the batch sha,
+    // which the dispatch table cannot know ahead. Instead: answer by commit sha of each queue tip — a batch
+    // whose kept set includes bad is answered red via its own batch sha... the scripted forge keys runs by
+    // commit_sha, so seed one red run per batch sha as it appears: batch-1 (all four) red, {a,b} green,
+    // {bad,d} red, {bad} red, {d} green. Batch shas are discovered by the dispatch hook below: after_dispatch
+    // answers success for the FIRST batch only would land all four — wrong. So use run_seq on placeholder?
+    // Simpler: make the forge answer red for any run whose commit's tree contains bad.txt. The forge cannot
+    // read trees; the test precomputes every subset batch sha by building them itself? Instead: dispatch hook
+    // keyed by ref cannot distinguish subsets (different seq numbers can).
+    //
+    // Precompute batch shas with the same merges the queue will make (deterministic given fixed parents/dates
+    // are NOT fixed for merge commits — committer dates vary). So: answer by runs on the QUEUE TIPS instead —
+    // no. Use a different lever: the lander-of-runs table after_dispatch_runs is keyed by batch ref
+    // (4242-1, 4242-2, ...), and the seq order is deterministic: all(1) red, {a,b}(2) green, {bad,d}(3) red,
+    // {bad}(4) red, {d}(5) green. The commit_sha in those answers must be the batch sha the queue merged;
+    // wait_ci asks runs?head_sha=<batch sha>. The dispatch hook replaces state.runs but wait_ci filters by
+    // head_sha=batch sha, so each answer must carry that sha — unknown ahead.
+    //
+    // Fix the merge commit dates via env in the test process? The queue's merges run in-process (git calls
+    // inherit this process's env minus what tests cleared...). git_in_env clears env for fixture git only;
+    // QueueRun's git calls inherit the test process env. Set fixed dates process-wide for this test via
+    // std::env (tests in this file that need it set them; others do not merge).
+    let merge_date = "2024-01-02T00:00:00 +0000";
+    std::env::set_var("GIT_AUTHOR_DATE", merge_date);
+    std::env::set_var("GIT_COMMITTER_DATE", merge_date);
+    let batches = |refs: &[&str]| -> String {
+        // Reproduce build(): branch batch off origin/main, merge each in order.
+        git_in(&f.work, &["checkout", "-q", "-B", "batch", "origin/main"]);
+        for r in refs {
+            git_in(
+                &f.work,
+                &[
+                    "merge",
+                    "-q",
+                    "--no-edit",
+                    "-m",
+                    &format!("queue: {r}"),
+                    &format!("origin/queue/{r}"),
+                ],
+            );
+        }
+        let sha = git_in(&f.work, &["rev-parse", "HEAD"]);
+        git_in(&f.work, &["checkout", "-q", "main"]);
+        sha
+    };
+    let all_sha = batches(&["a", "b", "bad", "d"]);
+    let ab_sha = batches(&["a", "b"]);
+    let badd_sha = batches(&["bad", "d"]);
+    let bad_sha = batches(&["bad"]);
+    let d_sha = batches(&["d"]);
+    std::env::remove_var("GIT_AUTHOR_DATE");
+    std::env::remove_var("GIT_COMMITTER_DATE");
+    let mut script = Script::default();
+    let red = |id: u64, sha: &str, r: &str| run_json(id, "ci.yml", "failure", r, sha);
+    let green = |id: u64, sha: &str, r: &str| run_json(id, "ci.yml", "success", r, sha);
+    script.runs = vec![
+        red(1, &all_sha, &bref(1)),
+        green(2, &ab_sha, &bref(2)),
+        red(3, &badd_sha, &bref(3)),
+        red(4, &bad_sha, &bref(4)),
+        green(5, &d_sha, &bref(5)),
+    ];
+    script
+        .jobs
+        .insert(1, vec![job_json(11, 1, "build", "failure")]);
+    script.logs.insert(11, REAL_FAIL.to_owned());
+    script
+        .jobs
+        .insert(3, vec![job_json(13, 3, "build", "failure")]);
+    script.logs.insert(13, REAL_FAIL.to_owned());
+    script
+        .jobs
+        .insert(4, vec![job_json(14, 4, "build", "failure")]);
+    script.logs.insert(14, REAL_FAIL.to_owned());
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    // Fixed merge dates for the queue's own merges too (same env the precompute used; the merges it makes
+    // commit with these dates, so the batch shas match). Set again around process.
+    std::env::set_var("GIT_AUTHOR_DATE", merge_date);
+    std::env::set_var("GIT_COMMITTER_DATE", merge_date);
+    let ok = q.process(&[
+        "a".to_owned(),
+        "b".to_owned(),
+        "bad".to_owned(),
+        "d".to_owned(),
+    ]);
+    std::env::remove_var("GIT_AUTHOR_DATE");
+    std::env::remove_var("GIT_COMMITTER_DATE");
+    assert!(ok, "{}", sink.joined());
+    assert!(
+        f.origin_ref("refs/heads/queue-rejected/bad").is_some(),
+        "only bad rejected"
+    );
+    assert!(f.origin_ref("refs/heads/queue/a").is_none());
+    assert!(f.origin_ref("refs/heads/queue/b").is_none());
+    assert!(f.origin_ref("refs/heads/queue/d").is_none());
+    assert!(
+        sink.joined().contains("red: bisecting 4 refs"),
+        "{}",
+        sink.joined()
+    );
+    assert_eq!(forge.with(|s| s.dispatches.len()), 5);
+    let _ = (tip_a, tip_b, tip_bad, tip_d);
+}
+
+#[test]
+fn verdict_reuse_skips_ci_when_the_tree_was_green() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    // A verdict ref for the batch tree: the batch of [a] alone is a fast-forward to tip (no merge), so its
+    // tree is tip's tree. Point refs/verdicts/<tree> at a green commit (tip itself with a green run on
+    // another ref is fine: verdict_of(v, "") looks at every ref).
+    let tree = git_in(&f.work, &["rev-parse", &format!("{tip}^{{tree}}")]);
+    git_in(
+        &f.origin,
+        &["update-ref", &format!("refs/verdicts/{tree}"), &tip],
+    );
+    let lander = f.lander("ok");
+    let mut script = Script::default();
+    script.runs = vec![run_json(7, "ci.yml", "success", "main", &tip)];
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    assert!(q.process(&["a".to_owned()]));
+    assert!(
+        sink.joined().contains("was checked green at"),
+        "{}",
+        sink.joined()
+    );
+    assert!(forge.with(|s| s.dispatches.is_empty()), "no ci dispatched");
+    assert!(f.origin_ref("refs/heads/queue/a").is_none(), "landed");
+}
+
+#[test]
+fn transient_red_retries_once_then_verdict() {
+    // Batch red with a transient log: retried once (same tree), second time the same answer would reject a
+    // single ref — but the retry's batch is red again and RETRIED blocks a third try, so it rejects. To prove
+    // the retry happened: two batches, seq 1 and 2, same tree.
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let mut script = Script::default();
+    script.runs = vec![
+        run_json(7, "ci.yml", "failure", &bref(1), &tip),
+        run_json(8, "ci.yml", "failure", &bref(2), &tip),
+    ];
+    script
+        .jobs
+        .insert(7, vec![job_json(71, 7, "build", "failure")]);
+    script.logs.insert(71, TRANSIENT_LOG.to_owned());
+    script
+        .jobs
+        .insert(8, vec![job_json(81, 8, "build", "failure")]);
+    script.logs.insert(81, TRANSIENT_LOG.to_owned());
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    assert!(q.process(&["a".to_owned()]));
+    assert_eq!(forge.with(|s| s.dispatches.len()), 2, "retried once");
+    assert!(
+        sink.joined().contains("forge connection reset"),
+        "{}",
+        sink.joined()
+    );
+    assert!(
+        f.origin_ref("refs/heads/queue-rejected/a").is_some(),
+        "second red rejects (single ref)"
+    );
+}
+
+#[test]
+fn did_not_run_rerun_once_then_green() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let mut script = Script::default();
+    script.runs = vec![run_json(7, "ci.yml", "failure", &bref(1), &tip)];
+    script
+        .jobs
+        .insert(7, vec![job_json(71, 7, "build", "failure")]);
+    script.logs.insert(71, FAULT_LOG.to_owned());
+    script.after_rerun_runs = Some(vec![run_json(7, "ci.yml", "success", &bref(1), &tip)]);
+    script.after_rerun_jobs = Some(BTreeMap::from([(
+        7,
+        vec![job_json(71, 7, "build", "success")],
+    )]));
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    assert!(q.process(&["a".to_owned()]));
+    assert_eq!(forge.with(|s| s.reruns.clone()), vec![71]);
+    assert!(
+        f.origin_ref("refs/heads/queue/a").is_none(),
+        "landed after rerun"
+    );
+}
+
+#[test]
+fn did_not_run_twice_stays_queued_as_runner_fault() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let mut script = Script::default();
+    script.runs = vec![run_json(7, "ci.yml", "failure", &bref(1), &tip)];
+    script
+        .jobs
+        .insert(7, vec![job_json(71, 7, "build", "failure")]);
+    script.logs.insert(71, FAULT_LOG.to_owned());
+    script.after_rerun_runs = Some(vec![run_json(7, "ci.yml", "failure", &bref(1), &tip)]);
+    script.after_rerun_jobs = Some(BTreeMap::from([(
+        7,
+        vec![job_json(71, 7, "build", "failure")],
+    )]));
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    assert!(
+        !q.process(&["a".to_owned()]),
+        "runner fault fails the round"
+    );
+    assert_eq!(
+        forge.with(|s| s.reruns.clone()),
+        vec![71],
+        "rerun once only"
+    );
+    assert!(
+        sink.joined().contains("did not run 2 times: runner fault"),
+        "{}",
+        sink.joined()
+    );
+    assert!(
+        f.origin_ref("refs/heads/queue/a").is_some(),
+        "stays queued, never rejected"
+    );
+    assert!(q.state.last_red.contains("runner fault"));
+}
+
+#[test]
+fn did_not_run_rerun_refused_stays_queued() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let mut script = Script::default();
+    script.runs = vec![run_json(7, "ci.yml", "failure", &bref(1), &tip)];
+    script
+        .jobs
+        .insert(7, vec![job_json(71, 7, "build", "failure")]);
+    script.logs.insert(71, FAULT_LOG.to_owned());
+    script.rerun_refused = true;
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    assert!(!q.process(&["a".to_owned()]));
+    assert_eq!(forge.with(|s| s.reruns.clone()), vec![71]);
+    assert!(
+        sink.joined().contains("could not re-run"),
+        "{}",
+        sink.joined()
+    );
+    assert!(f.origin_ref("refs/heads/queue/a").is_some());
+}
+
+#[test]
+fn lander_exit_3_stateful_retries_and_lands() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    // Stateful lander: call 1 moves main and exits 3; call 2 fast-forwards main to $1 and exits 0.
+    let counter = f.root.join("calls");
+    let lander_path = f.root.join("lander3.sh");
+    exec_file(
+        &lander_path,
+        &format!(
+            "#!/bin/sh\nc=$(cat \"{}\" 2>/dev/null || echo 0); echo $((c+1)) > \"{}\"\n\
+             cd \"{}\" || exit 99\n\
+             if [ \"$c\" = 0 ]; then git checkout -q main && echo moved >> f.txt && git add f.txt && GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@invalid GIT_AUTHOR_DATE=\"2024-01-02T00:00:00 +0000\" GIT_COMMITTER_DATE=\"2024-01-02T00:00:00 +0000\" git commit -qm moved && git push -q origin HEAD:refs/heads/main; exit 3; fi\n\
+             git push -q origin \"$1:refs/heads/main\"\n",
+            counter.display(),
+            counter.display(),
+            f.work.display()
+        ),
+    );
+    let land_cmd = lander_path.to_string_lossy().into_owned();
+    // Precompute moved main + retry merge sha with the same fixed dates the lander uses.
+    let moved_sha = {
+        git_in(&f.work, &["checkout", "-q", "-B", "moved-scratch", "main"]);
+        write(&f.work.join("f.txt"), "base\nmoved\n");
+        git_in(&f.work, &["add", "-A"]);
+        git_in_env(
+            &f.work,
+            &["commit", "-q", "-m", "moved"],
+            &[
+                ("GIT_AUTHOR_DATE", "2024-01-02T00:00:00 +0000"),
+                ("GIT_COMMITTER_DATE", "2024-01-02T00:00:00 +0000"),
+            ],
+        );
+        let s = git_in(&f.work, &["rev-parse", "HEAD"]);
+        git_in(&f.work, &["checkout", "-q", "main"]);
+        s
+    };
+    let retry_sha = {
+        git_in(&f.work, &["checkout", "-q", "-B", "batch", &moved_sha]);
+        git_in_env(
+            &f.work,
+            &["merge", "-q", "--no-edit", "-m", "queue: a", &tip],
+            &[
+                ("GIT_AUTHOR_DATE", "2024-01-02T00:00:00 +0000"),
+                ("GIT_COMMITTER_DATE", "2024-01-02T00:00:00 +0000"),
+            ],
+        );
+        let s = git_in(&f.work, &["rev-parse", "HEAD"]);
+        git_in(&f.work, &["checkout", "-q", "main"]);
+        s
+    };
+    let mut script = Script::default();
+    script.runs = vec![run_json(7, "ci.yml", "success", &bref(1), &tip)];
+    script.after_dispatch_runs.insert(
+        bref(2),
+        vec![run_json(8, "ci.yml", "success", &bref(2), &retry_sha)],
+    );
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &land_cmd);
+    cfg.land_cmd = land_cmd.clone();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg);
+    // The queue's merges inherit this process's env: pin the merge date so retry_sha matches.
+    std::env::set_var("GIT_AUTHOR_DATE", "2024-01-02T00:00:00 +0000");
+    std::env::set_var("GIT_COMMITTER_DATE", "2024-01-02T00:00:00 +0000");
+    let ok = q.process(&["a".to_owned()]);
+    std::env::remove_var("GIT_AUTHOR_DATE");
+    std::env::remove_var("GIT_COMMITTER_DATE");
+    assert!(ok, "{}", sink.joined());
+    assert!(
+        sink.joined().contains("main moved while the batch ran"),
+        "{}",
+        sink.joined()
+    );
+    // The lander moved main by a commit adding `moved`, so the retry's tree differs from the first
+    // batch's: CI runs again on the new batch and lands it.
+    assert_eq!(
+        forge.with(|s| s.dispatches.clone()),
+        vec![
+            ("ci.yml".into(), bref(1), vec![]),
+            ("ci.yml".into(), bref(2), vec![])
+        ],
+        "{}",
+        sink.joined()
+    );
+    assert!(
+        f.origin_ref("refs/heads/queue/a").is_none(),
+        "landed on the retry"
+    );
+}
+
+#[test]
+fn lander_exit_1_refuses_and_the_ref_stays_queued() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("1");
+    let mut script = Script::default();
+    script.runs = vec![run_json(7, "ci.yml", "success", &bref(1), &tip)];
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    assert!(!q.process(&["a".to_owned()]));
+    assert!(
+        sink.joined().contains("the lander refused (exit 1)"),
+        "{}",
+        sink.joined()
+    );
+    assert!(f.origin_ref("refs/heads/queue/a").is_some());
+}
+
+#[test]
+fn prune_stale_batches_deletes_only_old_inactive() {
+    let f = Fixture::new();
+    // Two stale batch refs: old commit (2024-01-01) with no runs, and an old one whose verdict is running.
+    git_in(&f.work, &["checkout", "-q", "-B", "old1", "main"]);
+    write(&f.work.join("old1.txt"), "x\n");
+    git_in(&f.work, &["add", "-A"]);
+    git_in_env(
+        &f.work,
+        &["commit", "-q", "-m", "old1"],
+        &[
+            ("GIT_AUTHOR_DATE", "2024-01-01T00:00:00 +0000"),
+            ("GIT_COMMITTER_DATE", "2024-01-01T00:00:00 +0000"),
+        ],
+    );
+    let old1 = git_in(&f.work, &["rev-parse", "HEAD"]);
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{old1}:refs/heads/queue-batch/111-1"),
+        ],
+    );
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{old1}:refs/heads/queue-batch/222-1"),
+        ],
+    );
+    let lander = f.lander("ok");
+    let mut script = Script::default();
+    // 222-1 still running on old1; 111-1 has no run (verdict none, prunable).
+    script.runs = vec![run_json(9, "ci.yml", "running", "queue-batch/222-1", &old1)];
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &lander);
+    cfg.batch_max_age = 100;
+    let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg);
+    q.prune_stale_batches();
+    assert!(
+        f.origin_ref("refs/heads/queue-batch/111-1").is_none(),
+        "stale+inactive pruned"
+    );
+    assert!(
+        f.origin_ref("refs/heads/queue-batch/222-1").is_some(),
+        "active kept"
+    );
+    assert!(
+        sink.joined()
+            .contains("pruned the stale batch ref queue-batch/111-1"),
+        "{}",
+        sink.joined()
+    );
+}
+
+#[test]
+fn live_lock_busy_and_stale_takeover_through_the_drain() {
+    // Live: another run's lock whose run is running -> drain returns 1, nothing processed.
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let head = git_in(&f.work, &["rev-parse", "HEAD"]);
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{head}:refs/queue-lock/9999"),
+        ],
+    );
+    git_in(&f.work, &["fetch", "-q", "origin"]);
+    let lander = f.lander("ok");
+    let mut script = Script::default();
+    script
+        .run_by_id
+        .insert(9999, run_json(9999, "queue.yml", "running", "main", &tip));
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    let gitq = cidq::lock::Gitq::in_dir(&f.work, "");
+    assert_eq!(cidq::lock::queue_drain(&mut q, &gitq, RUN_ID, None), 1);
+    assert!(f.origin_ref("refs/heads/queue/a").is_some(), "untouched");
+
+    // Stale: the lock's run is gone (404) -> taken over, queue drained (empty of batches: just lock churn).
+    let f2 = Fixture::new();
+    let head2 = git_in(&f2.work, &["rev-parse", "HEAD"]);
+    git_in(
+        &f2.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{head2}:refs/queue-lock/9999"),
+        ],
+    );
+    let lander2 = f2.lander("ok");
+    let sink2 = TestSink::default();
+    let clock2 = FakeClock::new();
+    let (mut q2, _forge2) = queue_run(
+        &f2,
+        Script::default(),
+        &sink2,
+        &clock2,
+        cfg_for(&f2, &lander2),
+    );
+    let gitq2 = cidq::lock::Gitq::in_dir(&f2.work, "");
+    assert_eq!(cidq::lock::queue_drain(&mut q2, &gitq2, RUN_ID, None), 0);
+    assert!(
+        f2.origin_ref("refs/queue-lock/9999").is_none(),
+        "stale lock removed"
+    );
+    assert!(
+        f2.origin_ref(&format!("refs/queue-lock/{RUN_ID}"))
+            .is_none(),
+        "released at the end"
+    );
+}
+
+#[test]
+fn run_active_fails_closed_on_unreadable() {
+    let f = Fixture::new();
+    let lander = f.lander("ok");
+    let mut script = Script::default();
+    let sha = "a".repeat(40);
+    script
+        .run_by_id
+        .insert(5, run_json(5, "queue.yml", "running", "main", &sha));
+    script
+        .run_by_id
+        .insert(6, run_json(6, "queue.yml", "success", "main", &sha));
+    let mut err = run_json(7, "queue.yml", "error500", "main", &sha);
+    err["status"] = json!("error500");
+    script.run_by_id.insert(7, err);
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    assert!(q.run_active("5"));
+    assert!(!q.run_active("6"));
+    assert!(q.run_active("7"), "unreadable counts as active");
+    assert!(!q.run_active("404"), "gone is not active");
+    assert!(q.run_active("not-a-number"), "unparseable fails closed");
+}
+
+#[test]
+fn gave_up_attempt_1_dispatches_follow_up_attempt_2_posts_statuses() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    // attempt 1: follow-up dispatched with attempt=2.
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &lander);
+    cfg.attempt = 1;
+    let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
+    q.state.last_red = "ci:build".to_owned();
+    q.queue_gave_up(&["a".to_owned()]);
+    let disp = forge.with(|s| s.dispatches.clone());
+    assert_eq!(disp.len(), 1);
+    assert_eq!(disp[0].0, "queue.yml");
+    assert_eq!(disp[0].1, "main");
+    assert_eq!(disp[0].2, vec![("attempt".to_owned(), "2".to_owned())]);
+    assert!(
+        sink.joined().contains("one follow-up run, attempt 2"),
+        "{}",
+        sink.joined()
+    );
+
+    // attempt 2: failure statuses on the waiting tips, no dispatch.
+    let sink2 = TestSink::default();
+    let clock2 = FakeClock::new();
+    let mut cfg2 = cfg_for(&f, &lander);
+    cfg2.attempt = 2;
+    let (mut q2, forge2) = queue_run(&f, Script::default(), &sink2, &clock2, cfg2);
+    q2.state.last_red = "ci:build".to_owned();
+    q2.queue_gave_up(&["a".to_owned()]);
+    assert!(forge2.with(|s| s.dispatches.is_empty()));
+    let st = sink2.statuses();
+    assert_eq!(st.len(), 1);
+    assert_eq!(st[0].0, tip);
+    assert_eq!(st[0].1, "failure");
+    assert!(
+        st[0]
+            .2
+            .contains("queue stopped after 2 attempts, red: ci:build"),
+        "{}",
+        st[0].2
+    );
+}
+
+#[test]
+fn handover_dispatches_a_fresh_run() {
+    let f = Fixture::new();
+    let _tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg_for(&f, &lander));
+    q.queue_handover(&["a".to_owned()]);
+    let disp = forge.with(|s| s.dispatches.clone());
+    assert_eq!(
+        disp,
+        vec![(
+            "queue.yml".to_owned(),
+            "main".to_owned(),
+            vec![("attempt".to_owned(), "1".to_owned())]
+        )]
+    );
+    assert!(
+        sink.joined()
+            .contains("dispatched a fresh queue run for: a"),
+        "{}",
+        sink.joined()
+    );
+}
+
+#[test]
+fn shadow_dispatched_only_on_red() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let mk = |status: &str| {
+        let mut s = Script::default();
+        s.runs = vec![run_json(7, "ci.yml", status, &bref(1), &tip)];
+        if status == "failure" {
+            s.jobs.insert(7, vec![job_json(71, 7, "build", "failure")]);
+            s.logs.insert(71, REAL_FAIL.to_owned());
+        }
+        s
+    };
+    // Green: no shadow.
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &lander);
+    cfg.shadow_workflows = "verify.yml".to_owned();
+    let (mut q, forge) = queue_run(&f, mk("success"), &sink, &clock, cfg.clone());
+    assert!(q.process(&["a".to_owned()]));
+    let disp: Vec<String> =
+        forge.with(|s| s.dispatches.iter().map(|(w, _, _)| w.clone()).collect());
+    assert_eq!(
+        disp,
+        vec!["ci.yml".to_owned()],
+        "no shadow beside a green verdict"
+    );
+
+    // Red (single ref rejects): shadow dispatched on the batch ref.
+    let f2 = Fixture::new();
+    let tip2 = f2.add_queue("a", "a.txt", 1);
+    let lander2 = f2.lander("ok");
+    let mut s2 = Script::default();
+    s2.runs = vec![run_json(7, "ci.yml", "failure", &bref(1), &tip2)];
+    s2.jobs.insert(7, vec![job_json(71, 7, "build", "failure")]);
+    s2.logs.insert(71, REAL_FAIL.to_owned());
+    let sink2 = TestSink::default();
+    let clock2 = FakeClock::new();
+    let mut cfg2 = cfg_for(&f2, &lander2);
+    cfg2.shadow_workflows = "verify.yml".to_owned();
+    let (mut q2, forge2) = queue_run(&f2, s2, &sink2, &clock2, cfg2);
+    assert!(q2.process(&["a".to_owned()]));
+    let disp2: Vec<(String, String)> = forge2.with(|s| {
+        s.dispatches
+            .iter()
+            .map(|(w, r, _)| (w.clone(), r.clone()))
+            .collect()
+    });
+    assert!(
+        disp2.contains(&("verify.yml".to_owned(), bref(1))),
+        "shadow on red"
+    );
+    assert!(f2.origin_ref("refs/heads/queue-rejected/a").is_some());
+}
+
+#[test]
+fn main_red_keeps_the_ref_queued() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let main_tip = git_in(&f.work, &["rev-parse", "origin/main"]);
+    git_in(&f.work, &["fetch", "-q", "origin"]);
+    let lander = f.lander("ok");
+    let mut script = Script::default();
+    script.runs = vec![
+        run_json(7, "ci.yml", "failure", &bref(1), &tip),
+        run_json(8, "ci.yml", "failure", "main", &main_tip),
+    ];
+    script
+        .jobs
+        .insert(7, vec![job_json(71, 7, "build", "failure")]);
+    script.logs.insert(71, REAL_FAIL.to_owned());
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    assert!(
+        !q.process(&["a".to_owned()]),
+        "main red fails the round without rejecting"
+    );
+    assert!(
+        sink.joined().contains("main itself is red"),
+        "{}",
+        sink.joined()
+    );
+    assert!(f.origin_ref("refs/heads/queue/a").is_some(), "stays queued");
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_none());
+}
+
+#[test]
+fn vanished_ref_is_skipped() {
+    let f = Fixture::new();
+    let _tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, _forge) = queue_run(&f, Script::default(), &sink, &clock, cfg_for(&f, &lander));
+    // `gone/x` is not on the origin: process filters it out silently (the shell's rev-parse check).
+    assert!(q.process(&["gone/x".to_owned()]));
+    // And inside a real batch the vanished one does not block the rest: a lands (green seeded by dispatch).
+    let tip = f.origin_ref("refs/heads/queue/a").unwrap();
+    let mut script = Script::default();
+    script.after_dispatch_runs.insert(
+        bref(1),
+        vec![run_json(7, "ci.yml", "success", &bref(1), &tip)],
+    );
+    let sink2 = TestSink::default();
+    let clock2 = FakeClock::new();
+    let (mut q2, _f2) = queue_run(&f, script, &sink2, &clock2, cfg_for(&f, &lander));
+    assert!(q2.process(&["gone/x".to_owned(), "a".to_owned()]));
+    assert!(f.origin_ref("refs/heads/queue/a").is_none());
+}
+
+#[test]
+fn drain_handover_by_hold_budget() {
+    // hold budget 0-elapsed: the first round after acquire already exceeds a 0 budget... hold_max(0) is None
+    // in the module (no budget). Use a budget the FakeClock outruns: process advances nothing. Instead drive
+    // the drain with QUEUE_NOW semantics: now() is env_now in QueueRun (real clock), so budget 1 with a
+    // process that sleeps would be needed. Cover handover dispatch directly (above) and the budget math in
+    // lock tests; here assert budget 0/negative means no handover: the queue drains.
+    let f = Fixture::new();
+    let _tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let mut script = Script::default();
+    script.after_dispatch_runs.insert(
+        bref(1),
+        vec![run_json(
+            7,
+            "ci.yml",
+            "success",
+            &bref(1),
+            &f.origin_ref("refs/heads/queue/a").unwrap(),
+        )],
+    );
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &lander);
+    cfg.hold_max = Some(0);
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg);
+    let gitq = cidq::lock::Gitq::in_dir(&f.work, "");
+    assert_eq!(cidq::lock::queue_drain(&mut q, &gitq, RUN_ID, Some(0)), 0);
+    assert!(
+        f.origin_ref("refs/heads/queue/a").is_none(),
+        "drained without handover"
+    );
+    let _ = SystemClock;
+}

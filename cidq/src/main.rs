@@ -3,7 +3,7 @@
 use cidq::land;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40> | cidq waiting | cidq regen [--config <path>] [--list | --check]";
+const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40> | cidq run | cidq waiting | cidq regen [--config <path>] [--list | --check]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -13,6 +13,7 @@ fn main() -> ExitCode {
         Some("land-remote") if args.len() <= 2 => {
             land::land_remote(args.get(1).map(String::as_str), &env)
         }
+        Some("run") if args.len() == 1 => cidq::run::run(&env),
         Some("waiting") if args.len() == 1 => {
             let mut stdout = std::io::stdout().lock();
             let mut stderr = std::io::stderr().lock();

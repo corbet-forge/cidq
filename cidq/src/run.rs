@@ -1,0 +1,938 @@
+//! `cidq run`: the top-level orchestration of the push queue (the body of `queue.yml`).
+//!
+//! Port of `tools/queue/queue-run.sh` lines 1-30 and 359-534, wiring [`crate::lock`], [`crate::ci`] and
+//! [`crate::batch`] behind one `cidq run`. The holder loop, batch building, CI polling and every notice line
+//! are the already-built modules'; this module owns only what the shell kept in globals (`RETRIED`, `LAST_RED`,
+//! `CI_RC`, `seq`, `KEPT`) as fields of [`RunState`], the `process`/`isolate_and_process` bisection, the verdict
+//! reuse through `refs/verdicts/<tree>`, the stale-batch prune, and the give-up/handover dispatches.
+//!
+//! Exit codes are the shell's: 0 normally (including a give-up and a hand-over), 1 when the first lock acquire
+//! fails because another run holds the lock ([`crate::lock::queue_drain`]), 1 on a missing required variable.
+//! The lander is `$QUEUE_LAND_CMD`, invoked as `sh -c '<cmd> "$1"' -- <sha>` so an arbitrary command string with
+//! arguments works exactly as the shell's `$QUEUE_LAND_CMD "$sha"`.
+use crate::batch::{Batch, BatchConfig};
+use crate::ci::{self, CiVerdict, Clock, SettleOutcome, SystemClock, WaitOutcome};
+use crate::gitproc::Git;
+use crate::lock::{Gitq, Run as LockRun};
+use crate::verdict;
+use cidf::http::{Client, Redirects, Settings};
+use cidf::{connect, Api, Forge, Kind, NewDispatch, RepoId, RunStatus, Token};
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The name this program says its own refusals with (the shell `${...:?}` messages name the script; the queue log
+/// prefix of the notices is `queue: ` for every line a notice renders).
+pub const RUN_PREFIX: &str = "queue-run";
+
+fn num(get: &dyn Fn(&str) -> Option<String>, name: &str, default: i64) -> i64 {
+    get(name)
+        .and_then(|v| {
+            let t = v.trim();
+            if t.is_empty() {
+                None
+            } else {
+                t.parse::<i64>().ok()
+            }
+        })
+        .unwrap_or(default)
+}
+
+fn nonempty(get: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+    get(name).filter(|v| !v.is_empty())
+}
+
+/// The environment of `cidq run` (`queue-run.sh:1-30`), read through `get`.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub forge: String,
+    pub repo: String,
+    pub token: String,
+    pub land_cmd: String,
+    pub ci_workflows: String,
+    pub shadow_workflows: String,
+    pub signed_paths: String,
+    pub generated_cmd: String,
+    pub max_batch: usize,
+    pub ci_wait: u64,
+    pub poll: u64,
+    pub run_id: String,
+    pub attempt: u32,
+    pub hold_max: Option<i64>,
+    pub batch_max_age: i64,
+    pub git_name: String,
+    pub git_email: String,
+    pub automation_trailer: String,
+}
+
+impl Config {
+    /// Read the environment through `get`. The first required variable that is unset or empty is the error (its
+    /// name), as the shell's `: "${QUEUE_FORGE:?}" ...` does. Optional variables take the shell's exact defaults;
+    /// an unparseable numeric falls back to the default, as the shell's arithmetic would fail the run there is no
+    /// test for and the queue must not guess a budget from garbage.
+    pub fn from_env(get: &dyn Fn(&str) -> Option<String>) -> Result<Self, &'static str> {
+        let need = |name: &'static str| nonempty(get, name).ok_or(name);
+        let forge = need("QUEUE_FORGE")?;
+        let repo = need("QUEUE_REPO")?;
+        let token = need("QUEUE_TOKEN")?;
+        let land_cmd = need("QUEUE_LAND_CMD")?;
+        let ci_workflows =
+            nonempty(get, "QUEUE_CI_WORKFLOWS").unwrap_or_else(|| "ci.yml".to_owned());
+        let shadow_workflows = nonempty(get, "QUEUE_SHADOW_WORKFLOWS").unwrap_or_default();
+        let signed_paths = nonempty(get, "QUEUE_SIGNED_PATHS").unwrap_or_default();
+        let generated_cmd = nonempty(get, "QUEUE_GENERATED_CMD").unwrap_or_default();
+        let max_batch = num(get, "QUEUE_MAX_BATCH", 20).max(0) as usize;
+        let ci_wait = num(get, "QUEUE_CI_WAIT", 3600).max(0) as u64;
+        let poll = num(get, "QUEUE_POLL", 15).max(0) as u64;
+        // Own PID by default, as the shell's `${QUEUE_RUN_ID:-$$}`.
+        let run_id =
+            nonempty(get, "QUEUE_RUN_ID").unwrap_or_else(|| std::process::id().to_string());
+        let attempt = num(get, "QUEUE_ATTEMPT", 1).max(0) as u32;
+        let hold_max = crate::lock::hold_max(get);
+        let batch_max_age = num(get, "QUEUE_BATCH_MAX_AGE", 21600);
+        let git_name = nonempty(get, "QUEUE_GIT_NAME")
+            .unwrap_or_else(|| "Julian Y. Richard Corbet".to_owned());
+        let git_email = nonempty(get, "QUEUE_GIT_EMAIL")
+            .unwrap_or_else(|| "48553615+julian-corbet@users.noreply.github.com".to_owned());
+        let automation_trailer = nonempty(get, "QUEUE_AUTOMATION_TRAILER")
+            .unwrap_or_else(|| crate::batch::DEFAULT_AUTOMATION_TRAILER.to_owned());
+        Ok(Self {
+            forge,
+            repo,
+            token,
+            land_cmd,
+            ci_workflows,
+            shadow_workflows,
+            signed_paths,
+            generated_cmd,
+            max_batch,
+            ci_wait,
+            poll,
+            run_id,
+            attempt,
+            hold_max,
+            batch_max_age,
+            git_name,
+            git_email,
+            automation_trailer,
+        })
+    }
+
+    pub fn ci_list(&self) -> Vec<String> {
+        verdict::workflows(&self.ci_workflows)
+    }
+
+    pub fn shadow_list(&self) -> Vec<String> {
+        verdict::workflows(&self.shadow_workflows)
+    }
+
+    pub fn batch_config(&self) -> BatchConfig {
+        BatchConfig {
+            signed_paths: self.signed_paths.clone(),
+            generated_cmd: self.generated_cmd.clone(),
+            max_batch: self.max_batch,
+            automation_trailer: self.automation_trailer.clone(),
+        }
+    }
+
+    pub fn ci_config(&self) -> ci::CiConfig {
+        ci::CiConfig {
+            workflows: self.ci_list(),
+            ci_wait: Duration::from_secs(self.ci_wait),
+            poll: Duration::from_secs(self.poll),
+            token: Some(Token::new(self.token.clone())),
+        }
+    }
+}
+
+/// The state the shell kept in globals, one field per global.
+#[derive(Debug, Default)]
+pub struct RunState {
+    /// Trees already retried once for a transient red (`RETRIED`).
+    pub retried: HashSet<String>,
+    /// The red jobs of the last red batch (`LAST_RED`); empty until a batch is red (the shell's `:-unknown`
+    /// applies at the give-up line, including after a red batch whose jobs named nothing).
+    pub last_red: String,
+    /// The last `wait_ci` answer, set by `settle_faults` (`CI_RC`).
+    pub ci_rc: i32,
+    /// The batch sequence within this run (`seq`); the batch ref is `queue-batch/<run>-<seq>`.
+    pub seq: u32,
+    /// The refs kept by the last `build` (`KEPT`), in batch order.
+    pub kept: Vec<String>,
+}
+
+impl RunState {
+    pub fn new() -> Self {
+        Self {
+            ci_rc: 1,
+            ..Self::default()
+        }
+    }
+}
+
+/// One whole queue run: the batch builder, the forge client, the transport the rerun write rides on, the sink
+/// notices go to and the clock CI polls by. Built by [`QueueRun::new`]; [`crate::lock::queue_drain`] drives it
+/// through the [`LockRun`] implementation.
+pub struct QueueRun<'a> {
+    pub cfg: Config,
+    pub state: RunState,
+    pub batch: Batch<'a>,
+    pub api: Box<dyn Api>,
+    pub http: Arc<dyn cidf::http::Http>,
+    pub repo: RepoId,
+    pub sink: &'a dyn cidn::Sink,
+    pub clock: &'a dyn Clock,
+    git: Git,
+    gitq: Gitq,
+}
+
+impl<'a> QueueRun<'a> {
+    /// A run in `dir` (the working checkout) with `sink` for notices and `clock` for CI polling. `api`, `http`
+    /// and `repo` are the forge client; in production [`run`] builds them from the environment.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        dir: &Path,
+        cfg: Config,
+        api: Box<dyn Api>,
+        http: Arc<dyn cidf::http::Http>,
+        repo: RepoId,
+        sink: &'a dyn cidn::Sink,
+        clock: &'a dyn Clock,
+    ) -> Self {
+        let batch_cfg = cfg.batch_config();
+        let batch = Batch::in_dir(dir, &cfg.token, sink, batch_cfg);
+        Self {
+            git: Git::in_dir(dir),
+            gitq: Gitq::in_dir(dir, &cfg.token),
+            cfg,
+            state: RunState::new(),
+            batch,
+            api,
+            http,
+            repo,
+            sink,
+            clock,
+        }
+    }
+
+    fn say_notice(&self, notice: &cidn::Notice) {
+        let _ = cidn::announce(self.sink, notice, None);
+    }
+
+    fn say_status(&self, sha: &str, notice: &cidn::Notice) {
+        let _ = cidn::announce(self.sink, notice, Some(sha));
+    }
+
+    fn gitq_run(&self, args: &[&str]) -> i32 {
+        // Gitq's own run is private; the shell's gitq is `git -c http.extraHeader=...` with the same env Batch
+        // uses. Rebuild that here on the plain Git so a push carries the credential exactly once.
+        let mut g = self.git.clone();
+        if !self.cfg.token.is_empty() {
+            g = g
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+                .env(
+                    "GIT_CONFIG_VALUE_0",
+                    &format!("Authorization: token {}", self.cfg.token),
+                );
+        } else {
+            g = g
+                .env("GIT_CONFIG_COUNT", "0")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null");
+        }
+        let _ = &self.gitq;
+        g.run(args)
+    }
+
+    fn gitq_capture(&self, args: &[&str]) -> (i32, String) {
+        let mut g = self.git.clone();
+        if !self.cfg.token.is_empty() {
+            g = g
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+                .env(
+                    "GIT_CONFIG_VALUE_0",
+                    &format!("Authorization: token {}", self.cfg.token),
+                );
+        } else {
+            g = g
+                .env("GIT_CONFIG_COUNT", "0")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null");
+        }
+        let _ = &self.gitq;
+        g.capture(args)
+    }
+
+    fn gitq_quiet(&self, args: &[&str]) -> i32 {
+        let mut g = self.git.clone();
+        if !self.cfg.token.is_empty() {
+            g = g
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+                .env(
+                    "GIT_CONFIG_VALUE_0",
+                    &format!("Authorization: token {}", self.cfg.token),
+                );
+        } else {
+            g = g
+                .env("GIT_CONFIG_COUNT", "0")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null");
+        }
+        let _ = &self.gitq;
+        g.run_quiet(args)
+    }
+
+    fn dispatch(&self, workflow: &str, git_ref: &str, inputs: Vec<(String, String)>) -> bool {
+        self.api
+            .dispatch_workflow(
+                &self.repo,
+                &NewDispatch {
+                    workflow: workflow.to_owned(),
+                    git_ref: git_ref.to_owned(),
+                    inputs,
+                },
+            )
+            .is_ok()
+    }
+
+    /// `run_active`: the Actions run of this id is still `running` or `waiting`. Gone (404, `Ok(None)`) is
+    /// `false`; an unreadable answer is `true` — never take over a lock on a guess.
+    pub fn run_active(&self, run_id: &str) -> bool {
+        match run_id.parse::<u64>() {
+            Ok(id) => match self.api.run(&self.repo, id) {
+                Ok(Some(run)) => matches!(run.status, RunStatus::Running | RunStatus::Waiting),
+                Ok(None) => false,
+                Err(_) => true,
+            },
+            Err(_) => true,
+        }
+    }
+
+    /// The verdict of `sha` on `batch_ref` (`""`: every ref), as the shell's `verdict` words it:
+    /// `success`/`failure`/`running`/`none`. An unreadable listing is `none`.
+    fn verdict_of(&self, sha: &str, batch_ref: &str) -> CiVerdict {
+        let runs = ci::runs_on(&*self.api, &self.repo, sha).unwrap_or_default();
+        let scoped = ci::runs_of(&runs, batch_ref, &self.cfg.ci_list());
+        let owned: Vec<cidf::Run> = scoped.into_iter().cloned().collect();
+        ci::verdict(&owned, &self.cfg.ci_list())
+    }
+
+    /// `prune_stale_batches`: delete `refs/heads/queue-batch/*` whose commit is older than
+    /// `QUEUE_BATCH_MAX_AGE` and whose verdict on the batch ref is not `running`; keep the active ones.
+    pub fn prune_stale_batches(&self) {
+        let now = crate::lock::env_now(&|n| std::env::var(n).ok());
+        let cutoff = now - self.cfg.batch_max_age;
+        let (code, out) = self.git.capture(&[
+            "for-each-ref",
+            "--format=%(refname:short) %(objectname) %(committerdate:unix)",
+            "refs/remotes/origin/queue-batch/",
+        ]);
+        if code != 0 {
+            return;
+        }
+        for line in out.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(short), Some(sha), Some(ts)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let Ok(ts) = ts.parse::<i64>() else { continue };
+            if ts >= cutoff {
+                continue;
+            }
+            // `%(refname:short)` of a remote-tracking ref is `origin/queue-batch/...`; the batch ref drops it.
+            let batch_ref = short.strip_prefix("origin/").unwrap_or(short).to_owned();
+            if self.verdict_of(sha, &batch_ref) == CiVerdict::Running {
+                continue;
+            }
+            let del = format!(":refs/heads/{batch_ref}");
+            if self.gitq_quiet(&["push", "-q", "origin", &del]) == 0 {
+                self.say_notice(&cidn::Notice::PrunedStaleBatch {
+                    batch_ref,
+                    committed: iso_of(ts),
+                });
+            } else {
+                self.say_notice(&cidn::Notice::PruneFailed { batch_ref });
+            }
+        }
+    }
+
+    /// `cancel_orphans` for this run: read the heads after the listing, as the shell does.
+    fn cancel_orphans_now(&self) {
+        let heads = self.heads();
+        for notice in ci::cancel_orphans(&*self.api, &self.repo, heads.as_ref()) {
+            self.say_notice(&notice);
+        }
+    }
+
+    fn heads(&self) -> Option<BTreeMap<String, String>> {
+        let (code, out) = self.gitq_capture(&["ls-remote", "--heads", "origin"]);
+        if code != 0 {
+            return None;
+        }
+        let mut map = BTreeMap::new();
+        for line in out.lines() {
+            let mut p = line.split_whitespace();
+            if let (Some(sha), Some(r)) = (p.next(), p.next()) {
+                if let Some(name) = r.strip_prefix("refs/heads/") {
+                    map.insert(name.to_owned(), sha.to_owned());
+                }
+            }
+        }
+        Some(map)
+    }
+
+    /// `own_red` for one entry: its exact tip's newest gating run outside the batches failed. An unreadable
+    /// listing is no verdict (`false`), as the shell's `jq -e` over nothing is.
+    fn own_red_entry(&mut self, entry: &str) -> bool {
+        let Some(sha) = self.batch.queue_sha(entry) else {
+            return false;
+        };
+        ci::own_red_api(&*self.api, &self.repo, &sha, &self.cfg.ci_list()).unwrap_or(false)
+    }
+
+    /// `queue_gave_up REF...`.
+    pub fn queue_gave_up(&mut self, refs: &[String]) {
+        // The shell's `${LAST_RED:-unknown}`: an unset or empty LAST_RED reads as `unknown`.
+        let red = if self.state.last_red.is_empty() {
+            "unknown".to_owned()
+        } else {
+            self.state.last_red.clone()
+        };
+        if self.cfg.attempt < 2 {
+            let next = self.cfg.attempt + 1;
+            self.say_notice(&cidn::Notice::FollowUpRun {
+                red: red.clone(),
+                attempt: next,
+            });
+            if !self.dispatch(
+                "queue.yml",
+                "main",
+                vec![("attempt".to_owned(), next.to_string())],
+            ) {
+                // `dispatch_workflow` takes text inputs; the shell's payload is attempt as a string too.
+                self.say_notice(&cidn::Notice::FollowUpDispatchFailed);
+            }
+        } else {
+            self.say_notice(&cidn::Notice::FailedTwice { red: red.clone() });
+            let run_num: u64 = self.cfg.run_id.parse().unwrap_or(0);
+            for entry in refs {
+                if let Some(sha) = self.batch.queue_sha(entry) {
+                    self.say_status(
+                        &sha,
+                        &cidn::Notice::GaveUp {
+                            red: red.clone(),
+                            run: run_num,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// `queue_handover REF...`.
+    pub fn queue_handover(&mut self, refs: &[String]) {
+        if self.dispatch(
+            "queue.yml",
+            "main",
+            vec![("attempt".to_owned(), "1".to_owned())],
+        ) {
+            self.say_notice(&cidn::Notice::FreshRunDispatched {
+                entries: refs.to_vec(),
+            });
+            return;
+        }
+        self.say_notice(&cidn::Notice::FreshRunDispatchFailed);
+        let run_num: u64 = self.cfg.run_id.parse().unwrap_or(0);
+        for entry in refs {
+            if let Some(sha) = self.batch.queue_sha(entry) {
+                self.say_status(&sha, &cidn::Notice::HandoverFailed { run: run_num });
+            }
+        }
+    }
+
+    /// `isolate_and_process REF...`: refs known red on their own tip go each alone after the batch.
+    pub fn isolate_and_process(&mut self, refs: &[String]) -> bool {
+        let (batch_refs, alone) = if refs.len() > 1 {
+            let mut batch_refs = Vec::new();
+            let mut alone = Vec::new();
+            for r in refs {
+                if self.own_red_entry(r) {
+                    alone.push(r.clone());
+                } else {
+                    batch_refs.push(r.clone());
+                }
+            }
+            (batch_refs, alone)
+        } else {
+            (refs.to_vec(), Vec::new())
+        };
+        if !alone.is_empty() {
+            self.say_notice(&cidn::Notice::OwnCiRed {
+                entries: alone.clone(),
+            });
+        }
+        let mut ok = true;
+        if !batch_refs.is_empty() && !self.process(&batch_refs) {
+            ok = false;
+        }
+        for r in &alone {
+            if !self.process(std::slice::from_ref(r)) {
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    /// `process REF...`: land these refs, bisecting on red. `true` succeeded (every ref taken or knowingly
+    /// left queued by a verdict the drain must not retry on the same picture — see the shell: return 0 paths
+    /// are success here, return 1 paths failure).
+    pub fn process(&mut self, refs_in: &[String]) -> bool {
+        if refs_in.is_empty() {
+            return true;
+        }
+        let _ = self.batch.fetch();
+        let refs: Vec<String> = refs_in
+            .iter()
+            .filter(|r| self.batch.queue_sha(r).is_some())
+            .cloned()
+            .collect();
+        if refs.is_empty() {
+            return true;
+        }
+        self.cancel_orphans_now();
+        let kept = self.batch.build(&refs);
+        self.state.kept = kept.clone();
+        if kept.is_empty() {
+            return true;
+        }
+        let (code, head_out) = self.git.capture(&["rev-parse", "HEAD"]);
+        let sha = head_out.trim().to_owned();
+        if code != 0 || sha.is_empty() {
+            return false;
+        }
+        let (_, main_out) = self.git.capture(&["rev-parse", "origin/main"]);
+        if sha == main_out.trim() {
+            self.batch.landed_cleanup(&kept);
+            return true;
+        }
+        if self.batch.drop_if_main_holds(&sha, &kept) {
+            return true;
+        }
+        self.state.seq += 1;
+        let batch_ref = format!("queue-batch/{}-{}", self.cfg.run_id, self.state.seq);
+        self.say_notice(&cidn::Notice::BatchMade {
+            batch_ref: batch_ref.clone(),
+            entries: kept.clone(),
+            sha: sha.clone(),
+        });
+        for entry in &kept {
+            if let Some(tip) = self.batch.queue_sha(entry) {
+                self.say_status(
+                    &tip,
+                    &cidn::Notice::InBatch {
+                        batch_ref: batch_ref.clone(),
+                    },
+                );
+            }
+        }
+        let (_, tree_out) = self.git.capture(&["rev-parse", &format!("{sha}^{{tree}}")]);
+        let tree = tree_out.trim().to_owned();
+        let vref = self.verdict_ref(&tree);
+        let push_spec = format!("{sha}:refs/heads/{batch_ref}");
+        let _ = self.gitq_run(&["push", "-q", "origin", &push_spec]);
+
+        let mut outcome = WaitOutcome::Red;
+        let mut runner_fault = false;
+        let mut last_red_saved = String::new();
+        if let Some(v) = &vref {
+            if self.verdict_of(v, "") == CiVerdict::Success {
+                self.say_notice(&cidn::Notice::TreeAlreadyGreen {
+                    tree: tree.clone(),
+                    verdict_ref: v.clone(),
+                });
+                outcome = WaitOutcome::Green;
+            }
+        }
+        if outcome != WaitOutcome::Green {
+            // Dispatch the gating workflows on the batch ref; a refusal deletes the batch ref and fails.
+            for w in self.cfg.ci_list() {
+                let ok = self.dispatch(&w, &batch_ref, Vec::new());
+                if !ok {
+                    self.say_notice(&cidn::Notice::DispatchFailed {
+                        workflow: w.clone(),
+                        batch_ref: batch_ref.clone(),
+                    });
+                    let _ = self.gitq_quiet(&[
+                        "push",
+                        "-q",
+                        "origin",
+                        &format!(":refs/heads/{batch_ref}"),
+                    ]);
+                    return false;
+                }
+            }
+            let ci_cfg = self.cfg.ci_config();
+            let sink: &dyn cidn::Sink = self.sink;
+            let mut say = |n: cidn::Notice| {
+                let _ = cidn::announce(sink, &n, None);
+            };
+            outcome = ci::wait_ci(
+                &*self.api, &self.repo, &sha, &batch_ref, &ci_cfg, self.clock, &mut say,
+            );
+            self.state.ci_rc = outcome.code();
+            if outcome == WaitOutcome::Red {
+                match ci::settle_faults(
+                    &*self.api,
+                    &*self.http,
+                    &self.repo,
+                    &sha,
+                    &batch_ref,
+                    &ci_cfg,
+                    self.clock,
+                    &mut say,
+                ) {
+                    SettleOutcome::RunnerFault { last_red } => {
+                        runner_fault = true;
+                        self.state.last_red = last_red;
+                    }
+                    SettleOutcome::Verdict { rc } => {
+                        outcome = rc;
+                        self.state.ci_rc = rc.code();
+                    }
+                }
+            }
+            if outcome != WaitOutcome::Green && !runner_fault {
+                // `LAST_RED=$(red_jobs ...)`: assigned even when it names nothing (empty), as the shell does.
+                last_red_saved = ci::red_jobs_api(
+                    &*self.api,
+                    &self.repo,
+                    &sha,
+                    &batch_ref,
+                    &self.cfg.ci_list(),
+                );
+                self.state.last_red = last_red_saved.clone();
+            }
+            if outcome == WaitOutcome::Green {
+                let spec = format!("{sha}:refs/verdicts/{tree}");
+                let _ = self.gitq_quiet(&["push", "-q", "origin", &spec]);
+            }
+        }
+
+        if outcome != WaitOutcome::Green && !runner_fault {
+            for w in self.cfg.shadow_list() {
+                if !self.dispatch(&w, &batch_ref, Vec::new()) {
+                    self.say_notice(&cidn::Notice::ShadowDispatchFailed {
+                        workflow: w.clone(),
+                        batch_ref: batch_ref.clone(),
+                    });
+                }
+            }
+        }
+
+        let delete_batch = format!(":refs/heads/{batch_ref}", batch_ref = batch_ref);
+        if outcome == WaitOutcome::Green {
+            let lrc = land(&self.cfg.land_cmd, &sha);
+            let _ = self.gitq_quiet(&["push", "-q", "origin", &delete_batch]);
+            if lrc == 0 {
+                self.say_notice(&cidn::Notice::BatchLanded {
+                    sha: sha.clone(),
+                    entries: kept.clone(),
+                });
+                self.batch.landed_cleanup(&kept);
+                return true;
+            }
+            if lrc == 3 {
+                self.say_notice(&cidn::Notice::MainMoved);
+                return self.process(&kept);
+            }
+            self.say_notice(&cidn::Notice::LanderRefused { exit: lrc });
+            return false;
+        }
+
+        let _ = self.gitq_quiet(&["push", "-q", "origin", &delete_batch]);
+        if runner_fault {
+            return false;
+        }
+        if outcome == WaitOutcome::Timeout {
+            self.say_notice(&cidn::Notice::CiTimedOut {
+                sha: sha.clone(),
+                seconds: self.cfg.ci_wait,
+            });
+            return false;
+        }
+        // Red: main may have taken the same content meanwhile.
+        let _ = self.batch.fetch();
+        if self.batch.drop_if_main_holds(&sha, &kept) {
+            return true;
+        }
+        if !self.state.retried.contains(&tree)
+            && ci::red_transient_api(
+                &*self.api,
+                &self.repo,
+                &sha,
+                &batch_ref,
+                &self.cfg.ci_list(),
+            )
+        {
+            self.state.retried.insert(tree.clone());
+            self.say_notice(&cidn::Notice::TransientRed { sha: sha.clone() });
+            return self.process(&kept);
+        }
+        let (_, main_tip) = self.git.capture(&["rev-parse", "origin/main"]);
+        let main_tip = main_tip.trim().to_owned();
+        if self.verdict_of(&main_tip, "main") == CiVerdict::Failure {
+            let short: String = main_tip.chars().take(7).collect();
+            self.say_notice(&cidn::Notice::MainRed {
+                short,
+                entries: kept.clone(),
+            });
+            return false;
+        }
+        if kept.len() == 1 {
+            let _ = last_red_saved;
+            self.batch.reject(
+                &kept[0],
+                &cidn::Reason::Red {
+                    workflows: self.cfg.ci_workflows.clone(),
+                },
+            );
+            return true;
+        }
+        self.say_notice(&cidn::Notice::Bisecting { count: kept.len() });
+        let half = kept.len() / 2;
+        let first = &kept[..half];
+        let second = &kept[half..];
+        let a = self.process(first);
+        let b = self.process(second);
+        a && b
+    }
+
+    fn verdict_ref(&self, tree: &str) -> Option<String> {
+        if tree.is_empty() {
+            return None;
+        }
+        let spec = format!("refs/verdicts/{tree}");
+        let (code, out) = self.gitq_capture(&["ls-remote", "origin", &spec]);
+        if code != 0 {
+            return None;
+        }
+        let sha = out
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().next())
+            .unwrap_or("")
+            .to_owned();
+        if sha.is_empty() {
+            None
+        } else {
+            Some(sha)
+        }
+    }
+}
+
+impl LockRun for QueueRun<'_> {
+    fn waiting(&mut self) -> Vec<String> {
+        if self.batch.fetch() != 0 {
+            // The shell's process substitution ends on a failing fetch: an empty read.
+            return Vec::new();
+        }
+        self.batch.waiting()
+    }
+
+    fn process(&mut self, refs: &[String]) -> bool {
+        self.isolate_and_process(refs)
+    }
+
+    fn signature(&mut self) -> String {
+        let (_, out) = self.git.capture(&["rev-parse", "origin/main"]);
+        out.trim().to_owned()
+    }
+
+    fn gave_up(&mut self, refs: &[String]) {
+        self.queue_gave_up(refs);
+    }
+
+    fn handover(&mut self, refs: &[String]) {
+        self.queue_handover(refs);
+    }
+
+    fn active(&mut self, run_id: &str) -> bool {
+        self.run_active(run_id)
+    }
+
+    fn now(&mut self) -> i64 {
+        crate::lock::env_now(&|n| std::env::var(n).ok())
+    }
+
+    fn say(&mut self, text: &str) {
+        // The drain's own lines carry no `queue: ` yet (see lock.rs); say them as the shell's `say` does.
+        println!("queue: {text}");
+    }
+}
+
+/// `$QUEUE_LAND_CMD <sha>` through `sh -c '<cmd> "$1"' -- <sha>`, exit code as the shell reports it.
+pub fn land(land_cmd: &str, sha: &str) -> i32 {
+    match Command::new("sh")
+        .args(["-c", &format!("{land_cmd} \"$1\""), "--", sha])
+        .status()
+    {
+        Ok(s) => crate::gitproc::code_of(s),
+        Err(_) => 127,
+    }
+}
+
+/// `date -d "@<ts>" -Is` for the prune line: the commit time in ISO 8601 seconds in the local zone. Without a
+/// zone database this falls back to UTC (`+00:00`), which the shell would also print there.
+fn iso_of(ts: i64) -> String {
+    // Epoch seconds to a civil date (days-from-civil), UTC.
+    let days = ts.div_euclid(86400);
+    let secs = ts.rem_euclid(86400);
+    let (h, mi, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100 + yoe / 10000);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}+00:00")
+}
+
+/// `cidq run`: read the environment, configure the checkout, prune stale batches, then drain. Returns the
+/// shell's exit code: the drain's (1 when another run holds the lock, 0 otherwise), so a busy lock says so on
+/// stdout ([`cidn::Notice::AnotherRunWorking`]) exactly as the shell's last line does.
+pub fn run(get: &dyn Fn(&str) -> Option<String>) -> i32 {
+    let cfg = match Config::from_env(get) {
+        Ok(c) => c,
+        Err(name) => {
+            eprintln!("{}", crate::notice::missing_variable(RUN_PREFIX, name));
+            return 1;
+        }
+    };
+    run_with(cfg, Path::new("."), &SystemClock)
+}
+
+/// [`run`] with an explicit checkout and clock, for the tests. The forge client is built from `cfg` over the
+/// real HTTP client, as `land` builds it.
+pub fn run_with(cfg: Config, dir: &Path, clock: &dyn Clock) -> i32 {
+    let (api, http, repo) = match client_of(&cfg) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("{RUN_PREFIX}: {e}");
+            return 1;
+        }
+    };
+    let sink = cidn::ForgeStatusSink::new(clone_api(&*api, &cfg), repo.clone());
+    let mut queue = QueueRun::new(dir, cfg.clone(), api, http, repo, &sink, clock);
+    configure_checkout(&queue, dir);
+    queue.prune_stale_batches();
+    let gitq = Gitq::in_dir(dir, &cfg.token);
+    let code = crate::lock::queue_drain(&mut queue, &gitq, &cfg.run_id, cfg.hold_max);
+    if code == 1 {
+        queue.say_notice(&cidn::Notice::AnotherRunWorking);
+    }
+    code
+}
+
+/// A second client over the same forge for the status sink. `cidf::Api` is not cloneable; a fresh `connect`
+/// over a fresh HTTP client is the same client.
+fn clone_api(_api: &dyn Api, cfg: &Config) -> Box<dyn Api> {
+    match client_of(cfg) {
+        Ok((api, _, _)) => api,
+        Err(_) => connect(
+            Forge::new(Kind::Forgejo, "http://127.0.0.1:1").expect("a forge"),
+            Arc::new(Client::with(Settings::default())),
+            None,
+        ),
+    }
+}
+
+type ForgeClient = (Box<dyn Api>, Arc<dyn cidf::http::Http>, RepoId);
+
+fn client_of(cfg: &Config) -> Result<ForgeClient, String> {
+    let forge = Forge::new(Kind::Forgejo, &cfg.forge).map_err(|e| e.to_string())?;
+    let repo = RepoId::parse(&cfg.repo).map_err(|e| e.to_string())?;
+    let http: Arc<dyn cidf::http::Http> = Arc::new(Client::with(Settings {
+        user_agent: concat!("cidq/", env!("CARGO_PKG_VERSION")).to_owned(),
+        timeout: Duration::from_secs(60),
+        redirects: Redirects::None,
+        ..Settings::default()
+    }));
+    let api = connect(forge, http.clone(), Some(Token::new(cfg.token.clone())));
+    Ok((api, http, repo))
+}
+
+fn configure_checkout(q: &QueueRun, _dir: &Path) {
+    let g = &q.git;
+    let _ = g.run(&["config", "user.name", &q.cfg.git_name]);
+    let _ = g.run(&["config", "user.email", &q.cfg.git_email]);
+    let _ = g.run(&["config", "commit.gpgsign", "false"]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let m: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |name| m.get(name).cloned()
+    }
+
+    #[test]
+    fn missing_required_names_the_first_variable() {
+        assert_eq!(Config::from_env(&env(&[])).unwrap_err(), "QUEUE_FORGE");
+        assert_eq!(
+            Config::from_env(&env(&[("QUEUE_FORGE", "f")])).unwrap_err(),
+            "QUEUE_REPO"
+        );
+        assert_eq!(
+            Config::from_env(&env(&[
+                ("QUEUE_FORGE", "f"),
+                ("QUEUE_REPO", "o/r"),
+                ("QUEUE_TOKEN", ""),
+            ]))
+            .unwrap_err(),
+            "QUEUE_TOKEN"
+        );
+    }
+
+    #[test]
+    fn defaults_are_the_shells() {
+        let c = Config::from_env(&env(&[
+            ("QUEUE_FORGE", "f"),
+            ("QUEUE_REPO", "o/r"),
+            ("QUEUE_TOKEN", "t"),
+            ("QUEUE_LAND_CMD", "land"),
+        ]))
+        .unwrap();
+        assert_eq!(c.ci_workflows, "ci.yml");
+        assert_eq!(c.max_batch, 20);
+        assert_eq!(c.ci_wait, 3600);
+        assert_eq!(c.poll, 15);
+        assert_eq!(c.attempt, 1);
+        assert_eq!(c.hold_max, None);
+        assert_eq!(c.batch_max_age, 21600);
+        assert_eq!(
+            c.automation_trailer,
+            crate::batch::DEFAULT_AUTOMATION_TRAILER
+        );
+    }
+
+    #[test]
+    fn iso_of_spells_epoch_zero_in_utc() {
+        assert_eq!(iso_of(0), "1970-01-01T00:00:00+00:00");
+        assert_eq!(iso_of(1704067200), "2024-01-01T00:00:00+00:00");
+    }
+}

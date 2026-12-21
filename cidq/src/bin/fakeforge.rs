@@ -27,6 +27,14 @@
 //! | `commits_body` | the raw body for `commits_status` |
 //! | `commit_statuses` | an object from a commit sha to a status code for that commit |
 //! | `commit_bodies` | an object from a commit sha to the raw body for `commit_statuses[sha]` |
+//! | `run_by_id` | an object from a run id to the run object `GET actions/runs/<id>` answers (absent: 404, gone) |
+//! | `run_by_id_status` | when set, `GET actions/runs/<id>` answers this status with `run_by_id_body` |
+//! | `jobs` | an object from a run id to the list of job objects `GET actions/runs/<id>/jobs` answers |
+//! | `job_logs` | an object from a job id to the text `GET actions/jobs/<id>/logs` answers (absent: 404) |
+//! | `dispatch_status` | when set, every workflow dispatch answers this status (default 204) |
+//! | `cancel_status` | when set, every run cancel answers this status (default 200) |
+//! | `rerun_status` | when set, every job rerun answers this status (default 204) |
+//! | `status_post_status` | when set, every commit-status POST answers this status (default 201) |
 //!
 //! A listing honours `page` and `limit` when it is sent: page N holds runs (N-1)*`limit` up to N*`limit`; without
 //! `page` the whole table answers, as a Forgejo 17 does. The single-rule protection endpoints answer from
@@ -88,6 +96,16 @@ fn serve(stream: TcpStream, script: &Value, log: &str) -> std::io::Result<()> {
     writeln!(file, "{stamp}{method} {target}\t{auth}")?;
     // A PATCH to a protection rule logs its body between markers, so a proof can compare it byte for byte.
     if method == "PATCH" && is_protection_path(target) {
+        writeln!(file, "BODY")?;
+        file.write_all(&body)?;
+        if !body.ends_with(b"\n") {
+            writeln!(file)?;
+        }
+        writeln!(file, "END")?;
+    }
+    // A POST that carries a body (a dispatch, a commit status) logs it the same way, so a proof can
+    // compare the payload byte for byte; a bodyless POST (cancel, rerun) gets no markers.
+    if method == "POST" && !body.is_empty() {
         writeln!(file, "BODY")?;
         file.write_all(&body)?;
         if !body.ends_with(b"\n") {
@@ -186,6 +204,97 @@ fn answer(
         && path.contains("/actions/")
     {
         return ("500 Internal Server Error", "queue down".to_owned());
+    }
+    // ---- whole-run endpoints (additive, for the `cidq run` proof) ----
+    // GET actions/runs/<id>: one run by id; absent from the script is gone (404).
+    if method == "GET" {
+        if let Some((id, tail)) = actions_run_tail(path) {
+            if tail.is_empty() {
+                if let Some(status) = script.get("run_by_id_status").and_then(Value::as_u64) {
+                    let body = script
+                        .get("run_by_id_body")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    return (reason(status), body.to_owned());
+                }
+                if let Some(run) = script.get("run_by_id").and_then(|m| m.get(id)) {
+                    return ("200 OK", run.to_string());
+                }
+                return ("404 Not Found", json!({"message": "not found"}).to_string());
+            }
+            if tail == ["jobs"] {
+                if let Some(jobs) = script.get("jobs").and_then(|m| m.get(id)) {
+                    return ("200 OK", jobs.to_string());
+                }
+                return ("200 OK", "[]".to_owned());
+            }
+        }
+        if let Some((job_id, tail)) = actions_job_tail(path) {
+            if tail == "logs" {
+                if let Some(text) = script
+                    .get("job_logs")
+                    .and_then(|m| m.get(job_id))
+                    .and_then(Value::as_str)
+                {
+                    return ("200 OK", text.to_owned());
+                }
+                return ("404 Not Found", json!({"message": "not found"}).to_string());
+            }
+        }
+    }
+    // POST actions/workflows/<wf>/dispatches: start a workflow on a ref.
+    if method == "POST" && path.contains("/actions/workflows/") && path.ends_with("/dispatches") {
+        let status = script
+            .get("dispatch_status")
+            .and_then(Value::as_u64)
+            .unwrap_or(204);
+        let text = if status == 204 {
+            String::new()
+        } else {
+            "boom".to_owned()
+        };
+        return (reason(status), text);
+    }
+    // POST actions/runs/<id>/cancel.
+    if method == "POST" {
+        if let Some((_id, tail)) = actions_run_tail(path) {
+            if tail == ["cancel"] {
+                let status = script
+                    .get("cancel_status")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(200);
+                return (reason(status), "{}".to_owned());
+            }
+        }
+        if let Some((_job_id, tail)) = actions_job_tail(path) {
+            if tail == "rerun" {
+                let status = script
+                    .get("rerun_status")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(204);
+                let text = if status == 204 {
+                    String::new()
+                } else {
+                    "boom".to_owned()
+                };
+                return (reason(status), text);
+            }
+        }
+    }
+    // POST statuses/<sha>: set a commit status. The answer cidf reads needs a state.
+    if method == "POST" && path.contains("/statuses/") {
+        let status = script
+            .get("status_post_status")
+            .and_then(Value::as_u64)
+            .unwrap_or(201);
+        if status != 201 && status != 200 {
+            return (reason(status), "boom".to_owned());
+        }
+        let sha = path.rsplit('/').next().unwrap_or("");
+        return (
+            reason(status),
+            json!({"state": "success", "context": "queue", "description": "", "target_url": "", "created_at": "2026-01-01T00:00:00Z", "sha": sha}).to_string(),
+        );
     }
     if method == "GET" && path.ends_with("/api/v1/user") {
         if let Some(status) = script.get("user_status").and_then(Value::as_u64) {
@@ -315,12 +424,53 @@ fn answer(
 fn reason(status: u64) -> &'static str {
     match status {
         200 => "200 OK",
+        201 => "201 Created",
+        204 => "204 No Content",
         401 => "401 Unauthorized",
         403 => "403 Forbidden",
         404 => "404 Not Found",
+        422 => "422 Unprocessable Entity",
         500 => "500 Internal Server Error",
         502 => "502 Bad Gateway",
         _ => "500 Internal Server Error",
+    }
+}
+
+/// The `<id>` segment of `.../actions/runs/<id>` (and the tail after it), if `path` matches.
+fn actions_run_tail(path: &str) -> Option<(&str, Vec<&str>)> {
+    let seg: Vec<&str> = path.split('/').collect();
+    // "", "api", "v1", "repos", owner, name, "actions", "runs", id, tail...
+    if seg.len() >= 10
+        && seg[0].is_empty()
+        && seg[1] == "api"
+        && seg[2] == "v1"
+        && seg[3] == "repos"
+        && !seg[4].is_empty()
+        && !seg[5].is_empty()
+        && seg[6] == "actions"
+        && seg[7] == "runs"
+        && !seg[8].is_empty()
+    {
+        Some((seg[8], seg[9..].to_vec()))
+    } else {
+        None
+    }
+}
+
+/// The job id of `.../actions/jobs/<id>/logs|rerun`, if `path` matches.
+fn actions_job_tail(path: &str) -> Option<(&str, &str)> {
+    let seg: Vec<&str> = path.split('/').collect();
+    if seg.len() == 10
+        && seg[0].is_empty()
+        && seg[1] == "api"
+        && seg[2] == "v1"
+        && seg[3] == "repos"
+        && seg[7] == "jobs"
+        && (seg[9] == "logs" || seg[9] == "rerun")
+    {
+        Some((seg[8], seg[9]))
+    } else {
+        None
     }
 }
 

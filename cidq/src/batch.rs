@@ -448,7 +448,7 @@ impl<'a> Batch<'a> {
                 let ff = self
                     .git
                     .succeeds(&["merge-base", "--is-ancestor", "HEAD", &target])
-                    && self.git.run_quiet(&["merge", "-q", "--ff-only", &target]) == 0;
+                    && self.git.run_silent(&["merge", "-q", "--ff-only", &target]) == 0;
                 if ff {
                     kept.push(r.clone());
                 } else {
@@ -464,7 +464,7 @@ impl<'a> Batch<'a> {
             let msg = format!("queue: {r}");
             let merged = self
                 .git
-                .run_quiet(&["merge", "-q", "--no-edit", "-m", &msg, &target])
+                .run_silent(&["merge", "-q", "--no-edit", "-m", &msg, &target])
                 == 0;
             if merged || self.resolve_generated(r) {
                 kept.push(r.clone());

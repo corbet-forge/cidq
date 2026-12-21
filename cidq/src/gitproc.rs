@@ -66,6 +66,16 @@ impl Git {
             .unwrap_or(127)
     }
 
+    /// Run git with both streams thrown away (`>/dev/null 2>&1`, as the shell's merges run).
+    pub fn run_silent(&self, args: &[&str]) -> i32 {
+        self.command(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(code_of)
+            .unwrap_or(127)
+    }
+
     /// Run git and capture its standard output; its error goes through. The exit code is the shell's.
     pub fn capture(&self, args: &[&str]) -> (i32, String) {
         match self.command(args).stderr(Stdio::inherit()).output() {
