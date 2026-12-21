@@ -44,6 +44,7 @@ cidqt = { path = "../cidqt" }
 regex = "1"
 rustix = { version = "1.1", features = ["fs", "process"] }
 serde_json = "1"
+toml = "1"
 signal-hook = "0.4.6"
 tempfile = "3"
 

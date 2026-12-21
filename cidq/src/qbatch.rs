@@ -1,6 +1,7 @@
 //! Planning of reviewed chains into queue entries: candidate loading and h/m/g classification,
 //! the pure half of the queue batching of reviewed changes (the stopgap's classification side).
-//! Later slices replay the plan onto the queue and write the sent names; this module only reads.
+//! Slice 02 replays the plan onto the queue and proves the same lines; slice 03 groups and writes.
+//! This module only reads until it replays: replay never advances HEAD on failure.
 //!
 //! Thresholds are data, never literals in logic:
 //!
@@ -13,16 +14,30 @@
 //!   and `forge-state.json`): the shared list files whose presence classifies a chain.
 //! * [`Config::sign`] (`QUEUE_QBATCH_SIGN`, default true unless `0`): whether slice 02 signs the
 //!   entries it builds.
+//! * [`ReplayConfig::repo`] (`QUEUE_QBATCH_REPO`, default `corbet-infra/infra-corbet-ch`): the
+//!   repository named in every verdict line of slice 02.
+//! * [`ReplayConfig::ipmi_trailer`] (`QUEUE_QBATCH_IPMI_TRAILER`, default
+//!   `Srv-Allow-Units: ^ipmi\-metrics\.service$`): the trailer an `ipmi` candidate's tip gains.
 //!
 //! A chain is [`Kind::H`] when every changed file is a shared list file, [`Kind::M`] when some
 //! are, [`Kind::G`] when none are. [`Candidate::lines`] is the same-lines fingerprint of the
 //! chain's diff: every `+`/`-` line but the `+++`/`---` headers, sorted; slice 02 proves the
 //! replay still carries exactly these lines. Names already sent or skipped are excluded, so
 //! anything not pushed is reconsidered next round: nothing waits unowned.
+//!
+//! Slice 02 divergences from the stopgap replay, deliberately: none beyond the injected clock
+//! (`now_label` is the caller's preformatted UTC label, so this module needs no date library).
+//! The stopgap cherry-picks `<base>..<tip>` signed (`-S`) when signing is on, proves the same
+//! added/removed lines before any trailer amendment, parses every hot list file, amends the
+//! gate trailer onto an `ipmi` tip, then checks every replayed commit is good-signed; on any
+//! failure it aborts the cherry-pick and resets hard to the pre-replay HEAD, so a bad chain sheds
+//! one entry at a time and HEAD never advances on failure. [`prepare_union`] follows the stopgap:
+//! `.git/info/attributes` gains `merge=union` for every hot file present in the work checkout, so
+//! shared list files cannot conflict.
 
 use crate::gitproc::Git;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// How much of a chain's diff is shared list files: list-only, mixed, or other files only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,4 +258,271 @@ pub fn load_candidates(
         });
     }
     out
+}
+
+/// The names of slice 02's replay: the repository a verdict names and the trailer an `ipmi`
+/// tip gains. Both are data (`QUEUE_QBATCH_REPO`, `QUEUE_QBATCH_IPMI_TRAILER`), never literals
+/// in the replay logic.
+#[derive(Debug, Clone)]
+pub struct ReplayConfig {
+    /// `QUEUE_QBATCH_REPO` (default `corbet-infra/infra-corbet-ch`): the repository named in
+    /// every verdict line.
+    pub repo: String,
+    /// `QUEUE_QBATCH_IPMI_TRAILER` (default `Srv-Allow-Units: ^ipmi\-metrics\.service$`):
+    /// the trailer amended onto an [`Candidate::ipmi`] candidate's tip.
+    pub ipmi_trailer: String,
+}
+
+impl ReplayConfig {
+    /// Read the environment through `get`, with the defaults above. An empty or unset value
+    /// falls back to the default, as [`Config::from_env`] does for its strings.
+    pub fn from_env(get: &dyn Fn(&str) -> Option<String>) -> Self {
+        let non_empty = |name: &str| get(name).filter(|v| !v.trim().is_empty());
+        Self {
+            repo: non_empty("QUEUE_QBATCH_REPO")
+                .unwrap_or_else(|| "corbet-infra/infra-corbet-ch".to_owned()),
+            ipmi_trailer: non_empty("QUEUE_QBATCH_IPMI_TRAILER")
+                .unwrap_or_else(|| "Srv-Allow-Units: ^ipmi\\-metrics\\.service$".to_owned()),
+        }
+    }
+
+    /// The defaults, without reading any environment.
+    pub fn defaults() -> Self {
+        Self {
+            repo: "corbet-infra/infra-corbet-ch".to_owned(),
+            ipmi_trailer: "Srv-Allow-Units: ^ipmi\\-metrics\\.service$".to_owned(),
+        }
+    }
+}
+
+/// What a successful replay left behind: the replayed commit SHAs, oldest first, and one
+/// verdict line per commit. Slice 03 writes the verdict lines; slice 02 only collects them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replayed {
+    pub commits: Vec<String>,
+    pub verdicts: Vec<String>,
+}
+
+/// Why a replay was refused. In every case the work checkout is back at its pre-replay HEAD
+/// with a clean tree and no cherry-pick left in progress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayError {
+    /// The cherry-pick conflicted with the start ref (or an earlier replay).
+    Conflict,
+    /// The replay succeeded as commits but carries different added/removed lines than the
+    /// reviewed chain — an already-applied hunk reduces the replay to nothing, which lands
+    /// here too: the empty diff is a different fingerprint.
+    LinesChanged,
+    /// A hot list file does not parse after the replay (the named path).
+    ListBroken(String),
+    /// Signing was on but a replayed commit is not good-signed (in a checkout where signing
+    /// cannot run, the cherry-pick itself fails to sign and lands here: no signer, no replay).
+    Unsigned,
+    /// The `ipmi` trailer amendment failed (the tip SHA is only ever amended once, signed).
+    AmendFailed,
+    /// The candidate tip could not be fetched from its source checkout.
+    FetchFailed,
+}
+
+/// Ensure `.git/info/attributes` in the checkout `git` runs in gains `<hot path> merge=union`
+/// for every hot path present in `git ls-files`, written once per replay root. Returns the
+/// exit code of the `ls-files` call (0 when the union file was written, or when there was
+/// nothing to write). A hot path already listed there is not listed twice.
+pub fn prepare_union(git: &Git, hot: &[String]) -> i32 {
+    let (code, listed) = git.capture(&["ls-files"]);
+    if code != 0 {
+        return code;
+    }
+    let present: Vec<&String> = hot
+        .iter()
+        .filter(|h| listed.lines().any(|l| l.trim() == h.as_str()))
+        .collect();
+    if present.is_empty() {
+        return 0;
+    }
+    // `.git/info/attributes` is a file of the work checkout, never of the tree; find the git
+    // dir through git itself so a linked worktree lands in the same place.
+    let (code, git_dir) = git.capture(&["rev-parse", "--absolute-git-dir"]);
+    if code != 0 {
+        return code;
+    }
+    let git_dir = PathBuf::from(git_dir.trim());
+    let info = git_dir.join("info");
+    if std::fs::create_dir_all(&info).is_err() {
+        return 1;
+    }
+    let attributes = info.join("attributes");
+    let existing = std::fs::read_to_string(&attributes).unwrap_or_default();
+    let have: HashSet<String> = existing.lines().map(|l| l.trim().to_owned()).collect();
+    let mut out = existing;
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    for h in &present {
+        let line = format!("{h} merge=union");
+        if !have.contains(line.as_str()) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    match std::fs::write(&attributes, out) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+/// Abort any cherry-pick in progress and reset hard to `before`, so a failed replay leaves
+/// HEAD, the index and the tree exactly as they were. Best effort throughout: the caller
+/// already holds the refusal.
+fn abort_and_reset(git: &Git, before: &str) {
+    let _ = git.run_quiet(&["cherry-pick", "--abort"]);
+    let _ = git.run_quiet(&["reset", "-q", "--hard", before]);
+}
+
+/// Parse every hot file in the work checkout named by `hot`: `.json` with `serde_json`,
+/// `.toml` with `toml`. A file that cannot be read or does not parse is [`ReplayError::ListBroken`]
+/// with its path. Paths are read under the checkout `git` runs in; the caller passes the
+/// checkout directory through `work_dir` (an empty path reads relative to the process cwd,
+/// which is where `Git::here` runs).
+fn check_hot_files(work_dir: &Path, hot: &[String]) -> Result<(), ReplayError> {
+    for path in hot {
+        let full = work_dir.join(path);
+        let text =
+            std::fs::read_to_string(&full).map_err(|_| ReplayError::ListBroken(path.clone()))?;
+        if path.ends_with(".json") {
+            serde_json::from_str::<serde_json::Value>(&text)
+                .map_err(|_| ReplayError::ListBroken(path.clone()))?;
+        } else if path.ends_with(".toml") {
+            text.parse::<toml::Table>()
+                .map_err(|_| ReplayError::ListBroken(path.clone()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Replay one reviewed chain (`<base>..<tip>` of `cand`) onto the current HEAD of the work
+/// checkout `git` runs in, proving the replay carries the same lines, and refusing — abort and
+/// reset to the pre-replay HEAD — anything else.
+///
+/// Sequence, the stopgap's order: fetch the tip, cherry-pick it (`-S` when `cfg.sign`),
+/// prove [`same_lines`] of `before..HEAD` equals `cand.lines` (before any trailer amendment),
+/// parse every hot list file, amend the gate trailer onto an `ipmi` tip, then require every
+/// replayed commit good-signed when signing is on, and finally collect one verdict line per
+/// replayed commit. `now_label` is the caller's preformatted UTC label for those verdicts,
+/// so this module needs no date library. On any failure HEAD is back at the pre-replay SHA,
+/// the tree is clean and no cherry-pick remains in progress; a signing failure shows as
+/// [`ReplayError::Unsigned`] (no signer can mean no signed replay), an empty already-applied
+/// pick as [`ReplayError::LinesChanged`], and any other pick failure as [`ReplayError::Conflict`].
+pub fn replay_one(
+    git: &Git,
+    cand: &Candidate,
+    cfg: &Config,
+    rcfg: &ReplayConfig,
+    now_label: &str,
+) -> Result<Replayed, ReplayError> {
+    // The checkout `git` runs in, for reading the hot files and `.git/info/attributes`
+    // anchoring: `Git` names its directory only to the child process, so the path is recovered
+    // from the checkout itself (`rev-parse --show-toplevel`).
+    let (code, top) = git.capture(&["rev-parse", "--show-toplevel"]);
+    if code != 0 {
+        return Err(ReplayError::FetchFailed);
+    }
+    let work_dir = PathBuf::from(top.trim());
+    let (code, before_out) = git.capture(&["rev-parse", "HEAD"]);
+    if code != 0 || before_out.trim().is_empty() {
+        return Err(ReplayError::FetchFailed);
+    }
+    let before = before_out.trim().to_owned();
+
+    let refuse = |git: &Git, err: ReplayError| -> ReplayError {
+        abort_and_reset(git, &before);
+        err
+    };
+
+    let source = cand.source_dir.to_string_lossy().into_owned();
+    if git.run_quiet(&["fetch", "-q", &source, &cand.tip]) != 0 {
+        return Err(refuse(git, ReplayError::FetchFailed));
+    }
+    let range = format!("{}..{}", cand.base, cand.tip);
+    let mut pick: Vec<&str> = vec!["cherry-pick"];
+    if cfg.sign {
+        pick.push("-S");
+    }
+    pick.push(&range);
+    if git.run(&pick) != 0 {
+        // A signing failure stages the pick (no unmerged paths, something staged); an
+        // already-applied pick stages nothing (the empty diff is a different fingerprint);
+        // anything else that stopped the pick is a conflict.
+        let (c1, staged) = git.capture(&["diff", "--name-only", "--cached"]);
+        let (c2, unmerged) = git.capture(&["diff", "--name-only", "--diff-filter=U"]);
+        let staged = c1 == 0 && !staged.trim().is_empty();
+        let unmerged = c2 == 0 && !unmerged.trim().is_empty();
+        let err = if cfg.sign && staged && !unmerged {
+            ReplayError::Unsigned
+        } else if unmerged || staged {
+            ReplayError::Conflict
+        } else {
+            ReplayError::LinesChanged
+        };
+        return Err(refuse(git, err));
+    }
+
+    // Same-lines proof, before any trailer amendment touches the tip.
+    let span = format!("{before}..HEAD");
+    let (code, diff) = git.capture(&["diff", &span]);
+    if code != 0 {
+        return Err(refuse(git, ReplayError::FetchFailed));
+    }
+    if same_lines(&diff) != cand.lines {
+        return Err(refuse(git, ReplayError::LinesChanged));
+    }
+
+    if let Err(err) = check_hot_files(&work_dir, &cfg.hot_suffixes) {
+        return Err(refuse(git, err));
+    }
+
+    if cand.ipmi {
+        let mut amend: Vec<&str> = vec!["commit", "-q", "--amend"];
+        if cfg.sign {
+            amend.push("-S");
+        }
+        amend.push("--no-edit");
+        amend.push("--trailer");
+        amend.push(&rcfg.ipmi_trailer);
+        if git.run(&amend) != 0 {
+            return Err(refuse(git, ReplayError::AmendFailed));
+        }
+    }
+
+    if cfg.sign {
+        let (code, sigs) = git.capture(&["log", "--format=%G?", &span]);
+        if code != 0 {
+            return Err(refuse(git, ReplayError::FetchFailed));
+        }
+        let marks: Vec<&str> = sigs.lines().filter(|l| !l.is_empty()).collect();
+        if marks.is_empty() || !marks.iter().all(|m| *m == "G") {
+            return Err(refuse(git, ReplayError::Unsigned));
+        }
+    }
+
+    let (code, shas) = git.capture(&["rev-list", "--reverse", &span]);
+    if code != 0 {
+        return Err(refuse(git, ReplayError::FetchFailed));
+    }
+    let commits: Vec<String> = shas
+        .lines()
+        .map(|l| l.trim().to_owned())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let tip8: String = cand.tip.chars().take(8).collect();
+    let verdicts: Vec<String> = commits
+        .iter()
+        .map(|sha| {
+            format!(
+                "LAND {} {} {}-samelines-{} {}",
+                rcfg.repo, sha, cand.reviewer, tip8, now_label
+            )
+        })
+        .collect();
+    Ok(Replayed { commits, verdicts })
 }
