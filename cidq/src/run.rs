@@ -23,6 +23,20 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// How often a workflow dispatch is tried when the forge drops it, and the pause between tries.
+const DISPATCH_TRIES: u32 = 3;
+const DISPATCH_PAUSE: Duration = Duration::from_secs(5);
+
+/// Whether the forge gave no answer to hold against the request: the connection broke, or the
+/// forge failed on its side.
+fn dropped(err: &cidf::Error) -> bool {
+    match err {
+        cidf::Error::Transport { .. } => true,
+        cidf::Error::Status { status, .. } => *status >= 500,
+        _ => false,
+    }
+}
+
 /// The name this program says its own refusals with (the shell `${...:?}` messages name the script; the queue log
 /// prefix of the notices is `queue: ` for every line a notice renders).
 pub const RUN_PREFIX: &str = "queue-run";
@@ -287,17 +301,41 @@ impl<'a> QueueRun<'a> {
         g.run_quiet(args)
     }
 
-    fn dispatch(&self, workflow: &str, git_ref: &str, inputs: Vec<(String, String)>) -> bool {
-        self.api
-            .dispatch_workflow(
-                &self.repo,
-                &NewDispatch {
-                    workflow: workflow.to_owned(),
-                    git_ref: git_ref.to_owned(),
-                    inputs,
-                },
-            )
-            .is_ok()
+    /// Start a workflow. A forge that does not answer (a broken connection, a `5xx`) is asked
+    /// again; when `sha` is given, not before looking whether that commit's run is there all the
+    /// same, so that a lost answer never starts a workflow twice.
+    fn dispatch(
+        &self,
+        workflow: &str,
+        git_ref: &str,
+        inputs: Vec<(String, String)>,
+        sha: Option<&str>,
+    ) -> bool {
+        let request = NewDispatch {
+            workflow: workflow.to_owned(),
+            git_ref: git_ref.to_owned(),
+            inputs,
+        };
+        let started = || {
+            sha.is_some_and(|sha| {
+                let runs = ci::runs_on(&*self.api, &self.repo, sha).unwrap_or_default();
+                !ci::runs_of(&runs, git_ref, std::slice::from_ref(&request.workflow)).is_empty()
+            })
+        };
+        for attempt in 1..=DISPATCH_TRIES {
+            match self.api.dispatch_workflow(&self.repo, &request) {
+                Ok(()) => return true,
+                Err(err) if !dropped(&err) => return false,
+                Err(_) => {}
+            }
+            if attempt < DISPATCH_TRIES {
+                self.clock.sleep(DISPATCH_PAUSE);
+            }
+            if started() {
+                return true;
+            }
+        }
+        false
     }
 
     /// `run_active`: the Actions run of this id is still `running` or `waiting`. Gone (404, `Ok(None)`) is
@@ -414,6 +452,7 @@ impl<'a> QueueRun<'a> {
                 "queue.yml",
                 "main",
                 vec![("attempt".to_owned(), next.to_string())],
+                None,
             ) {
                 // `dispatch_workflow` takes text inputs; the shell's payload is attempt as a string too.
                 self.say_notice(&cidn::Notice::FollowUpDispatchFailed);
@@ -441,6 +480,7 @@ impl<'a> QueueRun<'a> {
             "queue.yml",
             "main",
             vec![("attempt".to_owned(), "1".to_owned())],
+            None,
         ) {
             self.say_notice(&cidn::Notice::FreshRunDispatched {
                 entries: refs.to_vec(),
@@ -562,7 +602,7 @@ impl<'a> QueueRun<'a> {
         if outcome != WaitOutcome::Green {
             // Dispatch the gating workflows on the batch ref; a refusal deletes the batch ref and fails.
             for w in self.cfg.ci_list() {
-                let ok = self.dispatch(&w, &batch_ref, Vec::new());
+                let ok = self.dispatch(&w, &batch_ref, Vec::new(), Some(&sha));
                 if !ok {
                     self.say_notice(&cidn::Notice::DispatchFailed {
                         workflow: w.clone(),
@@ -626,7 +666,7 @@ impl<'a> QueueRun<'a> {
 
         if outcome != WaitOutcome::Green && !runner_fault {
             for w in self.cfg.shadow_list() {
-                if !self.dispatch(&w, &batch_ref, Vec::new()) {
+                if !self.dispatch(&w, &batch_ref, Vec::new(), Some(&sha)) {
                     self.say_notice(&cidn::Notice::ShadowDispatchFailed {
                         workflow: w.clone(),
                         batch_ref: batch_ref.clone(),

@@ -235,6 +235,11 @@ struct Script {
     dispatched_once: Vec<String>,
     /// Statuses recorded through the sink are separate (TestSink); this flag makes dispatch fail.
     dispatch_refused: bool,
+    /// The next dispatches answered `502` without reaching the forge.
+    dispatch_drops: u32,
+    /// The next dispatches the forge takes and then answers `502`: the run is there, the answer
+    /// is lost.
+    dispatch_answers_lost: u32,
     /// Refs a workflow was dispatched on: their runs become visible to a listing (the forge's own run on
     /// the batch commit, whatever sha the queue merged).
     dispatched_refs: Vec<String>,
@@ -453,6 +458,10 @@ impl cidf::http::Http for ForgeHttp {
                 if state.dispatch_refused {
                     return Ok(answer(request, 500, json!({"message": "refused"})));
                 }
+                if state.dispatch_drops > 0 {
+                    state.dispatch_drops -= 1;
+                    return Ok(answer(request, 502, json!({"message": "bad gateway"})));
+                }
                 let body: Value = serde_json::from_slice(request.body.as_deref().unwrap_or(b""))
                     .unwrap_or(json!({}));
                 let git_ref = body["ref"].as_str().unwrap_or("").to_owned();
@@ -474,6 +483,10 @@ impl cidf::http::Http for ForgeHttp {
                         state.dispatched_once.push(git_ref.clone());
                         state.runs = runs;
                     }
+                }
+                if state.dispatch_answers_lost > 0 {
+                    state.dispatch_answers_lost -= 1;
+                    return Ok(answer(request, 502, json!({"message": "bad gateway"})));
                 }
                 Ok(Response {
                     status: 204,
@@ -1379,6 +1392,52 @@ fn handover_dispatches_a_fresh_run() {
         "{}",
         sink.joined()
     );
+}
+
+/// A connection the forge dropped is not a refusal: asked again, the workflow starts once.
+#[test]
+fn a_dropped_dispatch_is_tried_again() {
+    let f = Fixture::new();
+    let _tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let script = Script {
+        dispatch_drops: 2,
+        ..Script::default()
+    };
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    q.queue_handover(&["a".to_owned()]);
+    assert_eq!(forge.with(|s| s.dispatches.len()), 1);
+    assert_eq!(forge.with(|s| s.dispatch_drops), 0);
+    assert!(
+        sink.joined()
+            .contains("dispatched a fresh queue run for: a"),
+        "{}",
+        sink.joined()
+    );
+}
+
+/// The run is there although the answer was lost: it is not started a second time.
+#[test]
+fn a_dispatch_whose_answer_was_lost_is_not_sent_twice() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let mut script = Script {
+        dispatch_answers_lost: 1,
+        ..Script::default()
+    };
+    script.after_dispatch_runs.insert(
+        bref(1),
+        vec![run_json(7, "ci.yml", "success", &bref(1), &tip)],
+    );
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    assert!(q.process(&["a".to_owned()]), "{}", sink.joined());
+    assert_eq!(forge.with(|s| s.dispatches.len()), 1);
+    assert!(f.origin_ref("refs/heads/queue/a").is_none(), "landed");
 }
 
 #[test]
