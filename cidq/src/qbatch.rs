@@ -1182,6 +1182,29 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
     };
     let git = Git::in_dir(&cfg.work_dir);
 
+    // A chain which conflicts with an entry still queued would only be refused again.
+    let held = match ledger::still_held(&git, &cfg.state_dir, &retries) {
+        Ok(held) => held,
+        Err(why) => {
+            eprintln!("queue-qbatch: {why}");
+            return 1;
+        }
+    };
+    let mut candidates = candidates;
+    candidates.retain(|c| {
+        let blocker = held.iter().find(|h| {
+            h.name == c.name && h.tip == c.tip && h.files.iter().any(|f| c.files.contains(f))
+        });
+        if let Some(h) = blocker {
+            left(
+                &c.name,
+                &format!("held: waits until {} landed or left", h.entry),
+            );
+            say(&format!("held {}: conflicts with {}", c.name, h.entry));
+        }
+        blocker.is_none()
+    });
+
     let by_name: HashMap<&str, &Candidate> =
         candidates.iter().map(|c| (c.name.as_str(), c)).collect();
     let alone: HashSet<String> = candidates

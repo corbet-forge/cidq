@@ -10,6 +10,9 @@
 //!   ([`crate::batch::reason_word`]).
 //!   A tip with weight 1 goes alone in the next round; with weight 2 it is set aside until
 //!   it has a new tip.
+//! * `held` — `name<TAB>chain tip<TAB>queue ref<TAB>tip<TAB>files…`: the chain's entry was
+//!   refused for no fault of its own and conflicts with that queued entry; the chain waits
+//!   until it landed or left.
 //! * `settled` — the rounds whose verdicts are taken in.
 //!
 //! [`settle`] reads the forge: an entry is landed when its tip is on the main branch,
@@ -171,7 +174,8 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
     let refused = format!("refs/heads/queue-rejected/{}/*", cfg.lane);
     let reasons = format!("{REASONS}/*");
     if retry(&cfg.retry, || {
-        let (code, out) = git.capture(&["ls-remote", "origin", &queued, &refused, &reasons]);
+        let (code, out) =
+            git.capture(&["ls-remote", "origin", &queued, QUEUED, &refused, &reasons]);
         listing = out;
         code
     }) != 0
@@ -247,6 +251,13 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
             spared.push((row, why));
         }
     }
+    // A spared entry which conflicts with one still queued would only be refused again: its
+    // chains wait for that one. Asked before anything is written, like the reasons.
+    let held = if spared.is_empty() {
+        String::new()
+    } else {
+        blocked_by(&git, cfg, &refs, &spared, &read(&state.join("members")))?
+    };
     // Settling a round again after a half-written one must not count its failures twice.
     let origin = format!("settle:{round}");
     let fails: String = read(&state.join("fails"))
@@ -268,6 +279,9 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
             .collect();
         write(record_failure(state, &chains, true, &origin))?;
     }
+    if !held.is_empty() {
+        write(append_text(&state.join("held"), &held))?;
+    }
     write(replace(&state.join("sent"), &sent))?;
     write(append_text(&state.join("settled"), &format!("{round}\n")))?;
     let mut line = format!(
@@ -283,6 +297,139 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
         line.push_str(&format!(", counted against nobody: {}", each.join(" ")));
     }
     Ok(line)
+}
+
+/// Every queued entry, of every lane.
+const QUEUED: &str = "refs/heads/queue/*";
+
+/// The `held` lines of the spared entries: for every queued entry one of them conflicts with,
+/// in a file that entry itself changes, a line for each chain of the spared one.
+fn blocked_by(
+    git: &Git,
+    cfg: &SettleConfig,
+    refs: &HashMap<&str, &str>,
+    spared: &[(&Row, String)],
+    members: &str,
+) -> Result<String, (i32, String)> {
+    let mut others: Vec<(&str, &str)> = refs
+        .iter()
+        .filter(|(name, _)| name.starts_with("refs/heads/queue/"))
+        .map(|(name, sha)| (*name, *sha))
+        .collect();
+    others.sort_unstable();
+    let mut held = String::new();
+    if others.is_empty() {
+        return Ok(held);
+    }
+    let fetch = |spec: &str| -> Result<(), (i32, String)> {
+        if retry(&cfg.retry, || git.run(&["fetch", "-q", "origin", spec])) != 0 {
+            return Err((1, format!("cannot fetch {spec}")));
+        }
+        Ok(())
+    };
+    fetch("+refs/heads/queue/*:refs/remotes/origin/queue/*")?;
+    for (row, _) in spared {
+        // The work checkout may have been made anew since the round.
+        if git.run_silent(&["cat-file", "-e", &format!("{}^{{commit}}", row.tip)]) != 0 {
+            fetch(&format!(
+                "refs/heads/queue-rejected/{}/{}",
+                cfg.lane, row.tag
+            ))?;
+        }
+        for (name, sha) in others.iter().filter(|(_, sha)| *sha != row.tip) {
+            // Exit 1 is a conflict: the tree, then one line for each conflicted file.
+            let (code, merged) = git.capture(&[
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                &row.tip,
+                sha,
+            ]);
+            if code != 1 {
+                continue;
+            }
+            let range = format!("refs/remotes/origin/main...{sha}");
+            let (code, changed) = git.capture(&["diff", "--name-only", &range]);
+            if code != 0 {
+                return Err((1, format!("cannot read what {name} changes")));
+            }
+            let changed: HashSet<&str> = changed.lines().collect();
+            let files: Vec<&str> = merged
+                .lines()
+                .skip(1)
+                .filter(|file| changed.contains(file))
+                .collect();
+            if files.is_empty() {
+                continue;
+            }
+            let chains = members.lines().filter_map(|line| {
+                let mut f = line.split('\t');
+                (f.next() == Some(row.tag.as_str()))
+                    .then(|| Some((f.next()?, f.next()?)))
+                    .flatten()
+            });
+            for (chain, tip) in chains {
+                held.push_str(&format!(
+                    "{chain}\t{tip}\t{name}\t{sha}\t{}\n",
+                    files.join("\t")
+                ));
+            }
+        }
+    }
+    Ok(held)
+}
+
+/// A chain which waits for a queued entry.
+pub(crate) struct Held {
+    pub(crate) name: String,
+    pub(crate) tip: String,
+    pub(crate) entry: String,
+    pub(crate) files: Vec<String>,
+}
+
+/// The chains still waiting: the entry each waits for is queued as it was. What has landed or
+/// left is dropped from the record. `Err` when the queue cannot be listed or the record written.
+pub(crate) fn still_held(git: &Git, state: &Path, retries: &Retry) -> Result<Vec<Held>, String> {
+    let path = state.join("held");
+    let record = read(&path);
+    if record.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut listing = String::new();
+    if retry(retries, || {
+        let (code, out) = git.capture(&["ls-remote", "origin", QUEUED]);
+        listing = out;
+        code
+    }) != 0
+    {
+        return Err("cannot list the queue's refs".to_owned());
+    }
+    let queued: HashSet<(&str, &str)> = listing
+        .lines()
+        .filter_map(|l| l.split_once('\t').map(|(sha, name)| (name, sha)))
+        .collect();
+    let (mut kept, mut held) = (String::new(), Vec::new());
+    for line in record.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [name, tip, entry, sha, files @ ..] = fields.as_slice() else {
+            continue;
+        };
+        if queued.contains(&(*entry, *sha)) {
+            kept.push_str(line);
+            kept.push('\n');
+            held.push(Held {
+                name: (*name).to_owned(),
+                tip: (*tip).to_owned(),
+                entry: (*entry).to_owned(),
+                files: files.iter().map(|f| (*f).to_owned()).collect(),
+            });
+        }
+    }
+    if !replace(&path, &kept) {
+        return Err(format!("cannot write {}", path.display()));
+    }
+    Ok(held)
 }
 
 #[cfg(test)]

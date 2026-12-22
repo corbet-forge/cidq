@@ -1156,3 +1156,62 @@ fn a_red_main_counts_against_nobody() {
     assert_eq!(r.round("r3"), 0);
     assert_eq!(r.names("sent"), vec!["chain-repair"]);
 }
+
+/// Another lane's entry, not landed yet, appends to the same list: the queue refuses ours.
+/// The chain waits for that entry instead of being handed over into the same conflict.
+#[test]
+fn a_chain_waits_while_the_entry_it_conflicts_with_is_queued() {
+    for lands in [true, false] {
+        let r = Round::new();
+        move_main(&r, "seed", &[(HOT_TOML, LIST)]);
+        let b = r.chain("chain-b", &[(HOT_TOML, &format!("{LIST}{}", stanza("b")))]);
+        let c = r.chain("chain-c", &[("c.nix", "c\n")]);
+        r.summary(&[("chain-b".to_owned(), b, "alice")]);
+        assert_eq!(r.round("r1"), 0);
+
+        // The other lane's entry, on the same main; and main moves under both.
+        let other = r.chain(
+            "chain-o",
+            &[(HOT_TOML, &format!("{LIST}{}", stanza("other")))],
+        );
+        let source = r.chains.join("chain-o").join("repo");
+        let origin = r.origin.to_str().unwrap();
+        git(
+            &source,
+            &[
+                "push",
+                "-q",
+                origin,
+                &format!("{other}:refs/heads/queue/else/x1"),
+            ],
+        );
+        r.reject_as("hr1", Some("conflict"));
+        assert_eq!(r.settle("r1"), 0);
+
+        // A chain that shares nothing with that entry goes on.
+        let b = git(
+            &r.chains.join("chain-b").join("repo"),
+            &["rev-parse", "HEAD"],
+        );
+        r.summary(&[
+            ("chain-b".to_owned(), b, "alice"),
+            ("chain-c".to_owned(), c, "carol"),
+        ]);
+        assert_eq!(r.round("r2"), 0);
+        assert_eq!(r.names("sent"), vec!["chain-c"]);
+        let out = r.read(&r.state.join("out"));
+        assert!(
+            out.contains("chain-b\theld: waits until refs/heads/queue/else/x1"),
+            "{out}"
+        );
+
+        // It lands, or it is refused.
+        if lands {
+            git(&source, &["push", "-q", origin, &format!("{other}:main")]);
+        }
+        git(&r.origin, &["update-ref", "-d", "refs/heads/queue/else/x1"]);
+        assert_eq!(r.round("r3"), 0);
+        assert_eq!(r.names("sent"), vec!["chain-c", "chain-b"], "{lands}");
+        assert!(r.read(&r.state.join("held")).is_empty());
+    }
+}

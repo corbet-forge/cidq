@@ -134,6 +134,7 @@ What an entry is, and what keeps the queue from refusing it:
 | The repository's check runs on every entry | a red entry is not handed over; its chains go alone in the next round |
 | Only the entry's own fault counts | when an entry is red the check also runs once on main's tip; where that is red too, or the check could not run (not found, not executable, ended by a signal, an exit above 125), nothing is counted, and a check which could not run makes the round exit `1` |
 | Red twice | a tip that was red twice (or once, alone, in the queue) is set aside until it has a new tip |
+| No hand-over into a conflict | a chain whose refused entry conflicts with a queued entry, of any lane, waits until that one landed or left (`held` in the state directory) |
 | Already landed | a chain whose changes `origin/main` holds is recorded `already-in-main`, not called a conflict |
 | Dropped connections | clone, fetch and hand-over are tried three times; a hand-over that still fails leaves its chains for the next round and counts against nobody |
 
@@ -153,7 +154,7 @@ With `--dry-classify` only the candidates load and the counts line prints and lo
 |---|---|
 | `QUEUE_QBATCH_CHAINS` | required: where the chains and their `SUMMARY.tsv` live |
 | `QUEUE_QBATCH_REPO`, `QUEUE_REPO` | one is required: the repository as `owner/name`, named in verdict lines |
-| `QUEUE_QBATCH_STATE` | required: the one state directory (`log`, `out`, `refs`, `sent`, `members`, `fails`, `settled`, an optional `skip`) |
+| `QUEUE_QBATCH_STATE` | required: the one state directory (`log`, `out`, `refs`, `sent`, `members`, `fails`, `held`, `settled`, an optional `skip`) |
 | `QUEUE_QBATCH_VERDICTS_FILE` | required: where verdict lines of accepted chains are appended |
 | `QUEUE_QBATCH_CHECK_CMD` | required unless `--dry-classify`: the check of one entry, run as `<it> <work checkout> <tip>` |
 | `QUEUE_QBATCH_PUSH_CMD` | required unless `--dry-classify`: the hand-over command run as `<it> <tag> <tip>` |
