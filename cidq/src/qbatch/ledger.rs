@@ -6,7 +6,8 @@
 //! * `refs` — `tag<TAB>tip<TAB>rc<TAB>names…`: every entry handed over, and the push's answer.
 //! * `members` — `tag<TAB>name<TAB>chain tip`: which reviewed tip each entry carried.
 //! * `fails` — `name<TAB>chain tip<TAB>weight<TAB>origin`: an entry holding this tip was red.
-//!   A rejection of an entry which no longer merges with main is not counted.
+//!   A rejection counts only when the queue wrote that the entry itself is red
+//!   ([`crate::batch::reason_word`]).
 //!   A tip with weight 1 goes alone in the next round; with weight 2 it is set aside until
 //!   it has a new tip.
 //! * `settled` — the rounds whose verdicts are taken in.
@@ -16,6 +17,7 @@
 //! `queue/<lane>/<tag>` does. A push that failed was never queued and is nobody's failure.
 
 use super::{append_text, retry, Retry};
+use crate::batch::{REASONS, REASON_RED};
 use crate::gitproc::Git;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -167,8 +169,9 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
     let mut listing = String::new();
     let queued = format!("refs/heads/queue/{}/*", cfg.lane);
     let refused = format!("refs/heads/queue-rejected/{}/*", cfg.lane);
+    let reasons = format!("{REASONS}/*");
     if retry(&cfg.retry, || {
-        let (code, out) = git.capture(&["ls-remote", "origin", &queued, &refused]);
+        let (code, out) = git.capture(&["ls-remote", "origin", &queued, &refused, &reasons]);
         listing = out;
         code
     }) != 0
@@ -221,13 +224,27 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
             Err((1, format!("cannot write in {}", state.display())))
         }
     };
-    // The queue also refuses an entry because main moved under it. A tip which no longer
-    // merges with main says nothing about its chains: they leave `sent` and are replayed.
-    // Asked before anything is written.
+    // Only a reason which lies in the change itself counts against its chains: the queue also
+    // refuses an entry because main or another entry moved under it. Asked before anything is
+    // written.
     let mut at_fault = Vec::new();
+    let mut spared = Vec::new();
     for row in rows.iter().filter(|r| rejected.contains(&r.tag)) {
-        if merges_with_main(&git, cfg, row)? {
+        let prefix = format!("{REASONS}/{}/", row.tip);
+        let mut words: Vec<&str> = refs
+            .keys()
+            .filter_map(|name| name.strip_prefix(prefix.as_str()))
+            .collect();
+        words.sort_unstable();
+        if words == [REASON_RED] {
             at_fault.push(&row.tag);
+        } else {
+            let why = if words.is_empty() {
+                "no reason written".to_owned()
+            } else {
+                words.join("+")
+            };
+            spared.push((row, why));
         }
     }
     // Settling a round again after a half-written one must not count its failures twice.
@@ -253,36 +270,19 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
     }
     write(replace(&state.join("sent"), &sent))?;
     write(append_text(&state.join("settled"), &format!("{round}\n")))?;
-    Ok(format!(
+    let mut line = format!(
         "round {round}: {} entries landed, {} rejected",
         landed.len(),
         rejected.len()
-    ))
-}
-
-/// Whether the refused tip of `row` still merges with main. The work checkout may have
-/// been made anew since the round, so the tip is fetched when it is not there.
-fn merges_with_main(git: &Git, cfg: &SettleConfig, row: &Row) -> Result<bool, (i32, String)> {
-    let commit = format!("{}^{{commit}}", row.tip);
-    let refused = format!("refs/heads/queue-rejected/{}/{}", cfg.lane, row.tag);
-    if git.run_silent(&["cat-file", "-e", &commit]) != 0
-        && retry(&cfg.retry, || git.run(&["fetch", "-q", "origin", &refused])) != 0
-    {
-        return Err((1, format!("cannot fetch the refused entry {}", row.tag)));
+    );
+    if !spared.is_empty() {
+        let each: Vec<String> = spared
+            .iter()
+            .map(|(row, why)| format!("{} ({why})", row.tag))
+            .collect();
+        line.push_str(&format!(", counted against nobody: {}", each.join(" ")));
     }
-    match git.run_silent(&[
-        "merge-tree",
-        "--write-tree",
-        "refs/remotes/origin/main",
-        &row.tip,
-    ]) {
-        0 => Ok(true),
-        1 => Ok(false),
-        code => Err((
-            1,
-            format!("cannot merge {} with main: git exit {code}", row.tag),
-        )),
-    }
+    Ok(line)
 }
 
 #[cfg(test)]

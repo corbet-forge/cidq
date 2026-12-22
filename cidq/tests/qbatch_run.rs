@@ -390,9 +390,24 @@ impl Round {
         );
     }
 
-    /// The queue refuses the entry `tag`.
+    /// The queue refuses the entry `tag` as red.
     fn reject(&self, tag: &str) {
+        self.reject_as(tag, Some("red"));
+    }
+
+    /// The queue refuses the entry `tag` and writes `word` as the reason, if any.
+    fn reject_as(&self, tag: &str, word: Option<&str>) {
         let tip = self.queued(tag);
+        if let Some(word) = word {
+            git(
+                &self.origin,
+                &[
+                    "update-ref",
+                    &format!("refs/queue-reasons/{tip}/{word}"),
+                    &tip,
+                ],
+            );
+        }
         git(
             &self.origin,
             &[
@@ -1046,31 +1061,39 @@ fn a_dropped_hand_over_is_tried_again_and_is_no_verdict() {
     assert!(!r.state.join("fails").exists() || r.read(&r.state.join("fails")).is_empty());
 }
 
-/// The queue refused the entry because another lane appended to the same list meanwhile:
-/// no fault of the chain, which a new replay solves.
+/// The queue also refuses an entry because main or another entry moved under it: only the
+/// reason it writes says whether the fault is in the change.
 #[test]
-fn a_rejection_for_a_conflict_with_a_moved_main_counts_against_nobody() {
-    let r = Round::new();
-    move_main(&r, "seed", &[(HOT_TOML, LIST)]);
-    let b = r.chain("chain-b", &[(HOT_TOML, &format!("{LIST}{}", stanza("b")))]);
-    r.summary(&[("chain-b".to_owned(), b, "alice")]);
-    assert_eq!(r.round("r1"), 0);
-    move_main(
-        &r,
-        "other",
-        &[(HOT_TOML, &format!("{LIST}{}", stanza("other")))],
-    );
-    r.reject("hr1");
-    // The work checkout is made anew: the refused tip has to be fetched.
-    fs::remove_dir_all(&r.work).unwrap();
-    git(
-        r.state.as_path(),
-        &["clone", "-q", r.origin.to_str().unwrap(), "work"],
-    );
-    assert_eq!(r.settle("r1"), 0);
-    assert!(r.read(&r.state.join("fails")).is_empty());
-    assert_eq!(r.round("r2"), 0);
-    assert_eq!(r.names("sent"), vec!["chain-b"]);
+fn a_rejection_counts_only_for_a_reason_in_the_change() {
+    for word in [
+        Some("signed-paths"),
+        Some("conflict"),
+        Some("new-word"),
+        None,
+    ] {
+        let r = Round::new();
+        let a = r.chain("chain-a", &[("a.nix", "a\n")]);
+        r.summary(&[("chain-a".to_owned(), a, "alice")]);
+        assert_eq!(r.round("r1"), 0);
+        move_main(&r, "other", &[("other.nix", "o\n")]);
+        r.reject_as("gr1x1", word);
+        // The work checkout is made anew: the refused tip is not in it.
+        fs::remove_dir_all(&r.work).unwrap();
+        git(
+            r.state.as_path(),
+            &["clone", "-q", r.origin.to_str().unwrap(), "work"],
+        );
+        assert_eq!(r.settle("r1"), 0, "{word:?}");
+        assert!(r.read(&r.state.join("fails")).is_empty(), "{word:?}");
+        let log = r.read(&r.state.join("log"));
+        let why = word.unwrap_or("no reason written");
+        assert!(
+            log.contains(&format!("counted against nobody: gr1x1 ({why})")),
+            "{log}"
+        );
+        assert_eq!(r.round("r2"), 0);
+        assert_eq!(r.names("sent"), vec!["chain-a"], "{word:?}");
+    }
 }
 
 /// A check which does not judge is no verdict: nothing is counted and the round says so.

@@ -145,7 +145,7 @@ It needs git 2.45 or newer (`cherry-pick --empty=drop`).
 
 The check is `sh -c '<QUEUE_QBATCH_CHECK_CMD> "$1" "$2"' -- <work checkout> <tip>`, run in the work checkout with the entry checked out; exit `0` passes, `1` to `125` is red, anything else means it did not judge, and its output is kept in `<state>/check.<tag>.log`. Make it run what the queue's CI runs on the entry, as far as it can run here; a repository with generated files should include `cidq regen --check`.
 
-`--settle` takes in the queue's verdicts on a round that was handed over: an entry is landed when its tip is on `origin/main`, rejected when `queue-rejected/<lane>/<tag>` names it, waiting when `queue/<lane>/<tag>` does. While one waits nothing changes (exit `3`). Otherwise the chains of entries that did not land leave `sent`, a rejected entry counts against its chains unless its tip no longer merges with main (the queue refused it because main moved; its chains are replayed), and the round is settled once.
+`--settle` takes in the queue's verdicts on a round that was handed over: an entry is landed when its tip is on `origin/main`, rejected when `queue-rejected/<lane>/<tag>` names it, waiting when `queue/<lane>/<tag>` does. While one waits nothing changes (exit `3`). Otherwise the chains of entries that did not land leave `sent`, a rejected entry counts against its chains only when the queue wrote that the reason is in the change itself (`refs/queue-reasons/<tip>/red`; `conflict` and `signed-paths` say where main or the queue stood, and an unknown or missing word counts nobody and the settle line says so), and the round is settled once.
 
 With `--dry-classify` only the candidates load and the counts line prints and logs; no checkout is created and nothing is pushed.
 

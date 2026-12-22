@@ -36,6 +36,21 @@ pub const DEFAULT_AUTOMATION_TRAILER: &str = "cidq run regen_after_merge";
 /// base: a textual merge without a merge commit, which can leave generated files stale.
 pub const REPLAYED_TRAILER: &str = "Queue-Replayed: true";
 
+/// Where the reason of a rejection is written: `<REASONS>/<tip>/<word>`, pointing at the tip.
+pub const REASONS: &str = "refs/queue-reasons";
+
+/// The one word of [`REASONS`] which lies in the change itself; every other says where main or the queue stood.
+pub const REASON_RED: &str = "red";
+
+/// The machine-readable word for why an entry was refused.
+pub fn reason_word(reason: &cidn::Reason) -> &'static str {
+    match reason {
+        cidn::Reason::Conflict => "conflict",
+        cidn::Reason::SignedPaths { .. } => "signed-paths",
+        cidn::Reason::Red { .. } => REASON_RED,
+    }
+}
+
 /// The conditions a batch run needs beyond git and the forge.
 #[derive(Debug, Clone)]
 pub struct BatchConfig {
@@ -171,12 +186,20 @@ impl<'a> Batch<'a> {
     /// `reject REF REASON`: rename `queue/<ref>` to `queue-rejected/<ref>` in one atomic push, so a
     /// rejected ref is never left with neither name. On refusal the entry stays queued and both the log
     /// line and the status say so. A vanished ref is nothing to reject (still `true`): the run goes on.
+    ///
+    /// The reason is written first, as the ref `refs/queue-reasons/<tip>/<word>` ([`reason_word`]), so
+    /// that whoever sees the rejection finds it. Without it `qbatch --settle` counts the rejection
+    /// against nobody, so a forge which refuses the ref costs a repeated round and no wrong verdict.
     pub fn reject(&mut self, entry: &str, reason: &cidn::Reason) -> bool {
         let Some(sha) = self.queue_sha(entry) else {
             return true;
         };
         let src = format!("+{sha}:refs/heads/queue-rejected/{entry}");
         let dst = format!(":refs/heads/queue/{entry}");
+        let word = format!("+{sha}:{REASONS}/{sha}/{}", reason_word(reason));
+        if self.git.run(&["push", "-q", "origin", &word]) != 0 {
+            eprintln!("queue: cannot record why {entry} is rejected");
+        }
         if self
             .git
             .run(&["push", "-q", "--atomic", "origin", &src, &dst])

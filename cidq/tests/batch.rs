@@ -332,6 +332,11 @@ fn second_signed_ref_off_the_same_main_is_rejected() {
         Some(sig2.as_str())
     );
     assert!(f.origin_ref("refs/heads/queue/sig2").is_none());
+    // And why, for whoever settles a round.
+    assert_eq!(
+        f.origin_ref(&format!("refs/queue-reasons/{sig2}/signed-paths")),
+        Some(sig2.clone())
+    );
 }
 
 #[test]
