@@ -1045,3 +1045,91 @@ fn a_dropped_hand_over_is_tried_again_and_is_no_verdict() {
     assert_eq!(r.settle("r2"), 0, "nothing of round r2 was queued");
     assert!(!r.state.join("fails").exists() || r.read(&r.state.join("fails")).is_empty());
 }
+
+/// The queue refused the entry because another lane appended to the same list meanwhile:
+/// no fault of the chain, which a new replay solves.
+#[test]
+fn a_rejection_for_a_conflict_with_a_moved_main_counts_against_nobody() {
+    let r = Round::new();
+    move_main(&r, "seed", &[(HOT_TOML, LIST)]);
+    let b = r.chain("chain-b", &[(HOT_TOML, &format!("{LIST}{}", stanza("b")))]);
+    r.summary(&[("chain-b".to_owned(), b, "alice")]);
+    assert_eq!(r.round("r1"), 0);
+    move_main(
+        &r,
+        "other",
+        &[(HOT_TOML, &format!("{LIST}{}", stanza("other")))],
+    );
+    r.reject("hr1");
+    // The work checkout is made anew: the refused tip has to be fetched.
+    fs::remove_dir_all(&r.work).unwrap();
+    git(
+        r.state.as_path(),
+        &["clone", "-q", r.origin.to_str().unwrap(), "work"],
+    );
+    assert_eq!(r.settle("r1"), 0);
+    assert!(r.read(&r.state.join("fails")).is_empty());
+    assert_eq!(r.round("r2"), 0);
+    assert_eq!(r.names("sent"), vec!["chain-b"]);
+}
+
+/// A check which does not judge is no verdict: nothing is counted and the round says so.
+#[test]
+fn a_check_that_cannot_run_counts_against_nobody() {
+    let r = Round::new();
+    let a = r.chain("chain-a", &[("a.nix", "a\n")]);
+    r.summary(&[("chain-a".to_owned(), a, "alice")]);
+    let plain = r.state.parent().unwrap().join("not-executable");
+    write(&plain, "#!/bin/sh\n");
+    let killed = r.state.parent().unwrap().join("killed");
+    exec(&killed, "#!/bin/sh\nkill -KILL $$\n");
+    let checks = [
+        "/nonexistent/check".to_owned(),
+        plain.display().to_string(),
+        killed.display().to_string(),
+        "exit 200 #".to_owned(),
+    ];
+    for (n, check) in checks.into_iter().enumerate() {
+        let mut vars = r.vars();
+        vars.insert("QUEUE_QBATCH_CHECK_CMD".to_owned(), check);
+        let get = move |name: &str| vars.get(name).cloned();
+        assert_eq!(cidq::qbatch::run(&get, &format!("b{n}"), false, NOW), 1);
+    }
+    assert!(r.read(&r.state.join("fails")).is_empty());
+    assert!(r.names("sent").is_empty());
+    assert_eq!(r.round("r1"), 0);
+    assert_eq!(r.names("sent"), vec!["chain-a"]);
+}
+
+/// While main itself is red no chain is at fault, and the chain which repairs main passes.
+#[test]
+fn a_red_main_counts_against_nobody() {
+    let r = Round::new();
+    move_main(&r, "seed", &[("red.txt", "red\n")]);
+    let a = r.chain("chain-a", &[("a.nix", "a\n")]);
+    r.summary(&[("chain-a".to_owned(), a.clone(), "alice")]);
+    assert_eq!(r.round("r1"), 0);
+    assert_eq!(r.round("r2"), 0);
+    assert!(r.read(&r.state.join("fails")).is_empty());
+    assert!(r.names("sent").is_empty());
+    let out = r.read(&r.state.join("out"));
+    assert!(out.contains("but main is red too"), "{out}");
+
+    let repair = r.chain("chain-repair", &[("z.nix", "z\n")]);
+    git(
+        &r.chains.join("chain-repair").join("repo"),
+        &["rm", "-q", "red.txt"],
+    );
+    git(
+        &r.chains.join("chain-repair").join("repo"),
+        &["commit", "-q", "--amend", "--no-edit"],
+    );
+    let repaired = git(
+        &r.chains.join("chain-repair").join("repo"),
+        &["rev-parse", "HEAD"],
+    );
+    assert_ne!(repair, repaired);
+    r.summary(&[("chain-repair".to_owned(), repaired, "bob")]);
+    assert_eq!(r.round("r3"), 0);
+    assert_eq!(r.names("sent"), vec!["chain-repair"]);
+}

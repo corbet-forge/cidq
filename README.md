@@ -132,6 +132,7 @@ What an entry is, and what keeps the queue from refusing it:
 | Replays are proven | each replayed commit must carry the added and removed lines of the reviewed one, and every declared `.toml`/`.json` list file must still parse |
 | Replays are marked | a chain replayed onto another commit than its base gains the trailer `Queue-Replayed: true`, on which `cidq run` regenerates generated files |
 | The repository's check runs on every entry | a red entry is not handed over; its chains go alone in the next round |
+| Only the entry's own fault counts | when an entry is red the check also runs once on main's tip; where that is red too, or the check could not run (not found, not executable, ended by a signal, an exit above 125), nothing is counted, and a check which could not run makes the round exit `1` |
 | Red twice | a tip that was red twice (or once, alone, in the queue) is set aside until it has a new tip |
 | Already landed | a chain whose changes `origin/main` holds is recorded `already-in-main`, not called a conflict |
 | Dropped connections | clone, fetch and hand-over are tried three times; a hand-over that still fails leaves its chains for the next round and counts against nobody |
@@ -142,9 +143,9 @@ On success the verdicts (`LAND …-samelines-…` lines, one per replayed commit
 
 It needs git 2.45 or newer (`cherry-pick --empty=drop`).
 
-The check is `sh -c '<QUEUE_QBATCH_CHECK_CMD> "$1" "$2"' -- <work checkout> <tip>`, run in the work checkout with the entry checked out; exit `0` passes, and its output is kept in `<state>/check.<tag>.log`. Make it run what the queue's CI runs on the entry, as far as it can run here; a repository with generated files should include `cidq regen --check`.
+The check is `sh -c '<QUEUE_QBATCH_CHECK_CMD> "$1" "$2"' -- <work checkout> <tip>`, run in the work checkout with the entry checked out; exit `0` passes, `1` to `125` is red, anything else means it did not judge, and its output is kept in `<state>/check.<tag>.log`. Make it run what the queue's CI runs on the entry, as far as it can run here; a repository with generated files should include `cidq regen --check`.
 
-`--settle` takes in the queue's verdicts on a round that was handed over: an entry is landed when its tip is on `origin/main`, rejected when `queue-rejected/<lane>/<tag>` names it, waiting when `queue/<lane>/<tag>` does. While one waits nothing changes (exit `3`). Otherwise the chains of entries that did not land leave `sent`, a rejected entry counts against its chains, and the round is settled once.
+`--settle` takes in the queue's verdicts on a round that was handed over: an entry is landed when its tip is on `origin/main`, rejected when `queue-rejected/<lane>/<tag>` names it, waiting when `queue/<lane>/<tag>` does. While one waits nothing changes (exit `3`). Otherwise the chains of entries that did not land leave `sent`, a rejected entry counts against its chains unless its tip no longer merges with main (the queue refused it because main moved; its chains are replayed), and the round is settled once.
 
 With `--dry-classify` only the candidates load and the counts line prints and logs; no checkout is created and nothing is pushed.
 
@@ -170,7 +171,7 @@ With `--dry-classify` only the candidates load and the counts line prints and lo
 | Exit | Meaning |
 |---|---|
 | 0 | the round completed (entries may individually fail); with `--settle`, the round is settled |
-| 1 | a fatal setup error (state directory, clone, fetch, `origin/main`, a record that cannot be written) |
+| 1 | a fatal setup error (state directory, clone, fetch, `origin/main`, a record that cannot be written), or the check could not run |
 | 2 | a required variable is missing (it is named), or the round name was used before |
 | 3 | `--settle` only: an entry still waits in the queue |
 

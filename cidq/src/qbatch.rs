@@ -1034,25 +1034,46 @@ fn prepare_work(
     Ok(main)
 }
 
-/// The repository's check of the entry tip in the work checkout; its output goes to `log`.
-fn entry_passes(cfg: &Config, tip: &str, log: &Path, get: &dyn Fn(&str) -> Option<String>) -> bool {
+/// What one run of the repository's check says.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Check {
+    Pass,
+    Red,
+    /// The check did not judge: it could not be started, was ended by a signal, or exited
+    /// above 125 (126 not executable, 127 not found, 128 and more a signal or an abort).
+    CouldNotRun,
+}
+
+/// The repository's check of `tip`, checked out in the work checkout; its output goes to `log`.
+fn run_check(cfg: &Config, tip: &str, log: &Path, get: &dyn Fn(&str) -> Option<String>) -> Check {
     let work = cfg.work_dir.to_string_lossy();
     let output = sh_two(&cfg.check_cmd, &work, tip, &cfg.work_dir, get).output();
-    let (passed, mut text) = match output {
+    let (check, mut text) = match output {
         Ok(out) => {
             let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
             text.push_str(&String::from_utf8_lossy(&out.stderr));
-            (out.status.success(), text)
+            let check = match out.status.code() {
+                Some(0) => Check::Pass,
+                Some(1..=125) => Check::Red,
+                _ => Check::CouldNotRun,
+            };
+            (check, text)
         }
-        Err(err) => (false, format!("cannot run the check: {err}\n")),
+        Err(err) => (Check::CouldNotRun, format!("cannot run the check: {err}\n")),
     };
-    text.push_str(if passed {
-        "check: pass\n"
-    } else {
-        "check: fail\n"
+    text.push_str(match check {
+        Check::Pass => "check: pass\n",
+        Check::Red => "check: fail\n",
+        Check::CouldNotRun => "check: could not run\n",
     });
     append_text(log, &text);
-    passed
+    check
+}
+
+/// Check out `tip` as the branch `work`, clean.
+fn start_on(git: &Git, tip: &str) -> bool {
+    git.run_quiet(&["checkout", "-q", "-f", "-B", "work", tip]) == 0
+        && git.run_quiet(&["clean", "-q", "-f", "-d"]) == 0
 }
 
 /// One whole `cidq qbatch <round>`: load the candidates, print and log the counts, group them
@@ -1064,8 +1085,10 @@ fn entry_passes(cfg: &Config, tip: &str, log: &Path, get: &dyn Fn(&str) -> Optio
 /// Configuration is read through `get`; the first missing required variable is named on
 /// standard error and is exit `2`, as is a round name that was used before (its tags would
 /// be pushed a second time). A fatal setup error (state directory, clone, fetch, main
-/// branch, a record that cannot be written) is exit `1`. Otherwise the round completed and
-/// the exit is `0`, even when individual entries failed. With `dry` (`--dry-classify`) only
+/// branch, a record that cannot be written) is exit `1`, and so is a round in which the
+/// check could not run on an entry. Otherwise the round completed and
+/// the exit is `0`, even when individual entries failed. A red entry counts against its
+/// chains only when the check passes on the main branch's own tip. With `dry` (`--dry-classify`) only
 /// the candidates load and the counts line prints and logs.
 pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_label: &str) -> i32 {
     let non_empty = |name: &str| get(name).filter(|v| !v.trim().is_empty());
@@ -1174,11 +1197,12 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
         );
     }
 
+    // The check's verdict on main's own tip, asked once, when the first entry is red.
+    let mut main_check: Option<Check> = None;
+    let mut unjudged = false;
     for (tag, names) in plan.entries {
         // A check may have left the tree changed: every entry starts clean on main.
-        if git.run_quiet(&["checkout", "-q", "-f", "-B", "work", &main_tip]) != 0
-            || git.run_quiet(&["clean", "-q", "-f", "-d"]) != 0
-        {
+        if !start_on(&git, &main_tip) {
             for name in &names {
                 left(name, "checkout failed");
             }
@@ -1235,7 +1259,47 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
             .map(|c| (c.name.clone(), c.tip.clone()))
             .collect();
         let check_log = cfg.state_dir.join(format!("check.{}.log", entry.tag));
-        if !entry_passes(&cfg, &entry.tip, &check_log, get) {
+        let verdict = run_check(&cfg, &entry.tip, &check_log, get);
+        if verdict == Check::CouldNotRun {
+            for name in &entry.names {
+                left(name, &format!("the check could not run in {}", entry.tag));
+            }
+            say(&format!(
+                "{}: check could not run, counted against nobody",
+                entry.tag
+            ));
+            unjudged = true;
+            continue;
+        }
+        if verdict == Check::Red {
+            let on_main = *main_check.get_or_insert_with(|| {
+                let log = cfg.state_dir.join(format!("check.main.{round}.log"));
+                if start_on(&git, &main_tip) {
+                    run_check(&cfg, &main_tip, &log, get)
+                } else {
+                    Check::CouldNotRun
+                }
+            });
+            // Only a check which passes on main says that the entry is at fault.
+            if on_main != Check::Pass {
+                unjudged |= on_main == Check::CouldNotRun;
+                let why = if on_main == Check::Red {
+                    "main is red too"
+                } else {
+                    "the check could not run on main"
+                };
+                for name in &entry.names {
+                    left(
+                        name,
+                        &format!("local check failed in {}, but {why}", entry.tag),
+                    );
+                }
+                say(&format!(
+                    "{}: local check failed, but {why}: counted against nobody",
+                    entry.tag
+                ));
+                continue;
+            }
             for name in &entry.names {
                 left(name, &format!("local check failed in {}", entry.tag));
             }
@@ -1303,6 +1367,12 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
             }
         }
         say(&format!("{}: pushed {} rc={rc}", entry.tag, entry.tip));
+    }
+    if unjudged {
+        eprintln!(
+            "queue-qbatch: the check could not run; see the check logs in the state directory"
+        );
+        return 1;
     }
     0
 }

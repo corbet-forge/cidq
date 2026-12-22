@@ -6,6 +6,7 @@
 //! * `refs` — `tag<TAB>tip<TAB>rc<TAB>names…`: every entry handed over, and the push's answer.
 //! * `members` — `tag<TAB>name<TAB>chain tip`: which reviewed tip each entry carried.
 //! * `fails` — `name<TAB>chain tip<TAB>weight<TAB>origin`: an entry holding this tip was red.
+//!   A rejection of an entry which no longer merges with main is not counted.
 //!   A tip with weight 1 goes alone in the next round; with weight 2 it is set aside until
 //!   it has a new tip.
 //! * `settled` — the rounds whose verdicts are taken in.
@@ -220,6 +221,15 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
             Err((1, format!("cannot write in {}", state.display())))
         }
     };
+    // The queue also refuses an entry because main moved under it. A tip which no longer
+    // merges with main says nothing about its chains: they leave `sent` and are replayed.
+    // Asked before anything is written.
+    let mut at_fault = Vec::new();
+    for row in rows.iter().filter(|r| rejected.contains(&r.tag)) {
+        if merges_with_main(&git, cfg, row)? {
+            at_fault.push(&row.tag);
+        }
+    }
     // Settling a round again after a half-written one must not count its failures twice.
     let origin = format!("settle:{round}");
     let fails: String = read(&state.join("fails"))
@@ -229,7 +239,7 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
         .collect();
     write(replace(&state.join("fails"), &fails))?;
     let members = read(&state.join("members"));
-    for tag in &rejected {
+    for tag in at_fault {
         let chains: Vec<(String, String)> = members
             .lines()
             .filter_map(|line| {
@@ -248,6 +258,31 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
         landed.len(),
         rejected.len()
     ))
+}
+
+/// Whether the refused tip of `row` still merges with main. The work checkout may have
+/// been made anew since the round, so the tip is fetched when it is not there.
+fn merges_with_main(git: &Git, cfg: &SettleConfig, row: &Row) -> Result<bool, (i32, String)> {
+    let commit = format!("{}^{{commit}}", row.tip);
+    let refused = format!("refs/heads/queue-rejected/{}/{}", cfg.lane, row.tag);
+    if git.run_silent(&["cat-file", "-e", &commit]) != 0
+        && retry(&cfg.retry, || git.run(&["fetch", "-q", "origin", &refused])) != 0
+    {
+        return Err((1, format!("cannot fetch the refused entry {}", row.tag)));
+    }
+    match git.run_silent(&[
+        "merge-tree",
+        "--write-tree",
+        "refs/remotes/origin/main",
+        &row.tip,
+    ]) {
+        0 => Ok(true),
+        1 => Ok(false),
+        code => Err((
+            1,
+            format!("cannot merge {} with main: git exit {code}", row.tag),
+        )),
+    }
 }
 
 #[cfg(test)]
