@@ -95,6 +95,8 @@ pub struct Batch<'a> {
     cfg: BatchConfig,
     /// Where the `QueueRefGone` line goes (the shell's stderr).
     gone_sink: Box<dyn FnMut(&str) + 'a>,
+    /// The entries whose rejection's reason the forge did not take.
+    unwritten: Vec<String>,
 }
 
 impl<'a> Batch<'a> {
@@ -106,6 +108,7 @@ impl<'a> Batch<'a> {
             dir: Some(dir.to_owned()),
             sink,
             cfg,
+            unwritten: Vec::new(),
             gone_sink: Box::new(|line| {
                 let _ = writeln!(std::io::stderr(), "{line}");
             }),
@@ -128,6 +131,7 @@ impl<'a> Batch<'a> {
             dir: Some(dir.to_owned()),
             sink,
             cfg,
+            unwritten: Vec::new(),
             gone_sink: Box::new(gone),
         }
     }
@@ -183,6 +187,11 @@ impl<'a> Batch<'a> {
         Some(sha)
     }
 
+    /// The rejected entries whose reason the forge did not take.
+    pub fn unwritten_reasons(&self) -> &[String] {
+        &self.unwritten
+    }
+
     /// `reject REF REASON`: rename `queue/<ref>` to `queue-rejected/<ref>` in one atomic push, so a
     /// rejected ref is never left with neither name. On refusal the entry stays queued and both the log
     /// line and the status say so. A vanished ref is nothing to reject (still `true`): the run goes on.
@@ -190,6 +199,7 @@ impl<'a> Batch<'a> {
     /// The reason is written first, as the ref `refs/queue-reasons/<tip>/<word>` ([`reason_word`]), so
     /// that whoever sees the rejection finds it. Without it `qbatch --settle` counts the rejection
     /// against nobody, so a forge which refuses the ref costs a repeated round and no wrong verdict.
+    /// The entry is rejected all the same and is named by [`Batch::unwritten_reasons`].
     pub fn reject(&mut self, entry: &str, reason: &cidn::Reason) -> bool {
         let Some(sha) = self.queue_sha(entry) else {
             return true;
@@ -198,7 +208,7 @@ impl<'a> Batch<'a> {
         let dst = format!(":refs/heads/queue/{entry}");
         let word = format!("+{sha}:{REASONS}/{sha}/{}", reason_word(reason));
         if self.git.run(&["push", "-q", "origin", &word]) != 0 {
-            eprintln!("queue: cannot record why {entry} is rejected");
+            self.unwritten.push(entry.to_owned());
         }
         if self
             .git

@@ -1586,3 +1586,39 @@ fn drain_handover_by_hold_budget() {
     );
     let _ = SystemClock;
 }
+
+#[test]
+fn the_reason_of_an_entry_which_is_gone_is_deleted() {
+    let f = Fixture::new();
+    let waiting = f.add_queue("a", "a.txt", 1);
+    let rejected = f.add_queue("b", "b.txt", 1);
+    let gone = f.add_queue("c", "c.txt", 1);
+    let set = |name: &str, sha: &str| git_in(&f.origin, &["update-ref", name, sha]);
+    let drop = |name: &str| git_in(&f.origin, &["update-ref", "-d", name]);
+    // `b` was rejected and still stands; the rejected ref of `c` has been removed.
+    set("refs/heads/queue-rejected/b", &rejected);
+    drop("refs/heads/queue/b");
+    drop("refs/heads/queue/c");
+    for (tip, word) in [(&waiting, "conflict"), (&rejected, "red"), (&gone, "red")] {
+        set(&format!("refs/queue-reasons/{tip}/{word}"), tip);
+    }
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (q, _forge) = queue_run(&f, Script::default(), &sink, &clock, cfg_for(&f, &lander));
+    q.prune_stale_reasons();
+    let left: Vec<String> = f
+        .origin_refs()
+        .into_iter()
+        .filter(|r| r.starts_with("refs/queue-reasons/"))
+        .collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(left.iter().all(|r| !r.contains(gone.as_str())), "{left:?}");
+    // The rejected ref goes, and its reason with it.
+    drop("refs/heads/queue-rejected/b");
+    q.prune_stale_reasons();
+    assert!(f
+        .origin_refs()
+        .iter()
+        .all(|r| !r.contains(&format!("queue-reasons/{rejected}"))));
+}

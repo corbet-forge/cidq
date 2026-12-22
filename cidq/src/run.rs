@@ -360,6 +360,46 @@ impl<'a> QueueRun<'a> {
         ci::verdict(&owned, &self.cfg.ci_list())
     }
 
+    /// Delete the reason refs ([`crate::batch::REASONS`]) of entries which are gone: a reason
+    /// lives while its tip is that of a waiting or a rejected entry.
+    pub fn prune_stale_reasons(&self) {
+        let reasons = format!("{}/*", crate::batch::REASONS);
+        let (code, out) = self.gitq_capture(&[
+            "ls-remote",
+            "origin",
+            &reasons,
+            "refs/heads/queue/*",
+            "refs/heads/queue-rejected/*",
+        ]);
+        if code != 0 {
+            return;
+        }
+        let refs: Vec<(&str, &str)> = out.lines().filter_map(|l| l.split_once('\t')).collect();
+        let entries: std::collections::HashSet<&str> = refs
+            .iter()
+            .filter(|(_, name)| name.starts_with("refs/heads/"))
+            .map(|(sha, _)| *sha)
+            .collect();
+        let prefix = format!("{}/", crate::batch::REASONS);
+        let gone: Vec<String> = refs
+            .iter()
+            .filter(|(_, name)| {
+                name.strip_prefix(prefix.as_str())
+                    .and_then(|rest| rest.split('/').next())
+                    .is_some_and(|tip| !entries.contains(tip))
+            })
+            .map(|(_, name)| format!(":{name}"))
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        let mut push = vec!["push", "-q", "origin"];
+        push.extend(gone.iter().map(String::as_str));
+        if self.gitq_quiet(&push) != 0 {
+            eprintln!("{RUN_PREFIX}: cannot delete the reasons of entries which are gone");
+        }
+    }
+
     /// `prune_stale_batches`: delete `refs/heads/queue-batch/*` whose commit is older than
     /// `QUEUE_BATCH_MAX_AGE` and whose verdict on the batch ref is not `running`; keep the active ones.
     pub fn prune_stale_batches(&self) {
@@ -849,7 +889,8 @@ fn iso_of(ts: i64) -> String {
 
 /// `cidq run`: read the environment, configure the checkout, prune stale batches, then drain. Returns the
 /// shell's exit code: the drain's (1 when another run holds the lock, 0 otherwise), so a busy lock says so on
-/// stdout ([`cidn::Notice::AnotherRunWorking`]) exactly as the shell's last line does.
+/// stdout ([`cidn::Notice::AnotherRunWorking`]) exactly as the shell's last line does. A run whose forge did
+/// not take the reason of a rejection exits 1 after its work, naming the entries.
 pub fn run(get: &dyn Fn(&str) -> Option<String>) -> i32 {
     let cfg = match Config::from_env(get) {
         Ok(c) => c,
@@ -875,10 +916,20 @@ pub fn run_with(cfg: Config, dir: &Path, clock: &dyn Clock) -> i32 {
     let mut queue = QueueRun::new(dir, cfg.clone(), api, http, repo, &sink, clock);
     configure_checkout(&queue, dir);
     queue.prune_stale_batches();
+    queue.prune_stale_reasons();
     let gitq = Gitq::in_dir(dir, &cfg.token);
     let code = crate::lock::queue_drain(&mut queue, &gitq, &cfg.run_id, cfg.hold_max);
     if code == 1 {
         queue.say_notice(&cidn::Notice::AnotherRunWorking);
+    }
+    let unwritten = queue.batch.unwritten_reasons();
+    if !unwritten.is_empty() {
+        eprintln!(
+            "{RUN_PREFIX}: REJECTED WITHOUT A WRITTEN REASON: {}; the forge refused {}, so qbatch counts these against nobody",
+            unwritten.join(" "),
+            crate::batch::REASONS
+        );
+        return 1;
     }
     code
 }

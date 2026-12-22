@@ -1047,3 +1047,22 @@ fn a_refused_status_is_said_and_never_fatal() {
         sink.statuses()
     );
 }
+
+/// A forge which refuses the reason: the entry is rejected all the same, and the batch names it.
+#[test]
+fn a_refused_reason_is_named_and_the_entry_still_rejected() {
+    let f = signed_fixture();
+    let hook = f.origin.join("hooks/pre-receive");
+    fs::create_dir_all(f.origin.join("hooks")).unwrap();
+    fs::write(
+        &hook,
+        "#!/bin/sh\nwhile read -r _old _new ref; do case \"$ref\" in refs/queue-reasons/*) exit 1;; esac; done\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    b.build(&["sig1".to_owned(), "sig2".to_owned()]);
+    assert_eq!(b.unwritten_reasons(), ["sig2".to_owned()]);
+    assert!(f.origin_ref("refs/heads/queue-rejected/sig2").is_some());
+}

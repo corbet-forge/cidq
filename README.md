@@ -94,8 +94,10 @@ to run alone), and lands a green batch through `$QUEUE_LAND_CMD`. The verdict of
 waiting refs to a fresh `queue.yml` run after 50 rounds or when the hold budget is spent, and gives up after the same refs fail twice on the same picture (a follow-up
 run at `attempt + 1`, or a final failed-twice line from the second attempt on). A workflow dispatch the forge drops (a broken connection, a `5xx`) is tried three times,
 and not again once the batch commit's run is there. Generated files are regenerated in one commit when the batch holds a merge commit, a `Queue-Replayed: true` trailer
-(see `cidq qbatch`) or a `Generated-by: flake-update` trailer. Exit `0` normally — including a give-up and a hand-over — and `1` when the first lock
-acquire fails because another run holds the lock, or when a required variable is missing.
+(see `cidq qbatch`) or a `Generated-by: flake-update` trailer. A rejection writes its reason as `refs/queue-reasons/<tip>/<word>` (`red`, `conflict` or `signed-paths`); each run first deletes
+the reasons whose tip is no longer that of a waiting or a rejected entry. Exit `0` normally — including a give-up and a hand-over — and `1` when the first lock
+acquire fails because another run holds the lock, when a required variable is missing, or, after its work, when the forge did
+not take the reason of a rejection (the entry is rejected all the same; the last line names it).
 
 The required variables are `QUEUE_FORGE`, `QUEUE_REPO`, `QUEUE_TOKEN` and `QUEUE_LAND_CMD`. The lander is invoked as `sh -c '<cmd> "$1"' -- <sha>`, so an arbitrary command
 string with arguments works.
@@ -175,6 +177,12 @@ With `--dry-classify` only the candidates load and the counts line prints and lo
 | 1 | a fatal setup error (state directory, clone, fetch, `origin/main`, a record that cannot be written), or the check could not run |
 | 2 | a required variable is missing (it is named), or the round name was used before |
 | 3 | `--settle` only: an entry still waits in the queue |
+
+### Upgrading
+
+`qbatch --settle` counts a queue rejection only when the queue wrote its reason. Upgrade the program which runs the queue
+(`cidq run`) first: until it writes reasons, `--settle` counts every rejection against nobody, so a red entry is handed over
+again. The forge and its hooks must accept and delete refs below `refs/queue-reasons/`.
 
 ## `cidq waiting`
 
