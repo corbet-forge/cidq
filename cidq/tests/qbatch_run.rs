@@ -1065,12 +1065,7 @@ fn a_dropped_hand_over_is_tried_again_and_is_no_verdict() {
 /// reason it writes says whether the fault is in the change.
 #[test]
 fn a_rejection_counts_only_for_a_reason_in_the_change() {
-    for word in [
-        Some("signed-paths"),
-        Some("conflict"),
-        Some("new-word"),
-        None,
-    ] {
+    for word in [Some("signed-paths"), Some("conflict"), Some("new-word")] {
         let r = Round::new();
         let a = r.chain("chain-a", &[("a.nix", "a\n")]);
         r.summary(&[("chain-a".to_owned(), a, "alice")]);
@@ -1214,4 +1209,87 @@ fn a_chain_waits_while_the_entry_it_conflicts_with_is_queued() {
         assert_eq!(r.names("sent"), vec!["chain-c", "chain-b"], "{lands}");
         assert!(r.read(&r.state.join("held")).is_empty());
     }
+}
+
+fn check_of_the_repository(r: &Round) -> impl Fn(&str) -> Option<String> {
+    let mut vars = r.vars();
+    vars.insert(
+        "QUEUE_QBATCH_CHECK_CMD".to_owned(),
+        "sh -c 'exec \"$1/ci/check.sh\"' --".to_owned(),
+    );
+    move |name: &str| vars.get(name).cloned()
+}
+
+/// A change which breaks the repository's own check (here: takes its execute bit), beside a good one.
+#[test]
+fn a_change_that_breaks_the_check_is_set_aside() {
+    let r = Round::new();
+    let seed = r.chains.join("seed").join("repo");
+    move_main(&r, "seed", &[("ci/check.sh", "#!/bin/sh\nexit 0\n")]);
+    fs::set_permissions(seed.join("ci/check.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    git(&seed, &["commit", "-qam", "exec"]);
+    git(
+        &seed,
+        &["push", "-q", r.origin.to_str().unwrap(), "HEAD:main"],
+    );
+    r.chain("chain-bad", &[("bad.nix", "b\n")]);
+    let src = r.chains.join("chain-bad").join("repo");
+    fs::set_permissions(src.join("ci/check.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+    git(&src, &["commit", "-qa", "--amend", "--no-edit"]);
+    let bad = git(&src, &["rev-parse", "HEAD"]);
+    let good = r.chain("chain-good", &[("good.nix", "g\n")]);
+    r.summary(&[
+        ("chain-bad".to_owned(), bad, "alice"),
+        ("chain-good".to_owned(), good, "bob"),
+    ]);
+    let get = check_of_the_repository(&r);
+    for n in 1..=4 {
+        cidq::qbatch::run(&get, &format!("r{n}"), false, NOW);
+    }
+    assert_eq!(
+        r.names("sent"),
+        vec!["chain-good"],
+        "the good chain gets through"
+    );
+}
+
+/// A queue which writes no reasons, and a change it always finds red.
+#[test]
+fn a_queue_without_reasons_does_not_get_a_red_change_for_ever() {
+    let r = Round::new();
+    let a = r.chain("chain-a", &[("a.nix", "a\n")]);
+    r.summary(&[("chain-a".to_owned(), a, "alice")]);
+    let mut handed = 0;
+    for n in 1..=8 {
+        assert_eq!(r.round(&format!("r{n}")), 0);
+        if r.names("sent").is_empty() {
+            break;
+        }
+        handed += 1;
+        r.reject_as(&format!("gr{n}x1"), None);
+        assert_eq!(r.settle(&format!("r{n}")), 0);
+    }
+    assert!(handed <= 3, "handed over {handed} times");
+}
+
+/// The same tip refused as a conflict first and as red later, main unmoved.
+#[test]
+fn red_after_conflict_on_the_same_tip_counts() {
+    let r = Round::new();
+    let a = r.chain("chain-a", &[("a.nix", "a\n")]);
+    r.summary(&[("chain-a".to_owned(), a, "alice")]);
+    assert_eq!(r.round("r1"), 0);
+    r.reject_as("gr1x1", Some("conflict"));
+    assert_eq!(r.settle("r1"), 0);
+    let mut handed = 0;
+    for n in 2..=8 {
+        assert_eq!(r.round(&format!("r{n}")), 0);
+        if r.names("sent").is_empty() {
+            break;
+        }
+        handed += 1;
+        r.reject(&format!("gr{n}x1"));
+        assert_eq!(r.settle(&format!("r{n}")), 0);
+    }
+    assert!(handed <= 2, "handed over {handed} times");
 }

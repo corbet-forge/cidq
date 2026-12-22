@@ -240,11 +240,11 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
             .filter_map(|name| name.strip_prefix(prefix.as_str()))
             .collect();
         words.sort_unstable();
-        if words == [REASON_RED] {
+        if words.contains(&REASON_RED) {
             at_fault.push(&row.tag);
         } else {
             let why = if words.is_empty() {
-                "no reason written".to_owned()
+                NO_REASON.to_owned()
             } else {
                 words.join("+")
             };
@@ -258,6 +258,30 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
     } else {
         blocked_by(&git, cfg, &refs, &spared, &read(&state.join("members")))?
     };
+    // A queue which writes no reasons must not get a red change for ever: without a word an
+    // entry which conflicts with nothing counts once, and never as surely its chains' fault.
+    let mut unsure = Vec::new();
+    for (row, _) in spared.iter().filter(|(_, why)| why == NO_REASON) {
+        let waits = read(&state.join("members")).lines().any(|line| {
+            let mut f = line.split('\t');
+            f.next() == Some(row.tag.as_str())
+                && f.next()
+                    .is_some_and(|name| held.lines().any(|h| h.split('\t').next() == Some(name)))
+        });
+        if waits {
+            continue;
+        }
+        if git.run_silent(&["cat-file", "-e", &format!("{}^{{commit}}", row.tip)]) != 0 {
+            let spec = format!("refs/heads/queue-rejected/{}/{}", cfg.lane, row.tag);
+            if retry(&cfg.retry, || git.run(&["fetch", "-q", "origin", &spec])) != 0 {
+                return Err((1, format!("cannot fetch {spec}")));
+            }
+        }
+        let main = "refs/remotes/origin/main";
+        if git.run_silent(&["merge-tree", "--write-tree", main, &row.tip]) == 0 {
+            unsure.push(&row.tag);
+        }
+    }
     // Settling a round again after a half-written one must not count its failures twice.
     let origin = format!("settle:{round}");
     let fails: String = read(&state.join("fails"))
@@ -267,7 +291,9 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
         .collect();
     write(replace(&state.join("fails"), &fails))?;
     let members = read(&state.join("members"));
-    for tag in at_fault {
+    let once: Vec<&str> = unsure.iter().map(|tag| tag.as_str()).collect();
+    let sure = at_fault.into_iter().map(|tag| (tag, true));
+    for (tag, sure) in sure.chain(unsure.into_iter().map(|tag| (tag, false))) {
         let chains: Vec<(String, String)> = members
             .lines()
             .filter_map(|line| {
@@ -277,7 +303,7 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
                     .flatten()
             })
             .collect();
-        write(record_failure(state, &chains, true, &origin))?;
+        write(record_failure(state, &chains, sure, &origin))?;
     }
     if !held.is_empty() {
         write(append_text(&state.join("held"), &held))?;
@@ -289,15 +315,22 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
         landed.len(),
         rejected.len()
     );
-    if !spared.is_empty() {
-        let each: Vec<String> = spared
-            .iter()
-            .map(|(row, why)| format!("{} ({why})", row.tag))
-            .collect();
+    let each: Vec<String> = spared
+        .iter()
+        .filter(|(row, _)| !once.contains(&row.tag.as_str()))
+        .map(|(row, why)| format!("{} ({why})", row.tag))
+        .collect();
+    if !each.is_empty() {
         line.push_str(&format!(", counted against nobody: {}", each.join(" ")));
+    }
+    if !once.is_empty() {
+        line.push_str(&format!(", counted once ({NO_REASON}): {}", once.join(" ")));
     }
     Ok(line)
 }
+
+/// Said of a rejection whose reason the queue did not write.
+const NO_REASON: &str = "no reason written";
 
 /// Every queued entry, of every lane.
 const QUEUED: &str = "refs/heads/queue/*";

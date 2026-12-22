@@ -1283,18 +1283,13 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
             .collect();
         let check_log = cfg.state_dir.join(format!("check.{}.log", entry.tag));
         let verdict = run_check(&cfg, &entry.tip, &check_log, get);
-        if verdict == Check::CouldNotRun {
-            for name in &entry.names {
-                left(name, &format!("the check could not run in {}", entry.tag));
-            }
-            say(&format!(
-                "{}: check could not run, counted against nobody",
-                entry.tag
-            ));
-            unjudged = true;
-            continue;
-        }
-        if verdict == Check::Red {
+        if verdict != Check::Pass {
+            unjudged |= verdict == Check::CouldNotRun;
+            let failed = if verdict == Check::Red {
+                "local check failed"
+            } else {
+                "the check could not run"
+            };
             let on_main = *main_check.get_or_insert_with(|| {
                 let log = cfg.state_dir.join(format!("check.main.{round}.log"));
                 if start_on(&git, &main_tip) {
@@ -1312,19 +1307,16 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
                     "the check could not run on main"
                 };
                 for name in &entry.names {
-                    left(
-                        name,
-                        &format!("local check failed in {}, but {why}", entry.tag),
-                    );
+                    left(name, &format!("{failed} in {}, but {why}", entry.tag));
                 }
                 say(&format!(
-                    "{}: local check failed, but {why}: counted against nobody",
+                    "{}: {failed}, but {why}: counted against nobody",
                     entry.tag
                 ));
                 continue;
             }
             for name in &entry.names {
-                left(name, &format!("local check failed in {}", entry.tag));
+                left(name, &format!("{failed} in {}", entry.tag));
             }
             if !ledger::record_failure(&cfg.state_dir, &chains, false, &format!("local:{round}")) {
                 eprintln!("queue-qbatch: cannot record the failure of {}", entry.tag);

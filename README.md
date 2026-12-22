@@ -134,7 +134,7 @@ What an entry is, and what keeps the queue from refusing it:
 | Replays are proven | each replayed commit must carry the added and removed lines of the reviewed one, and every declared `.toml`/`.json` list file must still parse |
 | Replays are marked | a chain replayed onto another commit than its base gains the trailer `Queue-Replayed: true`, on which `cidq run` regenerates generated files |
 | The repository's check runs on every entry | a red entry is not handed over; its chains go alone in the next round |
-| Only the entry's own fault counts | when an entry is red the check also runs once on main's tip; where that is red too, or the check could not run (not found, not executable, ended by a signal, an exit above 125), nothing is counted, and a check which could not run makes the round exit `1` |
+| Only the entry's own fault counts | when an entry does not pass, the check also runs once on main's tip; only where it passes there does the entry count. A check which could not run (not found, not executable, ended by a signal, an exit above 125) makes the round exit `1` |
 | Red twice | a tip that was red twice (or once, alone, in the queue) is set aside until it has a new tip |
 | No hand-over into a conflict | a chain whose refused entry conflicts with a queued entry, of any lane, waits until that one landed or left (`held` in the state directory) |
 | Already landed | a chain whose changes `origin/main` holds is recorded `already-in-main`, not called a conflict |
@@ -148,7 +148,7 @@ It needs git 2.45 or newer (`cherry-pick --empty=drop`).
 
 The check is `sh -c '<QUEUE_QBATCH_CHECK_CMD> "$1" "$2"' -- <work checkout> <tip>`, run in the work checkout with the entry checked out; exit `0` passes, `1` to `125` is red, anything else means it did not judge, and its output is kept in `<state>/check.<tag>.log`. Make it run what the queue's CI runs on the entry, as far as it can run here; a repository with generated files should include `cidq regen --check`.
 
-`--settle` takes in the queue's verdicts on a round that was handed over: an entry is landed when its tip is on `origin/main`, rejected when `queue-rejected/<lane>/<tag>` names it, waiting when `queue/<lane>/<tag>` does. While one waits nothing changes (exit `3`). Otherwise the chains of entries that did not land leave `sent`, a rejected entry counts against its chains only when the queue wrote that the reason is in the change itself (`refs/queue-reasons/<tip>/red`; `conflict` and `signed-paths` say where main or the queue stood, and an unknown or missing word counts nobody and the settle line says so), and the round is settled once.
+`--settle` takes in the queue's verdicts on a round that was handed over: an entry is landed when its tip is on `origin/main`, rejected when `queue-rejected/<lane>/<tag>` names it, waiting when `queue/<lane>/<tag>` does. While one waits nothing changes (exit `3`). Otherwise the chains of entries that did not land leave `sent`, a rejected entry counts against its chains only when the queue wrote that the reason is in the change itself (`refs/queue-reasons/<tip>/red`; `conflict` and `signed-paths` say where main or the queue stood, and an unknown word counts nobody; without any word the entry counts once, never as surely its chains' fault, unless it conflicts with main or with a queued entry), and the round is settled once.
 
 With `--dry-classify` only the candidates load and the counts line prints and logs; no checkout is created and nothing is pushed.
 
@@ -181,8 +181,8 @@ With `--dry-classify` only the candidates load and the counts line prints and lo
 ### Upgrading
 
 `qbatch --settle` counts a queue rejection only when the queue wrote its reason. Upgrade the program which runs the queue
-(`cidq run`) first: until it writes reasons, `--settle` counts every rejection against nobody, so a red entry is handed over
-again. The forge and its hooks must accept and delete refs below `refs/queue-reasons/`.
+(`cidq run`) first: until it writes reasons, `--settle` cannot tell a red entry from a refused signed change, so a red
+one is handed over twice and a good one may be set aside. The forge and its hooks must accept and delete refs below `refs/queue-reasons/`.
 
 ## `cidq waiting`
 
