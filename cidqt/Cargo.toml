@@ -5,13 +5,15 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "Queue operational tools: waiting-ref age check and generated-file regeneration"
+description = "Queue operational tools: waiting-ref age check, generated-file regeneration, dependents of a change"
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+regex = "1"
 tempfile.workspace = true
 time = { version = "0.3", default-features = false, features = ["parsing"] }
+toml = "1"
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 
 [dev-dependencies]

@@ -16,7 +16,7 @@ This letter holds the packages of the queue, each in a directory of one Cargo wo
 
 | Package | Kind | What |
 |---|---|---|
-| `cidq` | library and binary | `cidq land <sha40>`, `cidq land-remote <sha40>`, `cidq run`, `cidq waiting`, `cidq regen [--config <path>] [--list \| --check]`, `cidq qbatch <round> [--dry-classify \| --settle]`, `cidq qbatch --retry <name>…` |
+| `cidq` | library and binary | `cidq land <sha40>`, `cidq land-remote <sha40>`, `cidq run`, `cidq waiting`, `cidq regen [--config <path>] [--list \| --check]`, `cidq qbatch <round> [--dry-classify \| --settle]`, `cidq qbatch --retry <name>…`, `cidq dependents plan <repositories.json> <store> <change>...` |
 | `cidqt` | library | the library behind `cidq waiting` (its waiting-ref age probe) and `cidq regen` (its declared generated-file regeneration) |
 | `cidqglass` | library and binary | `queue-break-glass` (the one manual path to main; standalone, depending on neither `cidq` nor `cidf`) |
 | `cfrgq` | library | the landing queue and read-only facts port of `cfrg` |
@@ -347,6 +347,45 @@ command, `{repo}` is replaced by the repository root and, for `list_cmd`, `{rev}
 | plain (no flag) | rewrite every stale generated file (up to three rounds, until a round changes nothing), render the adapters when a `ccid` is found, and print every path written or rendered |
 
 Configuration problems and bad flags are exit `2`.
+
+## `cidq dependents plan <repositories.json> <store> <change>...`
+
+Says which repositories a change to a producer reaches, before it lands. It builds nothing and writes nothing but its own
+copies of the listed repositories.
+
+- `<repositories.json>`: a JSON file whose object `repositories` is keyed by `owner/name`.
+- `<store>`: a directory for bare copies of those repositories (`<owner>/<name>.git`): the newest commit of main and its
+  trees, file contents as they are first read.
+- `<change>`: `owner/name` (who uses it), or `owner/name=<git dir>@<revision>` (a commit of a local repository that is to
+  become main). Several changes are one set.
+
+A dependent is a repository whose committed `Cargo.lock` takes a changed repository from its main, or that takes a
+dependent from its main. A lock names the whole dependency tree of the day it was written, so what a taken package now
+takes by path, and what a taken repository now follows, is added. A dependent is skipped only when every changed file is surely unread by it:
+documents and CI files no source includes or names with `../`, a package it does not reach, a `Cargo.lock`. A root `Cargo.toml`, a
+package it takes that is gone or renamed, a build script or an `include!` that cannot be followed all mean: test.
+
+| Line (each starts with `dependents: `) | Meaning |
+|---|---|
+| `change <repo> <main>..<commit>, <n> files` | what the candidate changes against main |
+| `test <repo>: the change` | the changed repository itself |
+| `test <repo>@<main>: follows <producers>` | a dependent to build and test |
+| `skip <repo>: reads none of the changed files of <producers>` | |
+| `pinned <repo>: <producer> at <reference>, not tested` | a `rev`, `tag` or other branch: the landing does not reach it |
+| `unseen <repo>: <manifest> takes <producer> and has no Cargo.lock` | a user the locks cannot show in full |
+| `spelling <repo>: <address> counts as the listed <name>` | the same name under another owner, as after a move: counted as a use |
+| `unlisted <repo>: <address> is not a listed repository` | a source of the forge, or of an owner with listed repositories, under a name the declaration does not know |
+| `unread <repo>: <reason>` | a listed repository that could not be read; it could be a dependent |
+
+The last line counts them. Exit `0`: every listed repository was read; `1`: one was not, or a changed one was not (the forge answers a repository
+that does not exist and one that may not be read alike, so neither is guessed away); `2`: a wrong call or
+configuration. A repository whose `main` did not move costs one request: what was read of a commit stays in the store, and a damaged
+copy is read anew. At most 16 are asked at a time; a 429 halves that, it comes back one by one, and the call is made
+again after the answer's `Retry-After`, else after 5, 10, 20 and 40 seconds.
+
+| Variable | Meaning |
+|---|---|
+| `QUEUE_FORGE` | the forge's web address; a repository is `<QUEUE_FORGE>/<owner>/<name>.git`, read with git's own credentials |
 
 ## `queue-break-glass [--forge URL] [--repo OWNER/NAME] [--user NAME] [--token-sops FILE] [--log FILE] [--config FILE] -- COMMAND...`
 

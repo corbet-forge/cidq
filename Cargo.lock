@@ -274,10 +274,12 @@ dependencies = [
 name = "cidqt"
 version = "0.2.4"
 dependencies = [
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
  "time",
+ "toml",
  "ureq",
 ]
 

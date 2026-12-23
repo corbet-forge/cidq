@@ -1,9 +1,9 @@
 //! `cidq`: the landing queue. `cidq land <sha40>`, `cidq land-remote <sha40>`, `cidq waiting` and
-//! `cidq regen [--config <path>] [--list | --check]`; see the README.
+//! `cidq regen [--config <path>] [--list | --check]`; `cidq dependents …`; see the README.
 use cidq::land;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40> | cidq run | cidq waiting | cidq regen [--config <path>] [--list | --check] | cidq qbatch <round> [--dry-classify | --settle] | cidq qbatch --retry <name>…";
+const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40> | cidq run | cidq waiting | cidq regen [--config <path>] [--list | --check] | cidq qbatch <round> [--dry-classify | --settle] | cidq qbatch --retry <name>… | cidq dependents plan <repositories.json> <store> <owner/name>[=<git dir>@<revision>]...";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -18,6 +18,11 @@ fn main() -> ExitCode {
             let mut stdout = std::io::stdout().lock();
             let mut stderr = std::io::stderr().lock();
             cidqt::waiting::run(&env, &mut stdout, &mut stderr)
+        }
+        Some("dependents") => {
+            let mut stdout = std::io::stdout().lock();
+            let mut stderr = std::io::stderr().lock();
+            cidqt::dependents::run(&args[1..], &env, &mut stdout, &mut stderr)
         }
         Some("regen") => {
             let mut stdout = std::io::stdout().lock();
