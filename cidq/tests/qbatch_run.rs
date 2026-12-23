@@ -1183,6 +1183,41 @@ fn a_red_main_counts_against_nobody() {
     assert_eq!(r.names("sent"), vec!["chain-repair"]);
 }
 
+/// A red on an entry of one chain is not asked for again while main and the chain stand: the
+/// check does not run a second time. A new main is new sources.
+#[test]
+fn a_red_chain_alone_is_checked_again_only_on_a_new_main() {
+    let r = Round::new();
+    let red = r.chain("chain-red", &[("red.txt", "red\n")]);
+    r.summary(&[("chain-red".to_owned(), red, "bob")]);
+    let checked = |tag: &str| r.state.join(format!("check.{tag}.log")).exists();
+    assert_eq!(r.round("r1"), 0);
+    assert!(checked("gr1x1"));
+
+    assert_eq!(r.round("r2"), 0);
+    assert!(!checked("gr2x1"), "the same sources were checked again");
+    let out = r.read(&r.state.join("out"));
+    assert!(
+        out.contains("chain-red\tred on this main: not checked again"),
+        "{out}"
+    );
+    assert_eq!(
+        r.read(&r.state.join("fails")).lines().count(),
+        1,
+        "counted once"
+    );
+
+    move_main(&r, "seed", &[("other.nix", "1\n")]);
+    assert_eq!(r.round("r3"), 0);
+    assert!(checked("gr3x1"), "a new main was not checked");
+    assert_eq!(r.round("r4"), 0);
+    let out = r.read(&r.state.join("out"));
+    assert!(
+        out.contains("chain-red\tset aside: red twice at this tip"),
+        "{out}"
+    );
+}
+
 /// Another lane's entry, not landed yet, appends to the same list: the queue refuses ours.
 /// The chain waits for that entry instead of being handed over into the same conflict.
 #[test]

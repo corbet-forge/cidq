@@ -10,6 +10,8 @@
 //!   ([`crate::batch::reason_word`]).
 //!   A tip with weight 1 goes alone in the next round; with weight 2 it is set aside until
 //!   it has a new tip.
+//! * `red` — `name<TAB>chain tip<TAB>main tip`: the check was red on an entry of this chain alone on
+//!   that main. The same two tips are not checked again: it would be the same sources.
 //! * `held` — `name<TAB>chain tip<TAB>queue ref<TAB>tip<TAB>files…`: the chain's entry was
 //!   refused for no fault of its own and conflicts with that queued entry; the chain waits
 //!   until it landed or left.
@@ -53,6 +55,24 @@ pub(crate) fn failures(state: &Path) -> HashMap<(String, String), u32> {
         }
     }
     out
+}
+
+/// The `(name, chain tip)` whose own entry was red on the main tip `main`.
+pub(crate) fn red_on(state: &Path, main: &str) -> HashSet<(String, String)> {
+    read(&state.join("red"))
+        .lines()
+        .filter_map(|line| {
+            let mut f = line.split('\t');
+            let chain = (f.next()?.to_owned(), f.next()?.to_owned());
+            (f.next() == Some(main)).then_some(chain)
+        })
+        .collect()
+}
+
+/// Record that the check was red on an entry of `chain` alone on the main tip `main`.
+pub(crate) fn record_red(state: &Path, chain: &(String, String), main: &str) -> bool {
+    let (name, tip) = chain;
+    append_text(&state.join("red"), &format!("{name}\t{tip}\t{main}\n"))
 }
 
 /// Whether a tip with this weight is set aside.

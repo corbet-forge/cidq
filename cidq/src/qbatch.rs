@@ -1234,6 +1234,7 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
         );
     }
 
+    let red_here = ledger::red_on(&cfg.state_dir, &main_tip);
     // The check's verdict on main's own tip, asked once, when the first entry is red.
     let mut main_check: Option<Check> = None;
     let mut unjudged = false;
@@ -1279,6 +1280,23 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
         if taken.is_empty() {
             continue;
         }
+        let chains: Vec<(String, String)> = taken
+            .iter()
+            .map(|c| (c.name.clone(), c.tip.clone()))
+            .collect();
+        // A red on unchanged sources is not asked for again: a new main or a new tip is.
+        if let [only] = chains.as_slice() {
+            if red_here.contains(only) {
+                left(
+                    &only.0,
+                    "red on this main: not checked again until main or the chain moves",
+                );
+                say(&format!(
+                    "{tag}: red on this main already: not checked again"
+                ));
+                continue;
+            }
+        }
         let tip = match head(&git) {
             Ok(tip) => tip,
             Err(_) => {
@@ -1291,10 +1309,6 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
             tip,
             names: taken.iter().map(|c| c.name.clone()).collect(),
         };
-        let chains: Vec<(String, String)> = taken
-            .iter()
-            .map(|c| (c.name.clone(), c.tip.clone()))
-            .collect();
         let check_log = cfg.state_dir.join(format!("check.{}.log", entry.tag));
         let verdict = run_check(&cfg, &entry.tip, &check_log, get);
         if verdict != Check::Pass {
@@ -1312,6 +1326,16 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
                     Check::CouldNotRun
                 }
             });
+            // The check judged the entry red, and could run on main too: the machine is not in doubt.
+            if let [only] = chains.as_slice() {
+                if verdict == Check::Red
+                    && on_main != Check::CouldNotRun
+                    && !ledger::record_red(&cfg.state_dir, only, &main_tip)
+                {
+                    eprintln!("queue-qbatch: cannot record the red of {}", entry.tag);
+                    return 1;
+                }
+            }
             // Only a check which passes on main says that the entry is at fault.
             if on_main != Check::Pass {
                 unjudged |= on_main == Check::CouldNotRun;

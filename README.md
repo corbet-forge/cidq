@@ -157,7 +157,7 @@ With `--dry-classify` only the candidates load and the counts line prints and lo
 |---|---|
 | `QUEUE_QBATCH_CHAINS` | required: where the chains and their `SUMMARY.tsv` live |
 | `QUEUE_QBATCH_REPO`, `QUEUE_REPO` | one is required: the repository as `owner/name`, named in verdict lines |
-| `QUEUE_QBATCH_STATE` | required: the one state directory (`log`, `out`, `refs`, `sent`, `members`, `fails`, `held`, `settled`, an optional `skip`) |
+| `QUEUE_QBATCH_STATE` | required: the one state directory (`log`, `out`, `refs`, `sent`, `members`, `fails`, `red`, `held`, `settled`, an optional `skip`) |
 | `QUEUE_QBATCH_VERDICTS_FILE` | required: where verdict lines of accepted chains are appended |
 | `QUEUE_QBATCH_CHECK_CMD` | required unless `--dry-classify`: the check of one entry, run as `<it> <work checkout> <tip>` |
 | `QUEUE_QBATCH_PUSH_CMD` | required unless `--dry-classify`: the hand-over command run as `<it> <tag> <tip>` |
