@@ -39,7 +39,8 @@ pub const REPLAYED_TRAILER: &str = "Queue-Replayed: true";
 /// Where the reason of a rejection is written: `<REASONS>/<tip>/<word>`, pointing at the tip.
 pub const REASONS: &str = "refs/queue-reasons";
 
-/// The one word of [`REASONS`] which lies in the change itself; every other says where main or the queue stood.
+/// The one word of [`REASONS`] which lies in the change itself; every other says where main or the queue stood,
+/// or (`generator`) leaves open which of them failed.
 pub const REASON_RED: &str = "red";
 
 /// The machine-readable word for why an entry was refused.
@@ -48,6 +49,7 @@ pub fn reason_word(reason: &cidn::Reason) -> &'static str {
         cidn::Reason::Conflict => "conflict",
         cidn::Reason::SignedPaths { .. } => "signed-paths",
         cidn::Reason::Red { .. } => REASON_RED,
+        cidn::Reason::Generator { .. } => "generator",
     }
 }
 
