@@ -1065,7 +1065,12 @@ fn a_dropped_hand_over_is_tried_again_and_is_no_verdict() {
 /// reason it writes says whether the fault is in the change.
 #[test]
 fn a_rejection_counts_only_for_a_reason_in_the_change() {
-    for word in [Some("signed-paths"), Some("conflict"), Some("new-word")] {
+    for word in [
+        Some("signed-paths"),
+        Some("conflict"),
+        Some("generator"),
+        Some("new-word"),
+    ] {
         let r = Round::new();
         let a = r.chain("chain-a", &[("a.nix", "a\n")]);
         r.summary(&[("chain-a".to_owned(), a, "alice")]);
@@ -1089,6 +1094,32 @@ fn a_rejection_counts_only_for_a_reason_in_the_change() {
         assert_eq!(r.round("r2"), 0);
         assert_eq!(r.names("sent"), vec!["chain-a"], "{word:?}");
     }
+}
+
+/// A batch lane which is the generator lane is refused at start, by the round and by the settling.
+#[test]
+fn the_generator_lane_is_no_batch_lane() {
+    let r = Round::new();
+    let a = r.chain("chain-a", &[("a.nix", "a\n")]);
+    r.summary(&[("chain-a".to_owned(), a, "alice")]);
+    let lane = r.vars()["QUEUE_QBATCH_LANE"].clone();
+    let exit = |generator: &str, settle: bool| {
+        let mut vars = r.vars();
+        vars.insert("QUEUE_GENERATOR_LANE".to_owned(), generator.to_owned());
+        let get = move |name: &str| vars.get(name).cloned();
+        if settle {
+            cidq::qbatch::settle(&get, "r1")
+        } else {
+            cidq::qbatch::run(&get, "r1", false, NOW)
+        }
+    };
+    for generator in [lane.clone(), format!("{lane}/")] {
+        assert_eq!(exit(&generator, false), 2, "{generator}");
+        assert_eq!(exit(&generator, true), 2, "{generator}");
+    }
+    assert!(r.names("sent").is_empty(), "nothing was handed over");
+    assert_eq!(exit(&format!("{lane}x"), false), 0, "another lane");
+    assert_eq!(r.names("sent"), vec!["chain-a"]);
 }
 
 /// A check which does not judge is no verdict: nothing is counted and the round says so.

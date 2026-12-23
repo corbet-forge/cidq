@@ -69,6 +69,7 @@ pub struct Config {
     pub shadow_workflows: String,
     pub signed_paths: String,
     pub generated_cmd: String,
+    pub generator_lane: String,
     pub max_batch: usize,
     pub ci_wait: u64,
     pub poll: u64,
@@ -97,6 +98,7 @@ impl Config {
         let shadow_workflows = nonempty(get, "QUEUE_SHADOW_WORKFLOWS").unwrap_or_default();
         let signed_paths = nonempty(get, "QUEUE_SIGNED_PATHS").unwrap_or_default();
         let generated_cmd = nonempty(get, "QUEUE_GENERATED_CMD").unwrap_or_default();
+        let generator_lane = nonempty(get, "QUEUE_GENERATOR_LANE").unwrap_or_default();
         let max_batch = num(get, "QUEUE_MAX_BATCH", 20).max(0) as usize;
         let ci_wait = num(get, "QUEUE_CI_WAIT", 3600).max(0) as u64;
         let poll = num(get, "QUEUE_POLL", 15).max(0) as u64;
@@ -121,6 +123,7 @@ impl Config {
             shadow_workflows,
             signed_paths,
             generated_cmd,
+            generator_lane,
             max_batch,
             ci_wait,
             poll,
@@ -146,6 +149,7 @@ impl Config {
         BatchConfig {
             signed_paths: self.signed_paths.clone(),
             generated_cmd: self.generated_cmd.clone(),
+            generator_lane: self.generator_lane.clone(),
             max_batch: self.max_batch,
             automation_trailer: self.automation_trailer.clone(),
         }

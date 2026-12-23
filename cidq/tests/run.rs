@@ -574,6 +574,7 @@ fn cfg_for(_f: &Fixture, lander: &str) -> Config {
         shadow_workflows: String::new(),
         signed_paths: String::new(),
         generated_cmd: String::new(),
+        generator_lane: String::new(),
         max_batch: 20,
         ci_wait: 4,
         poll: 1,

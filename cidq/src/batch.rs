@@ -6,8 +6,9 @@
 //!
 //! * The commit-status POST goes through `cidf::Api` (via the sink), not `curl`; a refused status is
 //!   non-fatal and said, as the shell's `status` does (`StatusNotSet`).
-//! * [`Batch::queue_ref_gone`] writes its line to standard error, as the shell's `>&2`; every other line
-//!   goes to the sink's `say` (standard output for [`cidn::ForgeStatusSink`]).
+//! * [`Batch::queue_ref_gone`] writes its line to standard error, as the shell's `>&2`, and so does the
+//!   end of a failed generator's error output; every other line goes to the sink's `say` (standard output
+//!   for [`cidn::ForgeStatusSink`]).
 //! * [`Batch::reject`]'s refusal status carries `reason.text()` of the typed [`cidn::Reason`], and its
 //!   log line is [`cidn::Notice::RejectRefusedLog`]; a successful rejection is
 //!   [`cidn::Notice::Rejected`] (line first, then the `failure` status).
@@ -17,7 +18,9 @@
 //!   the generator, and commits once with `queue: <ref> (generated files regenerated: <paths>)`.
 //! * [`regen_after_merge`] runs only when the batch contains a merge commit or a
 //!   `Generated-by: flake-update` trailer, never commits a signed path, and stamps its commit with a
-//!   `Queue-Automation:` trailer (configurable; default `cidq run regen_after_merge`).
+//!   `Queue-Automation:` trailer (configurable; default `cidq run regen_after_merge`). When the generator
+//!   fails there, an entry of the generator lane ([`BatchConfig::generator_lane`]) that is alone in its
+//!   batch is rejected with the generator's error.
 //! * [`build`] returns the kept refs in batch order; a rejection inside `build` is the same atomic push
 //!   as [`Batch::reject`] (cf. spec rule 4: one atomic push, never a ref left with neither name).
 //! * [`waiting`] orders by committer date ascending and caps at `max_batch`, matching
@@ -25,9 +28,9 @@
 //!   listing itself is taken from the fetched remote refs).
 
 use crate::gitproc::Git;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The default `Queue-Automation:` trailer of a regen-after-merge commit.
@@ -42,6 +45,9 @@ pub const REASONS: &str = "refs/queue-reasons";
 /// The one word of [`REASONS`] which lies in the change itself; every other says where main or the queue stood,
 /// or (`generator`) leaves open which of them failed.
 pub const REASON_RED: &str = "red";
+
+/// How many lines of a failed generator's error output are shown.
+const ERROR_TAIL_LINES: usize = 40;
 
 /// The machine-readable word for why an entry was refused.
 pub fn reason_word(reason: &cidn::Reason) -> &'static str {
@@ -60,6 +66,10 @@ pub struct BatchConfig {
     pub signed_paths: String,
     /// `QUEUE_GENERATED_CMD`: the opaque generator command (`--list` prints its paths). Empty: none.
     pub generated_cmd: String,
+    /// `QUEUE_GENERATOR_LANE`: the lane under `queue/` whose entries change what the generated files are made
+    /// from, so that one of them cannot be green when the generator fails on it. Empty: no such lane, and a
+    /// failed generator rejects nobody.
+    pub generator_lane: String,
     /// `QUEUE_MAX_BATCH`: the most refs one batch takes (default 20 in the shell).
     pub max_batch: usize,
     /// The `Queue-Automation:` trailer of a regen-after-merge commit.
@@ -77,6 +87,7 @@ impl BatchConfig {
         Self {
             signed_paths: signed_paths.to_owned(),
             generated_cmd: generated_cmd.to_owned(),
+            generator_lane: String::new(),
             max_batch,
             automation_trailer: DEFAULT_AUTOMATION_TRAILER.to_owned(),
         }
@@ -88,6 +99,16 @@ impl BatchConfig {
     }
 }
 
+/// Whether `entry` (`lane/topic`) lies in `lane`, written with or without its closing `/`. No entry lies in an
+/// empty lane.
+pub(crate) fn in_lane(entry: &str, lane: &str) -> bool {
+    let lane = lane.trim_end_matches('/');
+    !lane.is_empty()
+        && entry
+            .strip_prefix(lane)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// One batch-building run: git in one directory, notices to one sink.
 pub struct Batch<'a> {
     git: Git,
@@ -95,8 +116,8 @@ pub struct Batch<'a> {
     dir: Option<PathBuf>,
     sink: &'a dyn cidn::Sink,
     cfg: BatchConfig,
-    /// Where the `QueueRefGone` line goes (the shell's stderr).
-    gone_sink: Box<dyn FnMut(&str) + 'a>,
+    /// The shell's standard error: the `QueueRefGone` line and the end of a failed generator's error output.
+    stderr_sink: Box<dyn FnMut(&str) + 'a>,
     /// The entries whose rejection's reason the forge did not take.
     unwritten: Vec<String>,
 }
@@ -111,13 +132,13 @@ impl<'a> Batch<'a> {
             sink,
             cfg,
             unwritten: Vec::new(),
-            gone_sink: Box::new(|line| {
+            stderr_sink: Box::new(|line| {
                 let _ = writeln!(std::io::stderr(), "{line}");
             }),
         }
     }
 
-    /// [`Batch::in_dir`] with the `QueueRefGone` line routed to `gone`; for tests that capture it.
+    /// [`Batch::in_dir`] with the lines for standard error routed to `gone`; for tests that capture them.
     pub fn in_dir_with_gone_sink<F>(
         dir: &Path,
         token: &str,
@@ -134,7 +155,7 @@ impl<'a> Batch<'a> {
             sink,
             cfg,
             unwritten: Vec::new(),
-            gone_sink: Box::new(gone),
+            stderr_sink: Box::new(gone),
         }
     }
 
@@ -182,7 +203,7 @@ impl<'a> Batch<'a> {
                 entry: entry.to_owned(),
             };
             if let Some(line) = notice.line() {
-                (self.gone_sink)(&line);
+                (self.stderr_sink)(&line);
             }
             return None;
         }
@@ -294,7 +315,7 @@ impl<'a> Batch<'a> {
                 return false;
             }
         }
-        if run_shell(&self.git_dir(), &self.cfg.generated_cmd, None) != 0 {
+        if run_shell(&self.git_dir(), &self.cfg.generated_cmd) != 0 {
             return false;
         }
         for p in &gen {
@@ -330,7 +351,10 @@ impl<'a> Batch<'a> {
     /// [`regen_after_merge`]: after the refs are merged, regenerate once when the batch holds a merge
     /// commit, a replayed commit ([`REPLAYED_TRAILER`]) or a `Generated-by: flake-update` trailer. A
     /// failed generator, a touched signed path or a refused commit leaves the batch as merged; it never fails the run. Returns `true` committed.
-    pub fn regen_after_merge(&self, kept: &[String]) -> bool {
+    ///
+    /// One case changes `kept`: the generator fails and the batch is one entry of the generator lane. That entry is
+    /// rejected with the generator's error ([`cidn::Reason::Generator`]) and `kept` is left empty.
+    pub fn regen_after_merge(&mut self, kept: &mut Vec<String>) -> bool {
         if self.cfg.generated_cmd.trim().is_empty() {
             return false;
         }
@@ -338,19 +362,17 @@ impl<'a> Batch<'a> {
             return false;
         }
         let t0 = now_secs();
-        let Some(gen) = self.generated_list() else {
-            self.reset_hard();
-            self.say_notice(&cidn::Notice::RegenerationFailed);
-            return false;
-        };
-        if gen.is_empty() {
-            self.reset_hard();
-            self.say_notice(&cidn::Notice::RegenerationFailed);
+        let list = format!("{} --list", self.cfg.generated_cmd);
+        let (code, out, errors) = run_shell_errors(&self.git_dir(), &list, Stdio::piped());
+        let gen = listed_paths(&out);
+        if code != 0 || gen.is_empty() {
+            self.regeneration_failed(kept, &errors);
             return false;
         }
-        if run_shell(&self.git_dir(), &self.cfg.generated_cmd, Some(true)) != 0 {
-            self.reset_hard();
-            self.say_notice(&cidn::Notice::RegenerationFailed);
+        let (code, _, errors) =
+            run_shell_errors(&self.git_dir(), &self.cfg.generated_cmd, Stdio::null());
+        if code != 0 {
+            self.regeneration_failed(kept, &errors);
             return false;
         }
         let changed = self.changed_paths(&gen);
@@ -396,6 +418,28 @@ impl<'a> Batch<'a> {
             seconds: now_secs() - t0,
         });
         true
+    }
+
+    /// The generator of [`Batch::regen_after_merge`] failed: the checkout is put back and the end of its error
+    /// output is shown. An entry of the generator lane that is alone in its batch is rejected with the error. In
+    /// every other case the batch stays as merged: the failure may be another entry's, and the bisection of a red
+    /// batch brings that entry here alone.
+    fn regeneration_failed(&mut self, kept: &mut Vec<String>, errors: &str) {
+        self.reset_hard();
+        let lines: Vec<&str> = errors.split_terminator('\n').collect();
+        for line in &lines[lines.len().saturating_sub(ERROR_TAIL_LINES)..] {
+            (self.stderr_sink)(line);
+        }
+        match kept.as_slice() {
+            [entry] if in_lane(entry, &self.cfg.generator_lane) => {
+                let reason = cidn::Reason::Generator {
+                    error: error_line(errors).to_owned(),
+                };
+                self.reject(entry, &reason);
+                kept.clear();
+            }
+            _ => self.say_notice(&cidn::Notice::RegenerationFailed),
+        }
     }
 
     /// `nothing_to_land REF`: the ref adds nothing to main: said, statused success, and dropped.
@@ -513,7 +557,7 @@ impl<'a> Batch<'a> {
             }
         }
         if !kept.is_empty() {
-            self.regen_after_merge(&kept);
+            self.regen_after_merge(&mut kept);
         }
         kept
     }
@@ -582,12 +626,7 @@ impl<'a> Batch<'a> {
         if code != 0 {
             return None;
         }
-        Some(
-            out.lines()
-                .map(|l| l.trim().to_owned())
-                .filter(|l| !l.is_empty())
-                .collect(),
-        )
+        Some(listed_paths(&out))
     }
 
     fn changed_paths(&self, gen: &[String]) -> Vec<String> {
@@ -663,23 +702,75 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Run an opaque shell command in `dir` (the generator). As in the shell (`eval "$cmd" >/dev/null`
-/// in `resolve_generated`, `>/dev/null 2>&1` in `regen_after_merge`), the generator's own output is
-/// discarded; only its exit code is read. `quiet_stderr` mirrors the shell's two call sites.
-fn run_shell(dir: &Option<PathBuf>, cmd: &str, quiet_stderr: Option<bool>) -> i32 {
+/// Run an opaque shell command in `dir` (the generator), as the shell's `eval "$cmd" >/dev/null` in
+/// `resolve_generated`: its output is discarded, its error goes through, its exit code is read.
+fn run_shell(dir: &Option<PathBuf>, cmd: &str) -> i32 {
     let mut c = Command::new("sh");
     c.args(["-c", cmd]);
     if let Some(d) = dir {
         c.current_dir(d);
     }
-    c.stdout(std::process::Stdio::null());
-    if quiet_stderr == Some(true) {
-        c.stderr(std::process::Stdio::null());
-    }
+    c.stdout(Stdio::null());
     match c.status() {
         Ok(s) => crate::gitproc::code_of(s),
         Err(_) => 127,
     }
+}
+
+/// One run of the generator in `regen_after_merge`: its exit code, what it wrote to `stdout` (when that is a
+/// pipe) and its error output. The error goes to a file, as the shell's `2>"$err"`, so a process the generator
+/// leaves behind cannot hold the run open. Without a temporary file the run happens all the same, unheard.
+fn run_shell_errors(dir: &Option<PathBuf>, cmd: &str, stdout: Stdio) -> (i32, String, String) {
+    let mut c = Command::new("sh");
+    c.args(["-c", cmd]);
+    if let Some(d) = dir {
+        c.current_dir(d);
+    }
+    c.stdout(stdout);
+    let mut file = tempfile::tempfile().ok();
+    match file.as_ref().and_then(|f| f.try_clone().ok()) {
+        Some(handle) => c.stderr(Stdio::from(handle)),
+        None => c.stderr(Stdio::null()),
+    };
+    let (code, out) = match c.output() {
+        Ok(out) => (
+            crate::gitproc::code_of(out.status),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        ),
+        Err(_) => (127, String::new()),
+    };
+    let mut errors = Vec::new();
+    if let Some(f) = file.as_mut() {
+        if f.seek(SeekFrom::Start(0)).is_ok() {
+            let _ = f.read_to_end(&mut errors);
+        }
+    }
+    (code, out, String::from_utf8_lossy(&errors).into_owned())
+}
+
+/// The paths `--list` printed, one per line.
+fn listed_paths(out: &str) -> Vec<String> {
+    out.lines()
+        .map(|l| l.trim().to_owned())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// The one line of a failed generator's error output that a rejection shows: the last one that begins, after
+/// spaces, with `error:`, `fatal:` or `regen-generated:` and goes on; else the last line that is not empty; else
+/// `no output`.
+fn error_line(errors: &str) -> &str {
+    let named = |line: &&str| {
+        let line = line.trim_start_matches(' ');
+        ["error:", "fatal:", "regen-generated:"]
+            .iter()
+            .any(|p| line.strip_prefix(p).is_some_and(|rest| !rest.is_empty()))
+    };
+    let lines = || errors.split_terminator('\n').rev();
+    lines()
+        .find(named)
+        .or_else(|| lines().find(|l| !l.is_empty()))
+        .unwrap_or("no output")
 }
 
 fn run_shell_capture(dir: &Option<std::path::PathBuf>, cmd: &str) -> (i32, String) {
@@ -695,5 +786,55 @@ fn run_shell_capture(dir: &Option<std::path::PathBuf>, cmd: &str) -> (i32, Strin
             String::from_utf8_lossy(&out.stdout).into_owned(),
         ),
         Err(_) => (127, String::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{error_line, in_lane};
+
+    #[test]
+    fn an_entry_lies_in_a_lane_by_its_whole_first_part() {
+        for lane in ["gen", "gen/"] {
+            assert!(in_lane("gen/abc", lane), "{lane}");
+            assert!(!in_lane("genx/abc", lane), "{lane}");
+            assert!(!in_lane("gen", lane), "{lane}");
+        }
+        assert!(!in_lane("gen/abc", ""));
+        assert!(!in_lane("gen/abc", "/"));
+    }
+
+    #[test]
+    fn the_line_shown_is_the_last_that_names_an_error() {
+        for (errors, line) in [
+            ("error: one\nerror: two\ntrace: later\n", "error: two"),
+            (
+                "error:\n       error: indented\n\n",
+                "       error: indented",
+            ),
+            ("fatal: unable to access\nmore\n", "fatal: unable to access"),
+            (
+                "regen-generated: stale\nwarning: x\n",
+                "regen-generated: stale",
+            ),
+        ] {
+            assert_eq!(error_line(errors), line, "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn without_such_a_line_it_is_the_last_that_is_not_empty() {
+        for (errors, line) in [
+            // nothing after the colon, a tab before the word and a word inside a line name no error
+            ("error:\nlast words\n\n", "last words"),
+            ("\terror: tabbed\nafter\n", "after"),
+            ("note: error: inside\n", "note: error: inside"),
+            ("first\n  \n", "  "),
+            ("no line end", "no line end"),
+            ("", "no output"),
+            ("\n\n", "no output"),
+        ] {
+            assert_eq!(error_line(errors), line, "{errors:?}");
+        }
     }
 }

@@ -1044,6 +1044,16 @@ enum Check {
     CouldNotRun,
 }
 
+/// Why the batch queue may not use `lane`: it is the generator lane of the landing queue, or lies in it.
+fn lane_clash(lane: &str, get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let generator = get("QUEUE_GENERATOR_LANE")?;
+    crate::batch::in_lane(&format!("{lane}/"), &generator).then(|| {
+        format!(
+            "QUEUE_QBATCH_LANE ({lane}) is the generator lane (QUEUE_GENERATOR_LANE={generator}): a rejection over a failed generator counts against nobody, so an entry would go round without end; give the batch queue a lane of its own"
+        )
+    })
+}
+
 /// The repository's check of `tip`, checked out in the work checkout; its output goes to `log`.
 fn run_check(cfg: &Config, tip: &str, log: &Path, get: &dyn Fn(&str) -> Option<String>) -> Check {
     let work = cfg.work_dir.to_string_lossy();
@@ -1101,6 +1111,10 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
     }
     if non_empty("QUEUE_QBATCH_VERDICTS_FILE").is_none() {
         return missing("QUEUE_QBATCH_VERDICTS_FILE");
+    }
+    if let Some(why) = non_empty("QUEUE_QBATCH_LANE").and_then(|lane| lane_clash(&lane, get)) {
+        eprintln!("queue-qbatch: {why}");
+        return 2;
     }
     let cfg = match Config::from_env(get) {
         Ok(c) => c,

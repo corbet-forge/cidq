@@ -94,7 +94,7 @@ to run alone), and lands a green batch through `$QUEUE_LAND_CMD`. The verdict of
 waiting refs to a fresh `queue.yml` run after 50 rounds or when the hold budget is spent, and gives up after the same refs fail twice on the same picture (a follow-up
 run at `attempt + 1`, or a final failed-twice line from the second attempt on). A workflow dispatch the forge drops (a broken connection, a `5xx`) is tried three times,
 and not again once the batch commit's run is there. Generated files are regenerated in one commit when the batch holds a merge commit, a `Queue-Replayed: true` trailer
-(see `cidq qbatch`) or a `Generated-by: flake-update` trailer. A rejection writes its reason as `refs/queue-reasons/<tip>/<word>` (`red`, `conflict` or `signed-paths`); each run first deletes
+(see `cidq qbatch`) or a `Generated-by: flake-update` trailer. When the generator fails there, the batch stays as merged and the run goes on; only an entry of the generator lane (`QUEUE_GENERATOR_LANE`: the lane under `queue/` whose entries change what the generated files are made from, so that one of them cannot be green without them) that is alone in its batch is rejected, with one line of the generator's error. With no such lane configured nobody is rejected. A rejection writes its reason as `refs/queue-reasons/<tip>/<word>` (`red`, `conflict`, `signed-paths` or `generator`); each run first deletes
 the reasons whose tip is no longer that of a waiting or a rejected entry. Exit `0` normally — including a give-up and a hand-over — and `1` when the first lock
 acquire fails because another run holds the lock, when a required variable is missing, or, after its work, when the forge did
 not take the reason of a rejection (the entry is rejected all the same; the last line names it).
@@ -109,6 +109,7 @@ string with arguments works.
 | `QUEUE_CI_WORKFLOWS` | optional: the gating workflows, separated by spaces; default `ci.yml` |
 | `QUEUE_SHADOW_WORKFLOWS` | optional: shadow workflows run beside the gating ones; default empty |
 | `QUEUE_SIGNED_PATHS`, `QUEUE_GENERATED_CMD` | optional: passed into batch building (signed paths, and the generated-files check command); default empty |
+| `QUEUE_GENERATOR_LANE` | optional: the generator lane, see above; default empty |
 | `QUEUE_MAX_BATCH` | optional: the most refs in one batch; default `20` |
 | `QUEUE_CI_WAIT`, `QUEUE_POLL` | optional: seconds to wait for a batch's CI, and to poll between checks; defaults `3600` and `15` |
 | `QUEUE_RUN_ID` | optional: this run's id (the lock and batch refs); default the own pid |
@@ -148,7 +149,7 @@ It needs git 2.45 or newer (`cherry-pick --empty=drop`).
 
 The check is `sh -c '<QUEUE_QBATCH_CHECK_CMD> "$1" "$2"' -- <work checkout> <tip>`, run in the work checkout with the entry checked out; exit `0` passes, `1` to `125` is red, anything else means it did not judge, and its output is kept in `<state>/check.<tag>.log`. Make it run what the queue's CI runs on the entry, as far as it can run here; a repository with generated files should include `cidq regen --check`.
 
-`--settle` takes in the queue's verdicts on a round that was handed over: an entry is landed when its tip is on `origin/main`, rejected when `queue-rejected/<lane>/<tag>` names it, waiting when `queue/<lane>/<tag>` does. While one waits nothing changes (exit `3`). Otherwise the chains of entries that did not land leave `sent`, a rejected entry counts against its chains only when the queue wrote that the reason is in the change itself (`refs/queue-reasons/<tip>/red`; `conflict` and `signed-paths` say where main or the queue stood, and an unknown word counts nobody; without any word the entry counts once, never as surely its chains' fault, unless it conflicts with main or with a queued entry), and the round is settled once.
+`--settle` takes in the queue's verdicts on a round that was handed over: an entry is landed when its tip is on `origin/main`, rejected when `queue-rejected/<lane>/<tag>` names it, waiting when `queue/<lane>/<tag>` does. While one waits nothing changes (exit `3`). Otherwise the chains of entries that did not land leave `sent`, a rejected entry counts against its chains only when the queue wrote that the reason is in the change itself (`refs/queue-reasons/<tip>/red`; `conflict` and `signed-paths` say where main or the queue stood, `generator` does not tell whether the change or the queue failed, and an unknown word counts nobody; without any word the entry counts once, never as surely its chains' fault, unless it conflicts with main or with a queued entry), and the round is settled once.
 
 With `--dry-classify` only the candidates load and the counts line prints and logs; no checkout is created and nothing is pushed.
 
@@ -161,6 +162,7 @@ With `--dry-classify` only the candidates load and the counts line prints and lo
 | `QUEUE_QBATCH_CHECK_CMD` | required unless `--dry-classify`: the check of one entry, run as `<it> <work checkout> <tip>` |
 | `QUEUE_QBATCH_PUSH_CMD` | required unless `--dry-classify`: the hand-over command run as `<it> <tag> <tip>` |
 | `QUEUE_QBATCH_LANE` | required by `--settle`: the lane under `queue/` the hand-over pushes to |
+| `QUEUE_GENERATOR_LANE` | optional: the landing queue's generator lane; a `QUEUE_QBATCH_LANE` which is that lane is exit `2`, since a `generator` rejection counts against nobody and the entry would go round without end |
 | `QUEUE_QBATCH_WORK` | optional: the work checkout; default `<state>/work` |
 | `QUEUE_QBATCH_CLONE_URL` | optional: clone source when the work checkout is missing; derived from `QUEUE_FORGE` and the repository |
 | `QUEUE_QBATCH_SOURCE_DIR` | optional: a chain's source checkout name inside its directory; default the repository's name |

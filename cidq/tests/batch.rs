@@ -644,8 +644,8 @@ fn regen_after_clean_merge_regenerates_a_stale_generated_file() {
     );
     let before = git_in(&f.work, &["rev-parse", "HEAD"]);
     let sink = TestSink::default();
-    let b = f.batch(&sink, gen_cfg(&gen2));
-    assert!(b.regen_after_merge(&["x".to_owned(), "y".to_owned()]));
+    let mut b = f.batch(&sink, gen_cfg(&gen2));
+    assert!(b.regen_after_merge(&mut vec!["x".to_owned(), "y".to_owned()]));
     assert_eq!(
         fs::read_to_string(f.work.join("count.txt")).unwrap().trim(),
         "2"
@@ -666,8 +666,8 @@ fn regen_after_clean_merge_regenerates_a_stale_generated_file() {
     // 4b: already fresh: no extra commit.
     let before = git_in(&f.work, &["rev-parse", "HEAD"]);
     let sink2 = TestSink::default();
-    let b2 = f.batch(&sink2, gen_cfg(&gen2));
-    assert!(!b2.regen_after_merge(&["x".to_owned(), "y".to_owned()]));
+    let mut b2 = f.batch(&sink2, gen_cfg(&gen2));
+    assert!(!b2.regen_after_merge(&mut vec!["x".to_owned(), "y".to_owned()]));
     assert_eq!(git_in(&f.work, &["rev-parse", "HEAD"]), before);
     assert!(sink2
         .joined()
@@ -682,11 +682,11 @@ fn regen_does_not_run_on_a_fast_forward_batch() {
     let before = git_in(&f.work, &["rev-parse", "HEAD"]);
     let marker = f.root.join("ran2");
     let sink = TestSink::default();
-    let b = f.batch(
+    let mut b = f.batch(
         &sink,
         BatchConfig::new("", &format!("touch {}; true", marker.display()), 20),
     );
-    assert!(!b.regen_after_merge(&["x".to_owned()]));
+    assert!(!b.regen_after_merge(&mut vec!["x".to_owned()]));
     assert!(
         !marker.exists(),
         "the generator ran on a fast-forward batch"
@@ -714,8 +714,8 @@ fn regen_runs_on_a_fast_forward_of_replayed_commits() {
         ],
     );
     let sink = TestSink::default();
-    let b = f.batch(&sink, gen_cfg(&gen2));
-    assert!(b.regen_after_merge(&["z".to_owned()]));
+    let mut b = f.batch(&sink, gen_cfg(&gen2));
+    assert!(b.regen_after_merge(&mut vec!["z".to_owned()]));
     assert_eq!(
         fs::read_to_string(f.work.join("count.txt")).unwrap().trim(),
         "1"
@@ -748,8 +748,8 @@ fn regen_runs_on_a_fast_forward_with_a_flake_update_trailer() {
         &["commit", "-q", "-m", "z (a rule the lock moved)"],
     );
     let sink = TestSink::default();
-    let b = f.batch(&sink, gen_cfg(&gen2));
-    assert!(b.regen_after_merge(&["z".to_owned()]));
+    let mut b = f.batch(&sink, gen_cfg(&gen2));
+    assert!(b.regen_after_merge(&mut vec!["z".to_owned()]));
     assert_eq!(
         fs::read_to_string(f.work.join("count.txt")).unwrap().trim(),
         "1"
@@ -768,12 +768,204 @@ fn failing_generator_leaves_the_batch_as_it_was() {
     git_in(&f.work, &["merge", "-q", "--no-edit", "y"]);
     let before = git_in(&f.work, &["rev-parse", "HEAD"]);
     let sink = TestSink::default();
-    let b = f.batch(&sink, BatchConfig::new("", "false", 20));
-    assert!(!b.regen_after_merge(&["x".to_owned(), "y".to_owned()]));
+    let mut b = f.batch(&sink, BatchConfig::new("", "false", 20));
+    assert!(!b.regen_after_merge(&mut vec!["x".to_owned(), "y".to_owned()]));
     assert_eq!(git_in(&f.work, &["rev-parse", "HEAD"]), before);
     assert!(sink
         .joined()
         .contains("regeneration after the merges failed: the batch stays as merged"));
+}
+
+// ---- a failed generator and the generator lane ----
+
+const GENERATOR_ERROR: &str = "error: Failed to fetch git repository (made up)";
+
+/// The words are `cidn`'s: what is asserted here is which line of the output they carry.
+fn generator_reason(line: &str) -> String {
+    cidn::Reason::Generator {
+        error: line.to_owned(),
+    }
+    .text()
+}
+
+/// A configuration whose generator lane is `gen`.
+fn lane_cfg(generator: &Path) -> BatchConfig {
+    BatchConfig {
+        generator_lane: "gen/".to_owned(),
+        ..BatchConfig::new("", generator.to_str().unwrap(), 20)
+    }
+}
+
+/// The stand-in of the shell test's `gen3`: `--list` names the file, a run writes into it, says a warning and an
+/// error, and fails.
+fn failing_generator(f: &Fixture) -> BatchConfig {
+    let gen3 = f.root.join("gen3");
+    exec_file(
+        &gen3,
+        &format!(
+            "#!/bin/sh\n[ \"${{1:-}}\" = --list ] && {{ echo count.txt; exit 0; }}\necho half > count.txt\necho \"warning: noise\" >&2\necho \"{GENERATOR_ERROR}\" >&2\nexit 1\n"
+        ),
+    );
+    lane_cfg(&gen3)
+}
+
+/// The entries `names` (from the branches `x`) on the origin, and main moved on, so that a batch holds a merge.
+fn queued_fixture(entries: &[(&str, &str)]) -> Fixture {
+    let (f, _gen2) = regen_fixture();
+    for (branch, entry) in entries {
+        let spec = format!("{branch}:refs/heads/queue/{entry}");
+        git_in(&f.work, &["push", "-q", "origin", &spec]);
+    }
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    write(&f.work.join("other.txt"), "moved\n");
+    f.commit_all("main moved");
+    git_in(&f.work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    f.fetch();
+    f
+}
+
+#[test]
+fn a_lone_entry_of_the_generator_lane_is_rejected_with_the_generators_error() {
+    let f = queued_fixture(&[("x", "gen/abc")]);
+    let tip = f.origin_ref("refs/heads/queue/gen/abc").unwrap();
+    let sink = TestSink::default();
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    let mut b = f.batch_gone(&sink, failing_generator(&f), shown.clone());
+    let kept = b.build(&["gen/abc".to_owned()]);
+    assert!(kept.is_empty(), "{kept:?}");
+    assert_eq!(f.origin_ref("refs/heads/queue/gen/abc"), None);
+    assert_eq!(
+        f.origin_ref("refs/heads/queue-rejected/gen/abc"),
+        Some(tip.clone())
+    );
+    assert_eq!(
+        f.origin_ref(&format!("refs/queue-reasons/{tip}/generator")),
+        Some(tip.clone())
+    );
+    let reason = generator_reason(GENERATOR_ERROR);
+    assert_eq!(
+        sink.statuses(),
+        vec![(tip, "failure".to_owned(), format!("rejected: {reason}"))]
+    );
+    assert_eq!(
+        sink.lines(),
+        vec![format!("queue: REJECTED queue/gen/abc: {reason}")]
+    );
+    assert_eq!(
+        *shown.lock().unwrap(),
+        vec!["warning: noise".to_owned(), GENERATOR_ERROR.to_owned()]
+    );
+    // what the generator wrote before it failed is gone
+    assert_eq!(git_in(&f.work, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_failed_generator_rejects_no_entry_with_company_and_none_of_another_lane() {
+    for entries in [
+        &[("x", "gen/abc"), ("y", "cin/x")][..],
+        &[("x", "gen/abc"), ("y", "gen/def")][..],
+        &[("x", "cin/x")][..],
+        &[("x", "genx/x")][..],
+    ] {
+        let f = queued_fixture(entries);
+        let refs: Vec<String> = entries.iter().map(|(_, e)| (*e).to_owned()).collect();
+        let sink = TestSink::default();
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let mut b = f.batch_gone(&sink, failing_generator(&f), shown.clone());
+        assert_eq!(b.build(&refs), refs, "{refs:?}");
+        assert_eq!(
+            sink.lines(),
+            vec!["queue: regeneration after the merges failed: the batch stays as merged"],
+            "{refs:?}"
+        );
+        assert!(sink.statuses().is_empty(), "{refs:?}");
+        for r in &refs {
+            assert!(f.origin_ref(&format!("refs/heads/queue/{r}")).is_some());
+            assert!(f
+                .origin_ref(&format!("refs/heads/queue-rejected/{r}"))
+                .is_none());
+        }
+        assert!(shown.lock().unwrap().contains(&"warning: noise".to_owned()));
+        assert_eq!(git_in(&f.work, &["status", "--porcelain"]), "");
+    }
+}
+
+#[test]
+fn with_no_generator_lane_a_failed_generator_rejects_nobody() {
+    let f = queued_fixture(&[("x", "gen/abc")]);
+    let sink = TestSink::default();
+    let mut cfg = failing_generator(&f);
+    cfg.generator_lane = String::new();
+    let mut b = f.batch(&sink, cfg);
+    let refs = vec!["gen/abc".to_owned()];
+    assert_eq!(b.build(&refs), refs);
+    assert!(sink.statuses().is_empty());
+    assert!(f.origin_ref("refs/heads/queue/gen/abc").is_some());
+}
+
+#[test]
+fn a_list_that_fails_or_names_nothing_rejects_a_lone_lane_entry_too() {
+    for (script, why) in [
+        (
+            "echo 'fatal: no such revision' >&2; exit 1",
+            "fatal: no such revision",
+        ),
+        ("echo 'listed nothing' >&2", "listed nothing"),
+        ("exit 1", "no output"),
+    ] {
+        let f = queued_fixture(&[("x", "gen/abc")]);
+        let generator = f.root.join("gen4");
+        exec_file(&generator, &format!("#!/bin/sh\n{script}\n"));
+        let sink = TestSink::default();
+        let mut b = f.batch(&sink, lane_cfg(&generator));
+        assert!(b.build(&["gen/abc".to_owned()]).is_empty(), "{script}");
+        assert_eq!(
+            sink.statuses()[0].2,
+            format!("rejected: {}", generator_reason(why))
+        );
+    }
+}
+
+#[test]
+fn error_output_that_is_not_utf_8_is_read_with_replacement_characters() {
+    let f = queued_fixture(&[("x", "gen/abc")]);
+    let generator = f.root.join("gen6");
+    exec_file(
+        &generator,
+        "#!/bin/sh\n[ \"${1:-}\" = --list ] && { echo count.txt; exit 0; }\nprintf 'error: bad \\377\\376 bytes\\n\\200\\n' >&2; exit 1\n",
+    );
+    let sink = TestSink::default();
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    let mut b = f.batch_gone(&sink, lane_cfg(&generator), shown.clone());
+    assert!(b.build(&["gen/abc".to_owned()]).is_empty());
+    assert_eq!(
+        sink.statuses()[0].2,
+        format!(
+            "rejected: {}",
+            generator_reason("error: bad \u{fffd}\u{fffd} bytes")
+        )
+    );
+    assert_eq!(
+        *shown.lock().unwrap(),
+        vec!["error: bad \u{fffd}\u{fffd} bytes", "\u{fffd}"]
+    );
+}
+
+#[test]
+fn only_the_end_of_a_long_error_output_is_shown() {
+    let f = queued_fixture(&[("x", "gen/abc")]);
+    let generator = f.root.join("gen5");
+    exec_file(
+        &generator,
+        "#!/bin/sh\n[ \"${1:-}\" = --list ] && { echo count.txt; exit 0; }\nseq 1 100 >&2; exit 1\n",
+    );
+    let sink = TestSink::default();
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    let mut b = f.batch_gone(&sink, lane_cfg(&generator), shown.clone());
+    b.build(&["gen/abc".to_owned()]);
+    let shown = shown.lock().unwrap().clone();
+    assert_eq!(shown.len(), 40);
+    assert_eq!((shown[0].as_str(), shown[39].as_str()), ("61", "100"));
 }
 
 // ---- unit tests named by the brief ----
@@ -951,8 +1143,8 @@ fn regen_that_touches_a_signed_path_is_never_committed() {
     let before = git_in(&f.work, &["rev-parse", "HEAD"]);
     let signed_before = git_in(&f.work, &["show", "HEAD:secrets/machines/a"]);
     let sink = TestSink::default();
-    let b = f.batch(&sink, BatchConfig::new(SIGNED, evil.to_str().unwrap(), 20));
-    assert!(!b.regen_after_merge(&["x2".to_owned(), "y2".to_owned()]));
+    let mut b = f.batch(&sink, BatchConfig::new(SIGNED, evil.to_str().unwrap(), 20));
+    assert!(!b.regen_after_merge(&mut vec!["x2".to_owned(), "y2".to_owned()]));
     assert_eq!(
         git_in(&f.work, &["rev-parse", "HEAD"]),
         before,

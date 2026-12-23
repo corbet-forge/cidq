@@ -114,6 +114,12 @@ pub fn settle(get: &dyn Fn(&str) -> Option<String>, round: &str) -> i32 {
     let Some(lane) = non_empty("QUEUE_QBATCH_LANE") else {
         return missing("QUEUE_QBATCH_LANE");
     };
+    // A rejection over a failed generator counts against nobody (below): a batch lane which is also the
+    // generator lane would go round without end, so the two may not be the same.
+    if let Some(why) = super::lane_clash(&lane, get) {
+        eprintln!("queue-qbatch: {why}");
+        return 2;
+    }
     let work = non_empty("QUEUE_QBATCH_WORK")
         .map(PathBuf::from)
         .unwrap_or_else(|| state.join("work"));

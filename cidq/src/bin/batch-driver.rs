@@ -66,6 +66,7 @@ fn main() {
     let cfg = BatchConfig {
         signed_paths: signed.to_owned(),
         generated_cmd: gen.to_owned(),
+        generator_lane: std::env::var("QUEUE_GENERATOR_LANE").unwrap_or_default(),
         max_batch: 20,
         automation_trailer: trailer.to_owned(),
     };
@@ -100,8 +101,8 @@ fn main() {
             );
         }
         "regen" => {
-            let refs: Vec<String> = rest.to_vec();
-            b.regen_after_merge(&refs);
+            let mut refs: Vec<String> = rest.to_vec();
+            b.regen_after_merge(&mut refs);
             sink.drain();
             println!("result: done");
         }
