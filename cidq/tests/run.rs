@@ -1612,7 +1612,7 @@ fn main_red_keeps_the_ref_queued() {
     script.logs.insert(71, REAL_FAIL.to_owned());
     let sink = TestSink::default();
     let clock = FakeClock::new();
-    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
     assert!(
         !q.process(&["a".to_owned()]),
         "main red fails the round without rejecting"
@@ -1624,6 +1624,34 @@ fn main_red_keeps_the_ref_queued() {
     );
     assert!(f.origin_ref("refs/heads/queue/a").is_some(), "stays queued");
     assert!(f.origin_ref("refs/heads/queue-rejected/a").is_none());
+
+    // The same refs on the same main would be the same sources: no follow-up run, a status at once.
+    let before = forge.with(|s| s.dispatches.len());
+    q.queue_gave_up(&["a".to_owned()]);
+    assert_eq!(
+        forge.with(|s| s.dispatches.len()),
+        before,
+        "no follow-up run"
+    );
+    assert!(
+        sink.joined().contains("no follow-up run"),
+        "{}",
+        sink.joined()
+    );
+    let last = sink.statuses().pop().unwrap();
+    assert_eq!((last.0, last.1.as_str()), (tip, "failure"));
+    assert!(
+        last.2.contains("main is red too and is not run again"),
+        "{}",
+        last.2
+    );
+
+    // A fault in the same round is still tried again.
+    q.state.fault = true;
+    q.queue_gave_up(&["a".to_owned()]);
+    let disp = forge.with(|s| s.dispatches.clone());
+    assert_eq!(disp.len(), before + 1);
+    assert_eq!(disp.last().unwrap().0, "queue.yml");
 }
 
 #[test]

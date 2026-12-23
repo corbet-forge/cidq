@@ -175,6 +175,10 @@ impl Config {
 pub struct RunState {
     /// Trees already retried once for a transient red (`RETRIED`).
     pub retried: HashSet<String>,
+    /// This round left entries queued for a red batch on a red main: nothing to run again by itself.
+    pub main_red: bool,
+    /// This round left entries queued for a transport or machine fault, or anything else than a red main.
+    pub fault: bool,
     /// The red jobs of the last red batch (`LAST_RED`); empty until a batch is red (the shell's `:-unknown`
     /// applies at the give-up line, including after a red batch whose jobs named nothing).
     pub last_red: String,
@@ -491,7 +495,21 @@ impl<'a> QueueRun<'a> {
         } else {
             self.state.last_red.clone()
         };
-        if self.cfg.attempt < 2 {
+        if self.state.main_red && !self.state.fault {
+            self.say_notice(&cidn::Notice::MainRedNoFollowUp { red: red.clone() });
+            let run_num: u64 = self.cfg.run_id.parse().unwrap_or(0);
+            for entry in refs {
+                if let Some(sha) = self.batch.queue_sha(entry) {
+                    self.say_status(
+                        &sha,
+                        &cidn::Notice::GaveUpMainRed {
+                            red: red.clone(),
+                            run: run_num,
+                        },
+                    );
+                }
+            }
+        } else if self.cfg.attempt < 2 {
             let next = self.cfg.attempt + 1;
             self.say_notice(&cidn::Notice::FollowUpRun {
                 red: red.clone(),
@@ -603,6 +621,7 @@ impl<'a> QueueRun<'a> {
         let (code, head_out) = self.git.capture(&["rev-parse", "HEAD"]);
         let sha = head_out.trim().to_owned();
         if code != 0 || sha.is_empty() {
+            self.state.fault = true;
             return false;
         }
         let (_, main_out) = self.git.capture(&["rev-parse", "origin/main"]);
@@ -662,6 +681,7 @@ impl<'a> QueueRun<'a> {
                         "origin",
                         &format!(":refs/heads/{batch_ref}"),
                     ]);
+                    self.state.fault = true;
                     return false;
                 }
             }
@@ -747,11 +767,13 @@ impl<'a> QueueRun<'a> {
                 return self.process(&kept);
             }
             self.say_notice(&cidn::Notice::LanderRefused { exit: lrc });
+            self.state.fault = true;
             return false;
         }
 
         let _ = self.gitq_quiet(&["push", "-q", "origin", &delete_batch]);
         if runner_fault {
+            self.state.fault = true;
             return false;
         }
         if outcome == WaitOutcome::Timeout {
@@ -759,6 +781,7 @@ impl<'a> QueueRun<'a> {
                 sha: sha.clone(),
                 seconds: self.cfg.ci_wait,
             });
+            self.state.fault = true;
             return false;
         }
         // Red: main may have taken the same content meanwhile.
@@ -790,6 +813,7 @@ impl<'a> QueueRun<'a> {
                 short,
                 entries: kept.clone(),
             });
+            self.state.main_red = true;
             return false;
         }
         if kept.len() == 1 {
@@ -860,6 +884,8 @@ impl LockRun for QueueRun<'_> {
     }
 
     fn process(&mut self, refs: &[String]) -> bool {
+        self.state.main_red = false;
+        self.state.fault = false;
         self.isolate_and_process(refs)
     }
 

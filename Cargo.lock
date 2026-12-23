@@ -238,7 +238,7 @@ dependencies = [
 [[package]]
 name = "cidn"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidn?branch=main#1b8bdbf05a5fd04fcc9e2a59c4d37aa899afab94"
+source = "git+https://git.corbet.ch/corbet-forge/cidn?branch=main#e61427a945da1c464c2932070dd00402f0b2183b"
 dependencies = [
  "cidf",
 ]
