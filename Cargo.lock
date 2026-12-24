@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "cidq"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cidf",
  "cidn",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "cidqglass"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rustix",
  "serde_json",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "cidqt"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
