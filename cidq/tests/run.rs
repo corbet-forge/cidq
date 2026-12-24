@@ -2300,40 +2300,36 @@ fn silent_reds(tips: &[(u32, &str)], log: Option<&str>) -> Script {
 }
 
 #[test]
-fn a_ref_without_a_verdict_twice_leaves_and_a_second_such_ref_stops_the_queue() {
+fn two_refs_without_a_verdict_do_not_hold_up_the_one_behind_them() {
     for log in [None, Some("2026-12-24T17:00:00Z workflow prepared\n")] {
         let f = Fixture::new();
         let a = f.add_queue("a", "a.txt", 1);
         let b = f.add_queue("b", "b.txt", 2);
+        f.add_queue("c", "c.txt", 3);
         let lander = f.lander("ok");
-        let script = silent_reds(&[(1, &a), (2, &a), (3, &b), (4, &b)], log);
+        // batches: all three twice, `a` alone twice, `b c`, `b` alone twice, then `c`, which is green
+        let silent = [1, 2, 3, 4, 5, 6, 7].map(|n| (n, ""));
+        let mut script = silent_reds(&silent, log);
+        script
+            .runs
+            .push(run_json(80, "ci.yml", "success", &bref(8), ""));
         let sink = TestSink::default();
         let clock = FakeClock::new();
         let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-        assert!(q.process(&["a".to_owned()]), "{}", sink.joined());
-        assert!(
-            f.origin_ref("refs/heads/queue-rejected/a").is_some(),
-            "{}",
-            sink.joined()
-        );
-        assert!(f
-            .origin_ref(&format!("refs/queue-reasons/{a}/no-verdict"))
-            .is_some());
-        assert!(!q.process(&["b".to_owned()]), "{}", sink.joined());
-        for name in ["a", "b"] {
-            assert!(
-                f.origin_ref(&format!("refs/heads/queue/{name}")).is_some(),
-                "{name} {}",
-                sink.joined()
-            );
+        let refs = ["a", "b", "c"].map(str::to_owned);
+        assert!(q.process(&refs), "{}", sink.joined());
+        for (name, tip) in [("a", &a), ("b", &b)] {
             assert!(f
                 .origin_ref(&format!("refs/heads/queue-rejected/{name}"))
-                .is_none());
+                .is_some());
+            assert!(f
+                .origin_ref(&format!("refs/queue-reasons/{tip}/no-verdict"))
+                .is_some());
+            let last = sink.statuses().into_iter().rfind(|(s, _, _)| s == tip);
+            assert!(matches!(last, Some((_, state, _)) if state == "error"));
         }
-        assert!(!f
-            .origin_refs()
-            .iter()
-            .any(|r| r.contains("queue-noverdict")));
+        assert!(f.origin_ref("refs/heads/queue/c").is_none(), "landed");
+        assert!(f.origin_ref("refs/heads/queue-rejected/c").is_none());
     }
 }
 
@@ -2361,10 +2357,6 @@ fn a_batch_without_a_verdict_is_halved_and_the_silent_ref_leaves() {
     assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
     assert!(f.origin_ref("refs/heads/queue/b").is_none(), "landed");
     assert!(f.origin_ref("refs/heads/queue-rejected/b").is_none());
-    assert!(!f
-        .origin_refs()
-        .iter()
-        .any(|r| r.contains("queue-noverdict")));
 }
 
 /// A ref pushed again while its batch is checked: the red is about the old tip, so the new one is not rejected.

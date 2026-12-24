@@ -1846,3 +1846,17 @@ fn reasons_name_the_refused_units_first_and_an_unreadable_log_loses_none() {
         "no job named"
     );
 }
+
+/// A check which was never started is no verdict, also when its command's end line follows.
+#[test]
+fn a_check_which_was_not_started_is_not_judged_by_an_end_line() {
+    let not_run = "ccid: check rust failed: Check interrupted or total deadline exceeded\n";
+    for end in [
+        "exitcode '1': failure\n",
+        "ccid: bash failed: exit status: 1\n",
+    ] {
+        assert!(!cidq::ci::judged_log(&format!("{not_run}{end}")), "{end}");
+        let failed = "ccid: check fmt failed: exit status: 1\n";
+        assert!(cidq::ci::judged_log(&format!("{failed}{not_run}{end}")));
+    }
+}

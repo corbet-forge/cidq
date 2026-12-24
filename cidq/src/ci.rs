@@ -256,10 +256,15 @@ pub fn judged_log(log: &str) -> bool {
         Regex::new(r"exitcode '\d+': failure|(?m)^(\d{4}-\d{2}-\d{2}T[0-9:.]+Z )?ccid[^\n]*: exit status: \d+")
             .expect("the end line pattern is a literal")
     });
+    let red: Vec<&str> = log
+        .lines()
+        .filter(|l| red_check_regex().is_match(l))
+        .collect();
+    // every check named as red was never started: its command's end line says nothing either
+    if !red.is_empty() {
+        return !red.iter().all(|l| unstarted_line(l));
+    }
     end.is_match(log)
-        || log
-            .lines()
-            .any(|l| red_check_regex().is_match(l) && !unstarted_line(l))
 }
 
 /// Whether one job log shows a command its time limit ended and no check which failed otherwise: no verdict

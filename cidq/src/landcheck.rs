@@ -86,7 +86,12 @@ pub fn signers(http: &dyn Http, url: &str, work: &Path) -> Result<PathBuf, Strin
 
 /// Why the signature of `commit` does not count, or `None`. Git is asked without the machine's and the account's
 /// configuration.
-fn bad_signature(git: &Git, commit: &str, object: &str, allowed_signers: &Path) -> Option<String> {
+fn bad_signature(
+    git: &Git,
+    commit: &str,
+    object: &str,
+    allowed_signers: &Path,
+) -> Result<Option<String>, String> {
     let header = object
         .lines()
         .take_while(|l| !l.is_empty())
@@ -94,14 +99,14 @@ fn bad_signature(git: &Git, commit: &str, object: &str, allowed_signers: &Path) 
     match header {
         Some("-----BEGIN SSH SIGNATURE-----") => {}
         Some("-----BEGIN PGP SIGNATURE-----") => {
-            return Some(format!(
+            return Ok(Some(format!(
                 "{commit} is signed with OpenPGP, which is not accepted"
-            ))
+            )))
         }
         _ => {
-            return Some(format!(
+            return Ok(Some(format!(
                 "{commit} carries a signature which cannot be verified"
-            ))
+            )))
         }
     }
     let git = git
@@ -124,8 +129,12 @@ fn bad_signature(git: &Git, commit: &str, object: &str, allowed_signers: &Path) 
         "--format=%G?",
         commit,
     ]);
-    (code != 0 || out.trim() != "G")
-        .then(|| format!("{commit} is signed, but not verifiably with a key of the signer"))
+    // git which fails says nothing about the signature
+    if code != 0 {
+        return Err(format!("git log ended with {code} on the signature"));
+    }
+    Ok((out.trim() != "G")
+        .then(|| format!("{commit} is signed, but not verifiably with a key of the signer")))
 }
 
 /// What a commit without a signature may change: a merge, or a commit carrying the trailer line.
@@ -233,7 +242,7 @@ fn refusal(
 ) -> Result<Option<String>, String> {
     let object = ask(git, &["cat-file", "commit", commit])?;
     if signed(&object) {
-        return Ok(bad_signature(git, commit, &object, allowed_signers));
+        return bad_signature(git, commit, &object, allowed_signers);
     }
     let parents: Vec<&str> = object
         .lines()

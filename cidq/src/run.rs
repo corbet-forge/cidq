@@ -28,10 +28,6 @@ const DISPATCH_TRIES: u32 = 3;
 const DISPATCH_PAUSE: Duration = Duration::from_secs(5);
 /// Where it is marked that the red of a tree was run again: `<RETRIED_REFS>/<tree>`, pointing at the red batch.
 const RETRIED_REFS: &str = "refs/queue-retried";
-/// `<NO_VERDICT_REFS>/<tip>/<entry>`: this entry, alone, was set aside because nothing could be read about its failed
-/// checks, and nothing has judged anything since. A second one is no fault of the entries.
-const NO_VERDICT_REFS: &str = "refs/queue-noverdict";
-
 /// `<TIMEOUT_REFS>/<tip>/<n>`: the checks of a batch of `n` entries with this tip ran into their time limit and
 /// nothing has judged it since. `n` is the smallest such batch: how far the halving has come, kept in the forge.
 const TIMEOUT_REFS: &str = "refs/queue-timeouts";
@@ -222,8 +218,6 @@ pub struct RunState {
     pub timed_out: std::collections::HashMap<String, usize>,
     /// A batch without a verdict is being halved.
     pub halving: bool,
-    /// The queue stopped itself: nothing more is tried in this run.
-    pub stopped: bool,
     /// This round left entries queued for a red batch on a red main: nothing to run again by itself.
     pub main_red: bool,
     /// This round left entries queued for a transport or machine fault, or anything else than a red main.
@@ -262,8 +256,6 @@ pub struct QueueRun<'a> {
     pub clock: &'a dyn Clock,
     git: Git,
     gitq: Gitq,
-    /// The signer's allowed-signers file, once it was read.
-    signers: Option<(tempfile::TempDir, std::path::PathBuf)>,
 }
 
 impl<'a> QueueRun<'a> {
@@ -288,7 +280,6 @@ impl<'a> QueueRun<'a> {
             state: RunState::new(),
             batch,
             api,
-            signers: None,
             http,
             repo,
             sink,
@@ -723,9 +714,6 @@ impl<'a> QueueRun<'a> {
         if refs_in.is_empty() {
             return true;
         }
-        if self.state.stopped {
-            return false;
-        }
         let _ = self.batch.fetch();
         let refs: Vec<String> = refs_in
             .iter()
@@ -886,7 +874,6 @@ impl<'a> QueueRun<'a> {
         let delete_batch = format!(":refs/heads/{batch_ref}", batch_ref = batch_ref);
         if outcome == WaitOutcome::Green {
             self.clear_time_marks(&kept);
-            self.clear_no_verdict();
             let lrc = land(&self.cfg.land_cmd, &sha);
             let _ = self.gitq_quiet(&["push", "-q", "origin", &delete_batch]);
             if lrc == 0 {
@@ -964,7 +951,6 @@ impl<'a> QueueRun<'a> {
         }
         if logs == ci::RedLogs::Judged {
             self.clear_time_marks(&kept);
-            self.clear_no_verdict();
         }
         let (_, main_tip) = self.git.capture(&["rev-parse", "origin/main"]);
         let main_tip = main_tip.trim().to_owned();
@@ -1000,8 +986,8 @@ impl<'a> QueueRun<'a> {
     }
 
     /// Nothing can be read about the failed checks of these entries, also at the second try. Several are halved;
-    /// one alone is set aside as without a verdict. When the one before it was set aside the same way and nothing
-    /// was judged in between, the fault is not theirs: that one comes back and the queue stops.
+    /// one alone is set aside as without a verdict, which is no judgement on it, and the line goes on: what has no
+    /// verdict never holds up what is behind it.
     fn no_verdict(&mut self, kept: &[String]) -> bool {
         if kept.len() > 1 {
             println!("queue: no verdict for {}: they are halved", kept.join(" "));
@@ -1012,72 +998,13 @@ impl<'a> QueueRun<'a> {
             self.state.halving = before;
             return a && b;
         }
-        let entry = &kept[0];
-        let before = self.no_verdict_marks();
-        if let Some((tip, other)) = before.iter().find(|(_, e)| e != entry) {
-            self.take_back(tip, other);
-            self.clear_no_verdict();
-            println!("queue: STOPPED: nothing can be read about the failed checks of {other} and of {entry}, one after the other: that is no fault of theirs (the forge, the runners). Both stay queued; look at the forge and the runners.");
-            self.state.fault = true;
-            self.state.stopped = true;
-            return false;
-        }
-        let Some(tip) = self.batch.queue_sha(entry) else {
-            return true;
-        };
         self.batch.set_aside(
-            entry,
+            &kept[0],
             crate::batch::REASON_NO_VERDICT,
             cidf::StatusState::Error,
-            "no verdict: nothing can be read about its failed checks, twice, alone; it is out of the queue, push it again",
+            "no verdict, the change was not judged: nothing can be read about its failed checks, twice, alone; push it again",
         );
-        let spec = format!("+{tip}:{NO_VERDICT_REFS}/{tip}/{entry}");
-        let _ = self.gitq_quiet(&["push", "-q", "origin", &spec]);
         true
-    }
-
-    fn no_verdict_marks(&self) -> Vec<(String, String)> {
-        let spec = format!("{NO_VERDICT_REFS}/*");
-        let (code, out) = self.gitq_capture(&["ls-remote", "origin", &spec]);
-        if code != 0 {
-            return Vec::new();
-        }
-        out.lines()
-            .filter_map(|line| {
-                line.split_once('\t')?
-                    .1
-                    .strip_prefix(NO_VERDICT_REFS)?
-                    .strip_prefix('/')?
-                    .split_once('/')
-            })
-            .map(|(tip, entry)| (tip.to_owned(), entry.to_owned()))
-            .collect()
-    }
-
-    fn clear_no_verdict(&mut self) {
-        for (tip, entry) in self.no_verdict_marks() {
-            let spec = format!(":{NO_VERDICT_REFS}/{tip}/{entry}");
-            let _ = self.gitq_quiet(&["push", "-q", "origin", &spec]);
-        }
-    }
-
-    /// An entry set aside without a verdict goes back into the line, unless its name is taken again.
-    fn take_back(&mut self, tip: &str, entry: &str) {
-        let _ = self.batch.fetch();
-        let lease = format!("--force-with-lease=refs/heads/queue/{entry}:");
-        let back = format!("{tip}:refs/heads/queue/{entry}");
-        let rejected = format!(":refs/heads/queue-rejected/{entry}");
-        let reason = format!(
-            ":{}/{tip}/{}",
-            crate::batch::REASONS,
-            crate::batch::REASON_NO_VERDICT
-        );
-        let push = [
-            "push", "-q", "--atomic", &lease, "origin", &back, &rejected, &reason,
-        ];
-        if self.gitq_quiet(&push) != 0 {
-            println!("queue: cannot put queue/{entry} back into the line; it is queue-rejected/{entry}, push it again");
-        }
     }
 
     /// The entries the lander would not land are taken out of the queue before anything is checked, so that one of
@@ -1086,18 +1013,16 @@ impl<'a> QueueRun<'a> {
         let Some(rules) = self.cfg.rules.clone() else {
             return Some(refs);
         };
-        // the signer's keys are read once a run
-        if self.signers.is_none() {
-            let dir = tempfile::tempdir().ok()?;
-            match crate::landcheck::signers(&*self.http, &rules.signer_keys_url, dir.path()) {
-                Ok(file) => self.signers = Some((dir, file)),
-                Err(why) => {
-                    println!("queue: the signatures cannot be looked at: {why}; nothing lands, the refs stay queued");
-                    return None;
-                }
+        // read anew for every batch: a key added during a long run counts before a ref is set aside
+        let dir = tempfile::tempdir().ok()?;
+        let keys = match crate::landcheck::signers(&*self.http, &rules.signer_keys_url, dir.path())
+        {
+            Ok(file) => file,
+            Err(why) => {
+                println!("queue: the signatures cannot be looked at: {why}; nothing lands, the refs stay queued");
+                return None;
             }
-        }
-        let keys = self.signers.as_ref()?.1.clone();
+        };
         let work = tempfile::tempdir().ok()?;
         let git = self.git.clone();
         let repo = self.git.capture(&["rev-parse", "--absolute-git-dir"]).1;
