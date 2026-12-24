@@ -765,7 +765,19 @@ fn case_6_red_transient_unreadable_real_and_curl18_logs() {
         RedLogs::Unreadable
     );
 
+    // A log which breaks off names no failing check and has no end line: nothing says it was judged.
     forge.with(|s| s.logs.insert(2, "error: attribute missing".to_owned()));
+    assert_eq!(
+        red_transient(&runs, &jobs_of, &log_of, "", &["ci.yml".to_owned()]),
+        RedLogs::Unreadable
+    );
+
+    forge.with(|s| {
+        s.logs.insert(
+            2,
+            "error: attribute missing\nexitcode '1': failure".to_owned(),
+        )
+    });
     assert_eq!(
         red_transient(&runs, &jobs_of, &log_of, "", &["ci.yml".to_owned()]),
         RedLogs::Judged

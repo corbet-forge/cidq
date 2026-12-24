@@ -240,8 +240,26 @@ pub fn transient_log(log: &str) -> bool {
 
 /// `ccid`'s words for a command its time limit ended: a check's, or the fetch before the checks.
 fn time_limit_line(line: &str) -> bool {
-    (line.contains("time limit") && line.contains("did not end"))
-        || line.contains("Check interrupted or total deadline exceeded")
+    line.contains("time limit") && line.contains("did not end")
+}
+
+/// `ccid`'s words for a command it did not start: the run was interrupted or its time was up, it does not say which.
+fn unstarted_line(line: &str) -> bool {
+    line.contains("Check interrupted or total deadline exceeded")
+}
+
+/// Whether a failed job's log says that something of the commit was judged: a check named as red, or the end line of
+/// a command with its exit code. A log which breaks off (a runner which went away) says neither.
+pub fn judged_log(log: &str) -> bool {
+    static END: OnceLock<Regex> = OnceLock::new();
+    let end = END.get_or_init(|| {
+        Regex::new(r"exitcode '\d+': failure|(?m)^(\d{4}-\d{2}-\d{2}T[0-9:.]+Z )?ccid[^\n]*: exit status: \d+")
+            .expect("the end line pattern is a literal")
+    });
+    end.is_match(log)
+        || log
+            .lines()
+            .any(|l| red_check_regex().is_match(l) && !unstarted_line(l))
 }
 
 /// Whether one job log shows a command its time limit ended and no check which failed otherwise: no verdict
@@ -672,8 +690,9 @@ pub fn red_transient(
             n += 1;
             match log_of(job.id).or_else(|| log_of(job.id)) {
                 None => unreadable = true,
-                Some(log) if !transient_log(&log) => return RedLogs::Judged,
-                Some(_) => {}
+                Some(log) if transient_log(&log) => {}
+                Some(log) if judged_log(&log) => return RedLogs::Judged,
+                Some(_) => unreadable = true,
             }
         }
     }

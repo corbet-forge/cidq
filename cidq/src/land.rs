@@ -98,13 +98,17 @@ impl LandEnv {
         let rules = match (
             set(get, "QUEUE_LAND_SIGNATURE_RULES"),
             set(get, "QUEUE_LAND_UNSIGNED_PATHS"),
+            set(get, "QUEUE_LAND_SIGNER_KEYS_URL"),
         ) {
-            (Some(signatures), Some(unsigned_paths)) => Some(landcheck::Rules {
-                signatures,
-                unsigned_paths,
-                program: "verifysig".to_owned(),
-            }),
-            (None, None) => None,
+            (Some(signatures), Some(unsigned_paths), Some(signer_keys_url)) => {
+                Some(landcheck::Rules {
+                    signatures,
+                    unsigned_paths,
+                    signer_keys_url,
+                    program: "verifysig".to_owned(),
+                })
+            }
+            (None, None, None) => None,
             _ => return Err(EnvError::HalfRules),
         };
         Ok(Self {
@@ -233,19 +237,23 @@ fn green(
     }
 }
 
-/// The client for the forge's interface: the read token, 60 seconds an exchange, no redirect followed.
-fn api_of(env: &LandEnv) -> Result<(Box<dyn Api>, RepoId), String> {
-    let forge = Forge::new(Kind::Forgejo, &env.forge).map_err(|e| e.to_string())?;
-    let repo = RepoId::parse(&env.repo).map_err(|e| e.to_string())?;
-    let client = Client::with(Settings {
+/// The transport: 60 seconds an exchange, no redirect followed.
+fn client() -> Client {
+    Client::with(Settings {
         user_agent: concat!("cidq/", env!("CARGO_PKG_VERSION")).to_owned(),
         timeout: Duration::from_secs(60),
         redirects: Redirects::None,
         ..Settings::default()
-    });
+    })
+}
+
+/// The client for the forge's interface: the read token, 60 seconds an exchange, no redirect followed.
+fn api_of(env: &LandEnv) -> Result<(Box<dyn Api>, RepoId), String> {
+    let forge = Forge::new(Kind::Forgejo, &env.forge).map_err(|e| e.to_string())?;
+    let repo = RepoId::parse(&env.repo).map_err(|e| e.to_string())?;
     let api = connect(
         forge,
-        Arc::new(client),
+        Arc::new(client()),
         Some(Token::new(env.read_token.clone())),
     );
     Ok((api, repo))
@@ -377,7 +385,10 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
         return Ok(3);
     }
     if let Some(rules) = &env.rules {
-        match landcheck::check(&git, &scratch, work, "main", sha, rules) {
+        let looked = landcheck::signers(&client(), &rules.signer_keys_url, work)
+            .map_err(landcheck::Refused::Cannot)
+            .and_then(|keys| landcheck::check(&git, &scratch, work, "main", sha, rules, &keys));
+        match looked {
             Ok(count) => println!("{}", notice::land_rules_hold(count)),
             Err(refused) => {
                 let reasons = match refused {

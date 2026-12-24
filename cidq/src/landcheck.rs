@@ -1,16 +1,18 @@
 //! The lander's own look at what it is about to push. The batch's checks run from the batch's own tree, so a ref may edit the
 //! check that judges it; this look takes its rules from MAIN's version, never from the batch, and is made by the lander.
 //!
-//! Two rules over `main..<sha>`:
+//! Three rules over `main..<sha>`:
 //! 1. `verifysig present` with main's rules file: every commit that is no merge is signed or exempt;
 //! 2. a commit without a signature, merges included, changes by itself only the paths main's list allows it. A merge's own
 //!    changes are what differs from the automatic merge of its parents, and the paths that merge leaves conflicted.
 //!
-//! A signature is looked for, not verified: whose it is stays with the checks of the batch.
+//! 3. every signature verifies against the public keys the forge holds for the signer, fetched by [`signers`] from the address
+//!    of the program's own settings. Only SSH signatures are accepted.
 use crate::gitproc::{code_of, Git};
+use cidf::http::{Http, Method, Request};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Where main keeps the two rule files, as paths in its tree.
@@ -20,8 +22,110 @@ pub struct Rules {
     pub signatures: String,
     /// `QUEUE_LAND_UNSIGNED_PATHS`: what a commit without a signature may change.
     pub unsigned_paths: String,
+    /// `QUEUE_LAND_SIGNER_KEYS_URL`: where the signer's public keys are read from (the forge's `<user>.keys`).
+    pub signer_keys_url: String,
     /// The `verifysig` to run; the program found on the `PATH` but for the tests.
     pub program: String,
+}
+
+/// Read the public keys at `url` and write them into `work` as an allowed-signers file. Anything but a list of at
+/// least one key, one per line, is an error: then nothing is known about any signature.
+pub fn signers(http: &dyn Http, url: &str, work: &Path) -> Result<PathBuf, String> {
+    let answer = http
+        .send(&Request {
+            method: Method::Get,
+            url: url.to_owned(),
+            headers: Vec::new(),
+            body: None,
+        })
+        .map_err(|e| format!("the signer's keys cannot be read from {url}: {e}"))?;
+    if answer.status != 200 {
+        return Err(format!(
+            "the signer's keys cannot be read from {url}: the answer is {}",
+            answer.status
+        ));
+    }
+    let text = String::from_utf8(answer.body)
+        .map_err(|_| format!("{url} does not hold a list of keys"))?;
+    let (mut keys, mut allowed) = (String::new(), String::new());
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut words = line.split_whitespace();
+        let (Some(kind), Some(key)) = (words.next(), words.next()) else {
+            return Err(format!("{url} does not hold a list of keys"));
+        };
+        if !["ssh-", "ecdsa-", "sk-"]
+            .iter()
+            .any(|p| kind.starts_with(p))
+        {
+            return Err(format!("{url} does not hold a list of keys"));
+        }
+        keys.push_str(&format!("{kind} {key}\n"));
+        allowed.push_str(&format!("signer {kind} {key}\n"));
+    }
+    if keys.is_empty() {
+        return Err(format!("the list of keys at {url} is empty"));
+    }
+    let listed = work.join("signer-keys");
+    let file = work.join("allowed-signers");
+    std::fs::write(&listed, keys)
+        .and_then(|()| std::fs::write(&file, allowed))
+        .map_err(|e| format!("cannot write the signer's keys: {e}"))?;
+    // the keys parse, and the program which verifies with them is there: else no signature could be judged
+    match Command::new("ssh-keygen")
+        .arg("-lf")
+        .arg(&listed)
+        .stdout(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => Ok(file),
+        _ => Err(format!(
+            "ssh-keygen cannot be run or does not take the keys of {url}"
+        )),
+    }
+}
+
+/// Why the signature of `commit` does not count, or `None`. Git is asked without the machine's and the account's
+/// configuration.
+fn bad_signature(git: &Git, commit: &str, object: &str, allowed_signers: &Path) -> Option<String> {
+    let header = object
+        .lines()
+        .take_while(|l| !l.is_empty())
+        .find_map(|l| l.strip_prefix("gpgsig "));
+    match header {
+        Some("-----BEGIN SSH SIGNATURE-----") => {}
+        Some("-----BEGIN PGP SIGNATURE-----") => {
+            return Some(format!(
+                "{commit} is signed with OpenPGP, which is not accepted"
+            ))
+        }
+        _ => {
+            return Some(format!(
+                "{commit} carries a signature which cannot be verified"
+            ))
+        }
+    }
+    let git = git
+        .clone()
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    let allowed = format!("gpg.ssh.allowedSignersFile={}", allowed_signers.display());
+    let (code, out) = git.capture(&[
+        "--no-replace-objects",
+        "-c",
+        &allowed,
+        "-c",
+        "gpg.ssh.program=ssh-keygen",
+        "-c",
+        "gpg.ssh.revocationFile=/dev/null",
+        "log",
+        "-1",
+        "--no-show-signature",
+        "--format=%G?",
+        commit,
+    ]);
+    (code != 0 || out.trim() != "G")
+        .then(|| format!("{commit} is signed, but not verifiably with a key of the signer"))
 }
 
 /// What a commit without a signature may change: a merge, or a commit carrying the trailer line.
@@ -120,10 +224,16 @@ fn signed(object: &str) -> bool {
 }
 
 /// Why `commit` may not land as it is, or `None`.
-fn refusal(git: &Git, commit: &str, allowed: &Allowed) -> Result<Option<String>, String> {
+fn refusal(
+    git: &Git,
+    commit: &str,
+    allowed: &Allowed,
+    list: &str,
+    allowed_signers: &Path,
+) -> Result<Option<String>, String> {
     let object = ask(git, &["cat-file", "commit", commit])?;
     if signed(&object) {
-        return Ok(None);
+        return Ok(bad_signature(git, commit, &object, allowed_signers));
     }
     let parents: Vec<&str> = object
         .lines()
@@ -168,7 +278,7 @@ fn refusal(git: &Git, commit: &str, allowed: &Allowed) -> Result<Option<String>,
         .collect::<Vec<_>>()
         .join(" ");
     Ok(Some(format!(
-        "{commit} is unsigned and changes {} path(s) nobody may change unsigned: {shown}",
+        "{commit} is unsigned and changes {} path(s) nobody may change unsigned (not in {list}): {shown}",
         outside.len()
     )))
 }
@@ -191,6 +301,7 @@ pub fn check(
     base: &str,
     sha: &str,
     rules: &Rules,
+    allowed_signers: &Path,
 ) -> Result<usize, Refused> {
     let show = |path: &str| {
         ask(git, &["show", &format!("{base}:{path}")])
@@ -206,16 +317,30 @@ pub fn check(
     let file = work.join("signature-rules.toml");
     std::fs::write(&file, signatures)
         .map_err(|e| Refused::Cannot(format!("cannot write the rules: {e}")))?;
+    let verifysig = |range: &str| {
+        Command::new(&rules.program)
+            .arg("present")
+            .arg("--repo")
+            .arg(repo)
+            .arg("--rules")
+            .arg(&file)
+            .arg(range)
+            .status()
+            .map(code_of)
+    };
+    // `verifysig` ends with 1 for rules it cannot read as for a commit it refuses: an empty range tells them apart
+    match verifysig(&format!("{base}..{base}")) {
+        Ok(0) => {}
+        Ok(code) => {
+            return Err(Refused::Cannot(format!(
+                "verifysig present ended with {code} on an empty range: {} of main or the repository cannot be read",
+                rules.signatures
+            )))
+        }
+        Err(e) => return Err(Refused::Cannot(format!("verifysig cannot be run: {e}"))),
+    }
     let range = format!("{base}..{sha}");
-    let status = Command::new(&rules.program)
-        .arg("present")
-        .arg("--repo")
-        .arg(repo)
-        .arg("--rules")
-        .arg(&file)
-        .arg(&range)
-        .status();
-    let present = match status.map(code_of) {
+    let present = match verifysig(&range) {
         Ok(0) => None,
         Ok(1) => Some(format!("verifysig present refused {range}")),
         Ok(code) => {
@@ -228,7 +353,13 @@ pub fn check(
     let list = ask(git, &["rev-list", "--reverse", &range]).map_err(Refused::Cannot)?;
     let mut refused: Vec<String> = present.into_iter().collect();
     for commit in list.lines() {
-        match refusal(git, commit, &allowed) {
+        match refusal(
+            git,
+            commit,
+            &allowed,
+            &rules.unsigned_paths,
+            allowed_signers,
+        ) {
             Ok(None) => {}
             Ok(Some(why)) => refused.push(why),
             Err(why) => return Err(Refused::Cannot(format!("{commit}: {why}"))),

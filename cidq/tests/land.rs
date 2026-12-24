@@ -1103,6 +1103,21 @@ struct Ruled {
     work: PathBuf,
     path: String,
     main: String,
+    /// The signer's private key file, and the list the stand-in forge serves (status line, body).
+    key: PathBuf,
+    keys: Arc<Mutex<(&'static str, String)>>,
+    signers: RawForge,
+}
+
+/// A new key pair at `path`; the public line.
+fn keygen(path: &Path) -> String {
+    let made = std::process::Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "t", "-f"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    std::fs::read_to_string(path.with_extension("pub")).unwrap()
 }
 
 impl Ruled {
@@ -1120,18 +1135,28 @@ impl Ruled {
         std::fs::write(
             &stub,
             format!(
-                "#!/bin/sh\necho \"$1 $2 $4 $6\" > {}\ncat \"$5\" >> {0}\n! grep -q refuse \"$5\"\n",
+                "#!/bin/sh\necho \"$1 $2 $4 $6\" > {}\ncat \"$5\" >> {0}\ngrep -q refuse \"$5\" && exit 1\na=${{6%..*}}; [ \"$a\" = \"${{6#*..}}\" ] && exit 0\n! grep -q deny \"$5\"\n",
                 fx.root.join("verifysig.log").display()
             ),
         )
         .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let key = fx.root.join("signer");
+        let keys = Arc::new(Mutex::new(("200 OK", keygen(&key))));
+        let served = Arc::clone(&keys);
+        let signers = RawForge::start(move |_| {
+            let (status, body) = served.lock().unwrap().clone();
+            http(status, "", &body)
+        });
         Self {
             fx,
             work,
             path,
             main,
+            key,
+            keys,
+            signers,
         }
     }
 
@@ -1157,12 +1182,38 @@ impl Ruled {
         git_in(&self.work, &["checkout", "-q", "--detach", &self.main]);
     }
 
-    /// The same commit with a signature header of no meaning.
+    /// The same commit signed with the signer's key.
     fn signed(&self, commit: &str) -> String {
+        self.signed_with(commit, &self.key)
+    }
+
+    fn signed_with(&self, commit: &str, key: &Path) -> String {
+        git_in(&self.work, &["checkout", "-q", "--detach", commit]);
+        let key = format!("user.signingkey={}", key.display());
+        git_in(
+            &self.work,
+            &[
+                "-c",
+                "gpg.format=ssh",
+                "-c",
+                &key,
+                "commit",
+                "-q",
+                "--amend",
+                "-S",
+                "--no-edit",
+            ],
+        );
+        git_in(&self.work, &["rev-parse", "HEAD"])
+    }
+
+    /// The commit object of `commit`, changed by `change` in its text.
+    fn rewritten(&self, commit: &str, change: impl Fn(&str, &str) -> (String, String)) -> String {
         let object = git_in(&self.work, &["cat-file", "commit", commit]);
         let (head, body) = object.split_once("\n\n").unwrap();
+        let (head, body) = change(head, body);
         let file = self.fx.root.join("object");
-        std::fs::write(&file, format!("{head}\ngpgsig x\n\n{body}\n")).unwrap();
+        std::fs::write(&file, format!("{head}\n\n{body}\n")).unwrap();
         let id = git_in(
             &self.work,
             &["hash-object", "-t", "commit", "-w", file.to_str().unwrap()],
@@ -1184,8 +1235,10 @@ impl Ruled {
             ],
         );
         let forge = start(&self.fx, &[(tip, ok_run(tip))]);
+        let url = format!("{}/signer.keys", self.signers.url());
         let mut extra = RULES.to_vec();
         extra.push(("PATH", &self.path));
+        extra.push(("QUEUE_LAND_SIGNER_KEYS_URL", &url));
         land(&self.fx, &forge, tip, &extra)
     }
 
@@ -1247,7 +1300,7 @@ fn verifysig_gets_mains_rules_and_its_refusal_lands_nothing() {
     );
 
     let ruled = Ruled::new(LIST);
-    std::fs::write(ruled.work.join("rules.toml"), "refuse\n").unwrap();
+    std::fs::write(ruled.work.join("rules.toml"), "deny\n").unwrap();
     let main = Ruled::commit_in(&ruled.work, &["rules.toml"], "strict");
     git_in(
         &ruled.work,
@@ -1274,10 +1327,16 @@ fn an_unsigned_commit_changes_only_what_mains_list_allows_its_trailer() {
     let ruled = Ruled::new(LIST);
     ruled.start_on_main();
     let hand = ruled.change(&["code"], "by hand");
-    ruled.refused(&hand, "nobody may change unsigned: code");
+    ruled.refused(
+        &hand,
+        "nobody may change unsigned (not in unsigned.json): code",
+    );
     ruled.start_on_main();
     let wide = ruled.change(&["gen", "code"], "regenerated\n\nMade-by: queue");
-    ruled.refused(&wide, "nobody may change unsigned: code");
+    ruled.refused(
+        &wide,
+        "nobody may change unsigned (not in unsigned.json): code",
+    );
     // the batch edits the list: main's list still judges
     ruled.start_on_main();
     std::fs::write(
@@ -1314,7 +1373,7 @@ fn an_unsigned_merge_is_held_to_its_own_changes() {
     };
     ruled.refused(
         &merge("evil merge", &["slipped"]),
-        "nobody may change unsigned: slipped",
+        "nobody may change unsigned (not in unsigned.json): slipped",
     );
     ruled.landed(&merge("queue: side", &["gen"]));
 }
@@ -1330,4 +1389,81 @@ fn a_list_that_main_lacks_or_that_is_no_list_refuses_and_half_a_setting_ends_the
     let out = land(&ruled.fx, &forge, &ruled.main, &RULES[..1]);
     assert_eq!(out.code, Some(1));
     assert!(out.stderr.contains("set both or neither"), "{}", out.stderr);
+}
+
+#[test]
+fn a_signature_counts_only_when_the_signers_key_made_it() {
+    let ruled = Ruled::new(LIST);
+    ruled.start_on_main();
+    let plain = ruled.change(&["code"], "work");
+
+    let other = ruled.fx.root.join("other");
+    keygen(&other);
+    let foreign = ruled.signed_with(&plain, &other);
+    ruled.refused(&foreign, "not verifiably with a key of the signer");
+
+    let ours = ruled.signed(&plain);
+    // the message changed after it was signed
+    let broken = ruled.rewritten(&ours, |head, body| {
+        (head.to_owned(), format!("{body} and more"))
+    });
+    ruled.refused(&broken, "not verifiably with a key of the signer");
+
+    let pgp = ruled.rewritten(&plain, |head, body| {
+        (
+            format!(
+                "{head}\ngpgsig -----BEGIN PGP SIGNATURE-----\n x\n -----END PGP SIGNATURE-----"
+            ),
+            body.to_owned(),
+        )
+    });
+    ruled.refused(&pgp, "OpenPGP, which is not accepted");
+
+    let made_up = ruled.rewritten(&plain, |head, body| {
+        (format!("{head}\ngpgsig x"), body.to_owned())
+    });
+    ruled.refused(&made_up, "cannot be verified");
+
+    ruled.landed(&ours);
+}
+
+#[test]
+fn nothing_lands_when_the_signers_keys_cannot_be_read() {
+    let ruled = Ruled::new(LIST);
+    ruled.start_on_main();
+    let work = ruled.change(&["code"], "work");
+    let tip = ruled.signed(&work);
+    for (status, body, words) in [
+        ("200 OK", "", "is empty"),
+        ("404 Not Found", "", "the answer is 404"),
+        (
+            "200 OK",
+            "<html>not a list</html>",
+            "does not hold a list of keys",
+        ),
+        ("200 OK", "ssh-ed25519 not-a-key", "does not take the keys"),
+    ] {
+        *ruled.keys.lock().unwrap() = (status, body.to_owned());
+        ruled.refused(&tip, words);
+    }
+}
+
+#[test]
+fn rules_of_main_which_verifysig_cannot_read_are_named_as_such() {
+    let ruled = Ruled::new(LIST);
+    std::fs::write(ruled.work.join("rules.toml"), "refuse\n").unwrap();
+    let main = Ruled::commit_in(&ruled.work, &["rules.toml"], "broken");
+    git_in(
+        &ruled.work,
+        &[
+            "push",
+            "-q",
+            &ruled.fx.url(),
+            &format!("{main}:refs/heads/main"),
+        ],
+    );
+    let tip = ruled.change(&["code"], "anything");
+    let out = ruled.land(&tip);
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("on an empty range"), "{}", out.stderr);
 }

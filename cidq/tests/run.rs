@@ -27,7 +27,7 @@ const RUN_ID: &str = "4242";
 
 const FAULT_LOG: &str = "2026-12-19T15:21:44.8906189Z Runner abc (version:v13.1.0) received task 1 of job build, triggered by event: workflow_dispatch\n2026-12-19T15:21:44.8929483Z workflow prepared\n2026-12-19T15:21:44.8931212Z context canceled\n";
 const TRANSIENT_LOG: &str = "error: RPC failed; curl 56 Recv failure: Connection reset by peer\n";
-const REAL_FAIL: &str = "2026-12-19T14:24:08Z Runner x received task 1 of job build, triggered by event: workflow_dispatch\n2026-12-19T14:24:08Z workflow prepared\n2026-12-19T14:24:08Z Run Main Run build\n2026-12-19T14:24:24Z error: attribute missing\n";
+const REAL_FAIL: &str = "2026-12-19T14:24:08Z Runner x received task 1 of job build, triggered by event: workflow_dispatch\n2026-12-19T14:24:08Z workflow prepared\n2026-12-19T14:24:08Z Run Main Run build\n2026-12-19T14:24:24Z error: attribute missing\n2026-12-19T14:24:24Z ccid: bash failed: exit status: 1\n";
 
 // ---------- scratch git (as in tests/batch.rs) ----------
 
@@ -233,6 +233,8 @@ struct Script {
     /// Keyed by ref.
     after_dispatch_runs: BTreeMap<String, Vec<Value>>,
     dispatched_once: Vec<String>,
+    /// The signer's keys served at `KEYS_URL`; absent is 404.
+    keys: Option<String>,
     /// Statuses recorded through the sink are separate (TestSink); this flag makes dispatch fail.
     dispatch_refused: bool,
     /// The next dispatches answered `502` without reaching the forge.
@@ -309,6 +311,15 @@ fn job_json(id: u64, run_id: u64, name: &str, status: &str) -> Value {
 
 impl cidf::http::Http for ForgeHttp {
     fn send(&self, request: &Request) -> cidf::Result<Response> {
+        if request.url == KEYS_URL {
+            let keys = self.inner.lock().unwrap().keys.clone();
+            return Ok(Response {
+                status: if keys.is_some() { 200 } else { 404 },
+                headers: Vec::new(),
+                body: keys.unwrap_or_default().into_bytes(),
+                url: request.url.clone(),
+            });
+        }
         let prefix = format!("{}/api/v1", FakeForgejo::BASE);
         let below = request
             .url
@@ -356,6 +367,13 @@ impl cidf::http::Http for ForgeHttp {
                                         .any(|d| r["prettyref"].as_str() == Some(d.as_str()))
                             })
                             .cloned()
+                            .map(|mut r| {
+                                // a run of a batch whose commit the script cannot know
+                                if r["commit_sha"] == "" {
+                                    r["commit_sha"] = json!(sha);
+                                }
+                                r
+                            })
                             .collect()
                     }
                 } else if let Some(st) = &status_q {
@@ -997,10 +1015,10 @@ fn two_reds(tip: &str, log: Option<&str>) -> Script {
     script
 }
 
-/// A job whose runner was lost leaves no log: such a red is run again once, and after that it is still no
-/// verdict: nothing is rejected, the refs stay queued.
+/// A job whose runner was lost leaves no log: such a red is run again once, and after that the ref alone leaves
+/// as without a verdict, not as red.
 #[test]
-fn a_red_with_an_unreadable_log_is_run_again_once_and_rejects_nobody() {
+fn a_red_with_an_unreadable_log_is_run_again_once_and_then_leaves_without_a_verdict() {
     let f = Fixture::new();
     let tip = f.add_queue("a", "a.txt", 1);
     let lander = f.lander("ok");
@@ -1013,10 +1031,16 @@ fn a_red_with_an_unreadable_log_is_run_again_once_and_rejects_nobody() {
         &clock,
         cfg_for(&f, &lander),
     );
-    assert!(!q.process(&["a".to_owned()]));
+    assert!(q.process(&["a".to_owned()]));
     assert_eq!(forge.with(|s| s.dispatches.len()), 2, "run again once");
-    assert!(f.origin_ref("refs/heads/queue/a").is_some());
-    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_none());
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
+    assert!(f
+        .origin_ref(&format!("refs/queue-reasons/{tip}/no-verdict"))
+        .is_some());
+    assert!(sink
+        .statuses()
+        .iter()
+        .any(|(sha, state, _)| *sha == tip && state == "error"));
 }
 
 /// The one repeat of a tree is used up for the queue run that follows: the mark is in the forge.
@@ -1029,7 +1053,7 @@ fn a_restarted_queue_does_not_repeat_the_red_of_a_tree_again() {
         let sink = TestSink::default();
         let clock = FakeClock::new();
         let (mut q, _) = queue_run(&f, two_reds(&tip, log), &sink, &clock, cfg_for(&f, &lander));
-        assert_eq!(q.process(&["a".to_owned()]), log.is_some());
+        assert!(q.process(&["a".to_owned()]));
         let tree = git_in(&f.work, &["rev-parse", &format!("{tip}^{{tree}}")]);
         let mark = format!("refs/queue-retried/{tree}");
         assert!(f.origin_ref(&mark).is_some(), "{:?}", f.origin_refs());
@@ -1042,7 +1066,7 @@ fn a_restarted_queue_does_not_repeat_the_red_of_a_tree_again() {
         let sink = TestSink::default();
         let (mut q, forge) =
             queue_run(&f, two_reds(&tip, log), &sink, &clock, cfg_for(&f, &lander));
-        assert_eq!(q.process(&["a".to_owned()]), log.is_some());
+        assert!(q.process(&["a".to_owned()]));
         assert_eq!(forge.with(|s| s.dispatches.len()), 1, "not run again");
         assert!(!sink.joined().contains("forge connection reset"));
     }
@@ -1792,7 +1816,9 @@ fn a_rejected_single_ref_is_told_every_reason() {
     script
         .jobs
         .insert(7, vec![job_json(71, 7, "fleet", "failure")]);
-    script.logs.insert(71, "error: boom\n".to_owned());
+    script
+        .logs
+        .insert(71, "error: boom\nexitcode '1': failure\n".to_owned());
     script.jobs.insert(
         8,
         vec![
@@ -1802,7 +1828,7 @@ fn a_rejected_single_ref_is_told_every_reason() {
     );
     script.logs.insert(
         81,
-        "srv-gate: REFUSED: this switch would stop a unit\n  STOP-START  app.service: changed\n"
+        "srv-gate: REFUSED: this switch would stop a unit\n  STOP-START  app.service: changed\nexitcode '1': failure\n"
             .to_owned(),
     );
     let sink = TestSink::default();
@@ -1839,7 +1865,9 @@ fn a_batch_of_one_waits_for_the_run_which_still_goes() {
     script
         .jobs
         .insert(7, vec![job_json(71, 7, "fleet", "failure")]);
-    script.logs.insert(71, "error: boom\n".to_owned());
+    script
+        .logs
+        .insert(71, "error: boom\nexitcode '1': failure\n".to_owned());
     script
         .jobs
         .insert(8, vec![job_json(81, 8, "gate", "running")]);
@@ -2081,6 +2109,21 @@ fn a_marked_batch_is_halved_at_once_and_nobody_leaves_on_the_first_time_alone() 
     );
 }
 
+const KEYS_URL: &str = "https://forge.invalid/signer.keys";
+
+/// A new key pair beside the fixture; the private key's path and the public line.
+fn keygen(f: &Fixture, name: &str) -> (PathBuf, String) {
+    let path = f.root.join(name);
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "t", "-f"])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let public = fs::read_to_string(path.with_extension("pub")).unwrap();
+    (path, public)
+}
+
 /// The list and the rules on main, and a `verifysig` of the test's own which finds nothing.
 fn with_rules(f: &Fixture, cfg: &mut Config, list: Option<&str>) {
     let stub = f.work.parent().unwrap().join("verifysig-stub");
@@ -2096,6 +2139,7 @@ fn with_rules(f: &Fixture, cfg: &mut Config, list: Option<&str>) {
     cfg.rules = Some(cidq::landcheck::Rules {
         signatures: "rules.toml".to_owned(),
         unsigned_paths: "unsigned.json".to_owned(),
+        signer_keys_url: KEYS_URL.to_owned(),
         program: stub.display().to_string(),
     });
 }
@@ -2122,6 +2166,7 @@ fn every_entry_with_a_commit_that_may_not_land_is_set_aside_and_the_others_go_on
     );
     let good = git_in(&f.work, &["rev-parse", "HEAD"]);
     let mut script = Script::default();
+    script.keys = Some(keygen(&f, "ours").1);
     script.runs = vec![run_json(7, "ci.yml", "success", &bref(1), &good)];
     let sink = TestSink::default();
     let clock = FakeClock::new();
@@ -2157,4 +2202,160 @@ fn a_look_which_cannot_be_made_sets_nobody_aside() {
     assert!(!q.process(&["a".to_owned()]));
     assert_eq!(forge.with(|s| s.dispatches.len()), 0);
     assert!(f.origin_ref("refs/heads/queue/a").is_some());
+}
+
+/// A queue ref with one commit signed with `key`.
+fn add_signed(f: &Fixture, name: &str, key: &Path, tick: u32) -> String {
+    f.add_queue(name, &format!("{name}.txt"), tick);
+    let key = format!("user.signingkey={}", key.display());
+    git_in(
+        &f.work,
+        &[
+            "-c",
+            "gpg.format=ssh",
+            "-c",
+            &key,
+            "commit",
+            "-q",
+            "--amend",
+            "-S",
+            "--no-edit",
+        ],
+    );
+    let spec = format!("+HEAD:refs/heads/queue/{name}");
+    git_in(&f.work, &["push", "-q", "origin", &spec]);
+    git_in(&f.work, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn a_ref_signed_with_another_key_is_set_aside_and_the_signers_lands() {
+    let f = Fixture::new();
+    let lander = f.lander("ok");
+    let mut cfg = cfg_for(&f, &lander);
+    with_rules(&f, &mut cfg, Some(r#"{"merge":[]}"#));
+    let (ours, public) = keygen(&f, "ours");
+    let (other, _) = keygen(&f, "other");
+    let bad = add_signed(&f, "bad", &other, 1);
+    let good = add_signed(&f, "good", &ours, 2);
+    let mut script = Script::default();
+    script.keys = Some(public);
+    script.runs = vec![run_json(7, "ci.yml", "success", &bref(1), &good)];
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg);
+    assert!(
+        q.process(&["bad".to_owned(), "good".to_owned()]),
+        "{}",
+        sink.joined()
+    );
+    assert!(f.origin_ref("refs/heads/queue-rejected/bad").is_some());
+    assert!(f
+        .origin_ref(&format!("refs/queue-reasons/{bad}/signature"))
+        .is_some());
+    assert!(f.origin_ref("refs/heads/queue/good").is_none(), "landed");
+}
+
+#[test]
+fn keys_which_cannot_be_read_set_nobody_aside() {
+    for keys in [None, Some(String::new())] {
+        let f = Fixture::new();
+        let lander = f.lander("ok");
+        let mut cfg = cfg_for(&f, &lander);
+        with_rules(&f, &mut cfg, Some(r#"{"merge":[]}"#));
+        f.add_queue("a", "a.txt", 1);
+        let mut script = Script::default();
+        script.keys = keys;
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg);
+        assert!(!q.process(&["a".to_owned()]));
+        assert_eq!(forge.with(|s| s.dispatches.len()), 0);
+        assert!(f.origin_ref("refs/heads/queue/a").is_some());
+    }
+}
+
+/// Two red runs per batch for a ref whose job says nothing: a log that is gone, or one which breaks off.
+fn silent_reds(tips: &[(u32, &str)], log: Option<&str>) -> Script {
+    let mut script = Script::default();
+    for &(n, tip) in tips {
+        let id = u64::from(n) * 10;
+        script
+            .runs
+            .push(run_json(id, "ci.yml", "failure", &bref(n), tip));
+        script
+            .jobs
+            .insert(id, vec![job_json(id + 1, id, "verify", "failure")]);
+        if let Some(log) = log {
+            script.logs.insert(id + 1, log.to_owned());
+        }
+    }
+    script
+}
+
+#[test]
+fn a_ref_without_a_verdict_twice_leaves_and_a_second_such_ref_stops_the_queue() {
+    for log in [None, Some("2026-12-24T17:00:00Z workflow prepared\n")] {
+        let f = Fixture::new();
+        let a = f.add_queue("a", "a.txt", 1);
+        let b = f.add_queue("b", "b.txt", 2);
+        let lander = f.lander("ok");
+        let script = silent_reds(&[(1, &a), (2, &a), (3, &b), (4, &b)], log);
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+        assert!(q.process(&["a".to_owned()]), "{}", sink.joined());
+        assert!(
+            f.origin_ref("refs/heads/queue-rejected/a").is_some(),
+            "{}",
+            sink.joined()
+        );
+        assert!(f
+            .origin_ref(&format!("refs/queue-reasons/{a}/no-verdict"))
+            .is_some());
+        assert!(!q.process(&["b".to_owned()]), "{}", sink.joined());
+        for name in ["a", "b"] {
+            assert!(
+                f.origin_ref(&format!("refs/heads/queue/{name}")).is_some(),
+                "{name} {}",
+                sink.joined()
+            );
+            assert!(f
+                .origin_ref(&format!("refs/heads/queue-rejected/{name}"))
+                .is_none());
+        }
+        assert!(!f
+            .origin_refs()
+            .iter()
+            .any(|r| r.contains("queue-noverdict")));
+    }
+}
+
+#[test]
+fn a_batch_without_a_verdict_is_halved_and_the_silent_ref_leaves() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    f.add_queue("b", "b.txt", 2);
+    let lander = f.lander("ok");
+    // batches 1 and 2 are both refs, 3 and 4 are `a` alone, 5 is `b` alone, which is green
+    let mut script = silent_reds(&[(1, ""), (2, ""), (3, ""), (4, "")], None);
+    script
+        .runs
+        .push(run_json(50, "ci.yml", "success", &bref(5), ""));
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    assert!(
+        q.process(&["a".to_owned(), "b".to_owned()]),
+        "{}",
+        sink.joined()
+    );
+    // both, both again, `a` alone twice, `b` alone
+    assert_eq!(forge.with(|s| s.dispatches.len()), 5);
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
+    assert!(f.origin_ref("refs/heads/queue/b").is_none(), "landed");
+    assert!(f.origin_ref("refs/heads/queue-rejected/b").is_none());
+    assert!(!f
+        .origin_refs()
+        .iter()
+        .any(|r| r.contains("queue-noverdict")));
 }

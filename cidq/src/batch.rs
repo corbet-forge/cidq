@@ -46,6 +46,9 @@ pub const REASONS: &str = "refs/queue-reasons";
 /// or (`generator`) leaves open which of them failed.
 pub const REASON_RED: &str = "red";
 
+/// The word of [`REASONS`] of an entry about whose failed checks nothing could be read.
+pub const REASON_NO_VERDICT: &str = "no-verdict";
+
 /// The word of [`REASONS`] of an entry which holds a commit the lander would refuse.
 pub const REASON_SIGNATURE: &str = "signature";
 
