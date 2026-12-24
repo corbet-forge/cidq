@@ -959,6 +959,9 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>) -> i32 {
             return 1;
         }
     };
+    if let Some(line) = crate::notice::generator_without_lane(RUN_PREFIX, get) {
+        eprintln!("{line}");
+    }
     run_with(cfg, Path::new("."), &SystemClock)
 }
 

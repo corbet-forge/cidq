@@ -1106,6 +1106,9 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
         eprintln!("{}", crate::notice::missing_variable("queue-qbatch", name));
         2
     };
+    if let Some(line) = crate::notice::generator_without_lane("queue-qbatch", get) {
+        eprintln!("{line}");
+    }
     if non_empty("QUEUE_QBATCH_STATE").is_none() {
         return missing("QUEUE_QBATCH_STATE");
     }

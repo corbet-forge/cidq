@@ -176,3 +176,21 @@ fn waiting_reaches_the_subcommand_and_requires_queue_forge() {
     assert_eq!(stdout(&out), "");
     assert_eq!(stderr(&out), "queue-wait: missing QUEUE_FORGE\n");
 }
+
+#[test]
+fn a_generator_without_its_lane_is_said_at_the_start() {
+    let said = "queue-qbatch: QUEUE_GENERATED_CMD is set and QUEUE_GENERATOR_LANE is not";
+    for args in [&["qbatch", "1"][..], &["qbatch", "1", "--settle"]] {
+        let with = |lane: &str| {
+            Command::new(env!("CARGO_BIN_EXE_cidq"))
+                .args(args)
+                .env_clear()
+                .env("QUEUE_GENERATED_CMD", "gen")
+                .env("QUEUE_GENERATOR_LANE", lane)
+                .output()
+                .unwrap()
+        };
+        assert!(stderr(&with("")).starts_with(said), "{args:?}");
+        assert!(!stderr(&with("names")).contains(said), "{args:?}");
+    }
+}

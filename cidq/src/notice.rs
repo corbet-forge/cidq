@@ -82,6 +82,19 @@ pub fn remote_not_on_main(rc: i32, sha: &str) -> String {
     format!("{LAND_REMOTE}: the unit ended ({rc}) and {sha} is not on main")
 }
 
+/// The line a command says at its start when a generator is configured and the generator lane is not.
+pub fn generator_without_lane(
+    prefix: &str,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let set = |name: &str| get(name).is_some_and(|v| !v.trim().is_empty());
+    (set("QUEUE_GENERATED_CMD") && !set("QUEUE_GENERATOR_LANE")).then(|| {
+        format!(
+            "{prefix}: QUEUE_GENERATED_CMD is set and QUEUE_GENERATOR_LANE is not: a failed generator rejects nobody"
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

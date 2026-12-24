@@ -128,6 +128,9 @@ pub fn settle(get: &dyn Fn(&str) -> Option<String>, round: &str) -> i32 {
         eprintln!("{}", crate::notice::missing_variable("queue-qbatch", name));
         2
     };
+    if let Some(line) = crate::notice::generator_without_lane("queue-qbatch", get) {
+        eprintln!("{line}");
+    }
     let Some(state) = non_empty("QUEUE_QBATCH_STATE").map(PathBuf::from) else {
         return missing("QUEUE_QBATCH_STATE");
     };

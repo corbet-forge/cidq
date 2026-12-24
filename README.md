@@ -109,7 +109,7 @@ string with arguments works.
 | `QUEUE_CI_WORKFLOWS` | optional: the gating workflows, separated by spaces; default `ci.yml` |
 | `QUEUE_SHADOW_WORKFLOWS` | optional: shadow workflows run beside the gating ones; default empty |
 | `QUEUE_SIGNED_PATHS`, `QUEUE_GENERATED_CMD` | optional: passed into batch building (signed paths, and the generated-files check command); default empty |
-| `QUEUE_GENERATOR_LANE` | optional: the generator lane, see above; default empty |
+| `QUEUE_GENERATOR_LANE` | optional: the generator lane, see above; default empty. Whoever sets `QUEUE_GENERATED_CMD` sets this too, for `cidq run` and in the environment of `cidq qbatch`; without it a line at the start says that a failed generator rejects nobody |
 | `QUEUE_MAX_BATCH` | optional: the most refs in one batch; default `20` |
 | `QUEUE_CI_WAIT`, `QUEUE_POLL` | optional: seconds to wait for a batch's CI, and to poll between checks; defaults `3600` and `15` |
 | `QUEUE_RUN_ID` | optional: this run's id (the lock and batch refs); default the own pid |
