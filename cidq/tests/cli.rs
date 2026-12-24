@@ -194,3 +194,36 @@ fn a_generator_without_its_lane_is_said_at_the_start() {
         assert!(!stderr(&with("names")).contains(said), "{args:?}");
     }
 }
+
+/// The queue has no person built in: a command which commits names both variables and does nothing.
+#[test]
+fn a_committing_command_without_an_identity_is_exit_2() {
+    let line = "QUEUE_GIT_NAME and QUEUE_GIT_EMAIL: parameter null or not set";
+    let state = tempfile::tempdir().unwrap();
+    let dir = state.path().join("state");
+    for (prefix, args) in [
+        ("queue-run", &["run"][..]),
+        ("queue-qbatch", &["qbatch", "1"]),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_cidq"))
+            .args(args)
+            .env_clear()
+            .envs([
+                ("QUEUE_FORGE", "https://forge.invalid"),
+                ("QUEUE_REPO", "o/r"),
+                ("QUEUE_TOKEN", "t"),
+                ("QUEUE_LAND_CMD", "true"),
+                ("QUEUE_QBATCH_CHAINS", "chains"),
+                ("QUEUE_QBATCH_PUSH_CMD", "true"),
+                ("QUEUE_QBATCH_CHECK_CMD", "true"),
+                ("QUEUE_QBATCH_VERDICTS_FILE", "verdicts"),
+                ("QUEUE_GIT_NAME", "t"),
+            ])
+            .env("QUEUE_QBATCH_STATE", &dir)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(stderr(&out), format!("{prefix}: {line}\n"));
+        assert!(!dir.exists(), "nothing is made");
+    }
+}

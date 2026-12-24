@@ -627,6 +627,8 @@ fn config_needs_the_four_and_defaults_the_rest() {
             "QUEUE_REPO" => Some(REPO.into()),
             "QUEUE_TOKEN" => Some("tok".into()),
             "QUEUE_LAND_CMD" => Some("land".into()),
+            "QUEUE_GIT_NAME" => Some("t".into()),
+            "QUEUE_GIT_EMAIL" => Some("t@invalid".into()),
             _ => None,
         }
     };
@@ -655,6 +657,10 @@ fn config_needs_the_four_and_defaults_the_rest() {
         }
     };
     assert_eq!(Config::from_env(&empty).unwrap_err(), "QUEUE_LAND_CMD");
+    for gone in ["QUEUE_GIT_NAME", "QUEUE_GIT_EMAIL"] {
+        let one = |name: &str| if name == gone { None } else { get(name) };
+        assert_eq!(Config::from_env(&one).unwrap_err(), cidq::run::IDENTITY);
+    }
 }
 
 // ---------- lander invocation ----------

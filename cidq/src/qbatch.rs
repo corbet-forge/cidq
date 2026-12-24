@@ -1134,6 +1134,10 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
         if cfg.check_cmd.is_empty() {
             return missing("QUEUE_QBATCH_CHECK_CMD");
         }
+        // The replay commits, under an identity which has no default.
+        if non_empty("QUEUE_GIT_NAME").is_none() || non_empty("QUEUE_GIT_EMAIL").is_none() {
+            return missing(crate::run::IDENTITY);
+        }
     }
     if std::fs::create_dir_all(&cfg.state_dir).is_err() {
         eprintln!(

@@ -116,7 +116,7 @@ string with arguments works.
 | `QUEUE_ATTEMPT` | optional: the attempt number the give-up path reads; default `1` |
 | `QUEUE_HOLD_MAX` | optional: the hold budget in seconds; unset, empty, `0` or negative is no budget |
 | `QUEUE_BATCH_MAX_AGE` | optional: seconds after which a stale batch ref is pruned; default `21600` |
-| `QUEUE_GIT_NAME`, `QUEUE_GIT_EMAIL` | optional: the identity of the batch merge commits; defaults are the repository's queue identity |
+| `QUEUE_GIT_NAME`, `QUEUE_GIT_EMAIL` | required: the identity of the queue's commits; there is no default, and a missing one is exit `2` |
 | `QUEUE_AUTOMATION_TRAILER` | optional: the trailer `batch` stamps on its merge commits; default from `cidq::batch` |
 
 ## `cidq qbatch <round> [--dry-classify | --settle]`
@@ -171,7 +171,7 @@ With `--dry-classify` only the candidates load and the counts line prints and lo
 | `QUEUE_QBATCH_TRAILER_WHEN`, `QUEUE_QBATCH_TRAILER` | optional, both or neither: a tip whose diff holds the first text gains the second as a trailer |
 | `QUEUE_QBATCH_SIGN` | optional: `0` turns the replay's signing off; default on |
 | `QUEUE_QBATCH_RETRY_WAIT` | optional: seconds between tries of a network step; default `5` |
-| `QUEUE_GIT_NAME`, `QUEUE_GIT_EMAIL` | optional: the identity of the work checkout |
+| `QUEUE_GIT_NAME`, `QUEUE_GIT_EMAIL` | required unless `--dry-classify` or `--settle`, which commit nothing: the identity of the replayed commits |
 
 | Exit | Meaning |
 |---|---|

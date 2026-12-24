@@ -58,6 +58,10 @@ fn num(get: &dyn Fn(&str) -> Option<String>, name: &str, default: i64) -> i64 {
         .unwrap_or(default)
 }
 
+/// The two variables of the identity the queue commits as, as one name for the line about a missing one. There
+/// is no default: the program has no person built in.
+pub const IDENTITY: &str = "QUEUE_GIT_NAME and QUEUE_GIT_EMAIL";
+
 fn nonempty(get: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<String> {
     get(name).filter(|v| !v.is_empty())
 }
@@ -112,10 +116,13 @@ impl Config {
         let attempt = num(get, "QUEUE_ATTEMPT", 1).max(0) as u32;
         let hold_max = crate::lock::hold_max(get);
         let batch_max_age = num(get, "QUEUE_BATCH_MAX_AGE", 21600);
-        let git_name = nonempty(get, "QUEUE_GIT_NAME")
-            .unwrap_or_else(|| "Julian Y. Richard Corbet".to_owned());
-        let git_email = nonempty(get, "QUEUE_GIT_EMAIL")
-            .unwrap_or_else(|| "48553615+julian-corbet@users.noreply.github.com".to_owned());
+        let identity = |name| {
+            nonempty(get, name)
+                .filter(|v| !v.trim().is_empty())
+                .ok_or(IDENTITY)
+        };
+        let git_name = identity("QUEUE_GIT_NAME")?;
+        let git_email = identity("QUEUE_GIT_EMAIL")?;
         let automation_trailer = nonempty(get, "QUEUE_AUTOMATION_TRAILER")
             .unwrap_or_else(|| crate::batch::DEFAULT_AUTOMATION_TRAILER.to_owned());
         Ok(Self {
@@ -956,7 +963,7 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>) -> i32 {
         Ok(c) => c,
         Err(name) => {
             eprintln!("{}", crate::notice::missing_variable(RUN_PREFIX, name));
-            return 1;
+            return if name == IDENTITY { 2 } else { 1 };
         }
     };
     if let Some(line) = crate::notice::generator_without_lane(RUN_PREFIX, get) {
@@ -1069,6 +1076,8 @@ mod tests {
             ("QUEUE_REPO", "o/r"),
             ("QUEUE_TOKEN", "t"),
             ("QUEUE_LAND_CMD", "land"),
+            ("QUEUE_GIT_NAME", "t"),
+            ("QUEUE_GIT_EMAIL", "t@invalid"),
         ]))
         .unwrap();
         assert_eq!(c.ci_workflows, "ci.yml");
