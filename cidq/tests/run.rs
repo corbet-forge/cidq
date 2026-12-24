@@ -972,6 +972,103 @@ fn transient_red_retries_once_then_verdict() {
     );
 }
 
+/// Two batches of one tree, each red with one failed job; `log` is that job's log, `None` one which cannot be read.
+fn two_reds(tip: &str, log: Option<&str>) -> Script {
+    let mut script = Script::default();
+    script.runs = vec![
+        run_json(7, "ci.yml", "failure", &bref(1), tip),
+        run_json(8, "ci.yml", "failure", &bref(2), tip),
+    ];
+    for (run, job) in [(7, 71), (8, 81)] {
+        script
+            .jobs
+            .insert(run, vec![job_json(job, run, "build", "failure")]);
+        if let Some(log) = log {
+            script.logs.insert(job, log.to_owned());
+        }
+    }
+    script
+}
+
+/// A job whose runner was lost leaves no log: such a red is run again once, then it stands, and the rejection
+/// says that the log was not readable.
+#[test]
+fn a_red_with_an_unreadable_log_is_run_again_exactly_once() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(
+        &f,
+        two_reds(&tip, None),
+        &sink,
+        &clock,
+        cfg_for(&f, &lander),
+    );
+    assert!(q.process(&["a".to_owned()]));
+    assert_eq!(forge.with(|s| s.dispatches.len()), 2, "run again once");
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
+    assert!(
+        sink.joined().contains("log not readable"),
+        "{}",
+        sink.joined()
+    );
+}
+
+/// The one repeat of a tree is used up for the queue run that follows: the mark is in the forge.
+#[test]
+fn a_restarted_queue_does_not_repeat_the_red_of_a_tree_again() {
+    for log in [None, Some(TRANSIENT_LOG)] {
+        let f = Fixture::new();
+        let tip = f.add_queue("a", "a.txt", 1);
+        let lander = f.lander("ok");
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let (mut q, _) = queue_run(&f, two_reds(&tip, log), &sink, &clock, cfg_for(&f, &lander));
+        assert!(q.process(&["a".to_owned()]));
+        let tree = git_in(&f.work, &["rev-parse", &format!("{tip}^{{tree}}")]);
+        let mark = format!("refs/queue-retried/{tree}");
+        assert!(f.origin_ref(&mark).is_some(), "{:?}", f.origin_refs());
+
+        // The same tree again, in a run which remembers nothing.
+        git_in(
+            &f.work,
+            &["push", "-q", "origin", &format!("{tip}:refs/heads/queue/a")],
+        );
+        let sink = TestSink::default();
+        let (mut q, forge) =
+            queue_run(&f, two_reds(&tip, log), &sink, &clock, cfg_for(&f, &lander));
+        assert!(q.process(&["a".to_owned()]));
+        assert_eq!(forge.with(|s| s.dispatches.len()), 1, "not run again");
+        assert!(!sink.joined().contains("forge connection reset"));
+    }
+}
+
+/// A red that names a failing check is a verdict, whatever else its log or another job's missing log says.
+#[test]
+fn a_red_that_names_a_failing_check_is_not_run_again() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let named = format!("ccid: check rust failed: cargo test: exit status: 101\n{TRANSIENT_LOG}\n");
+    let mut script = two_reds(&tip, Some(&named));
+    script.jobs.insert(
+        7,
+        vec![
+            job_json(72, 7, "lost", "failure"),
+            job_json(71, 7, "build", "failure"),
+        ],
+    );
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    assert!(q.process(&["a".to_owned()]));
+    assert_eq!(forge.with(|s| s.dispatches.len()), 1, "not run again");
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
+    assert!(f.origin_refs().iter().all(|r| !r.contains("queue-retried")));
+}
+
 #[test]
 fn did_not_run_rerun_once_then_green() {
     let f = Fixture::new();

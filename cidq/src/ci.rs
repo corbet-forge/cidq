@@ -7,8 +7,10 @@
 //! * [`verdict`] (the poll's) looks at EVERY run of each wanted workflow; [`land`]'s `crate::verdict::green` is a
 //!   different decision and is not touched.
 //! * A job is alive only in `running` or `waiting`.
-//! * An unreadable job log counts as RAN in [`failed_job`] (never misclassified as did-not-run) and as a dropped
-//!   connection in [`red_transient`]; in [`fault_jobs`] it is a verdict, not a fault.
+//! * An unreadable job log counts as RAN in [`failed_job`] (never misclassified as did-not-run) and as a verdict
+//!   in [`fault_jobs`]. In [`red_transient`] it says nothing about the commit ([`RedLogs::Unreadable`]): a job
+//!   whose runner was lost leaves no log, so such a red gets the one repeat of its tree.
+//! * A red that names a failing check is never repeated: see [`transient_log`].
 //! * [`stalled_red`] needs two consecutive polls in [`wait_ci`] before it declares failure.
 //! * A job that did not run is re-run once ([`FAULT_RERUNS`]) by [`settle_faults`]; a second did-not-run or a
 //!   refused re-run leaves the refs queued as a runner fault, never bisected, never rejected.
@@ -213,10 +215,23 @@ fn transient_regex() -> &'static Regex {
     })
 }
 
-/// Whether one job log shows a dropped forge connection while fetching its inputs: the shell's `grep -E` pattern
-/// [`red_transient`] matches. An unreadable log is handled by [`red_transient`] itself, not here.
+/// The line `ccid` itself says for a red check, after the forge's timestamp.
+fn red_check_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?m)^(\d{4}-\d{2}-\d{2}T[0-9:.]+Z )?(ccid: check [^ \n]+ failed: |ccid job-run: the job's command passed; the [a-z-]+ check failed )",
+        )
+        .expect("the red check pattern is a literal")
+    })
+}
+
+/// Whether one job log shows a dropped forge connection and no red check: the shell's two `grep -E` patterns in
+/// `red_transient`. A check `ccid` names as red is a verdict, whatever else the log says: a red `fmt` is followed
+/// by `clippy`, where a connection may still drop. The line does not say why the check was red, so a connection
+/// that drops inside a check is a verdict too. An unreadable log is handled by [`red_transient`] itself, not here.
 pub fn transient_log(log: &str) -> bool {
-    transient_regex().is_match(log)
+    transient_regex().is_match(log) && !red_check_regex().is_match(log)
 }
 
 /// Whether a job log is the whole story of a job that never ran a step: after stripping each line's leading
@@ -422,17 +437,30 @@ pub fn red_jobs(
     out.join(" ")
 }
 
-/// Whether EVERY failed job of the gating runs on this commit died on a dropped forge connection: each failure or
-/// error job other than `ci-verdict` either has no readable log (a dropped connection) or a log matching
-/// [`transient_log`]. At least one such job must exist. Runs that are success or skipped are not looked at.
+/// What the logs of a red batch's failed jobs say about the red.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedLogs {
+    /// Every failed job died on a dropped forge connection: nothing of the commit was judged.
+    Dropped,
+    /// A failed job's log could not be read, twice, and no other log shows a failure of its own: nothing read
+    /// says that the commit was judged.
+    Unreadable,
+    /// A verdict: a log shows a failure that is no dropped connection, or there is no failed job at all.
+    Judged,
+}
+
+/// Reads the log of every failed job of the gating runs on this commit: each failure or error job other than
+/// `ci-verdict`. [`RedLogs::Dropped`] needs at least one such job and a log matching [`transient_log`] for each.
+/// A log that cannot be read is read once more. Runs that are success or skipped are not looked at.
 pub fn red_transient(
     runs: &[Run],
     jobs_of: &dyn Fn(u64) -> Option<Vec<Job>>,
     log_of: &dyn Fn(u64) -> Option<String>,
     batch_ref: &str,
     workflows: &[String],
-) -> bool {
+) -> RedLogs {
     let mut n = 0usize;
+    let mut unreadable = false;
     for run in runs_of(runs, batch_ref, workflows) {
         if matches!(run.status.as_str(), "success" | "skipped") {
             continue;
@@ -444,14 +472,20 @@ pub fn red_transient(
         };
         for job in jobs.iter().filter(|j| is_verdict_job(j)) {
             n += 1;
-            match log_of(job.id) {
-                None => {}
-                Some(log) if !transient_log(&log) => return false,
+            match log_of(job.id).or_else(|| log_of(job.id)) {
+                None => unreadable = true,
+                Some(log) if !transient_log(&log) => return RedLogs::Judged,
                 Some(_) => {}
             }
         }
     }
-    n > 0
+    if unreadable {
+        RedLogs::Unreadable
+    } else if n > 0 {
+        RedLogs::Dropped
+    } else {
+        RedLogs::Judged
+    }
 }
 
 /// Whether a queued ref's own commit is already known red: among the runs on that commit, per gating workflow the
@@ -838,9 +872,9 @@ pub fn red_transient_api(
     sha: &str,
     batch_ref: &str,
     workflows: &[String],
-) -> bool {
+) -> RedLogs {
     let Some(runs) = runs_on(api, repo, sha) else {
-        return false;
+        return RedLogs::Judged;
     };
     let scoped: Vec<Run> = runs_of(&runs, batch_ref, workflows)
         .into_iter()

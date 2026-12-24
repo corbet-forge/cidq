@@ -17,8 +17,8 @@ use cidf::testing::FakeForgejo;
 use cidf::{connect, Api, Forge, Kind, RepoId, Token};
 use cidq::ci::{
     cancel_orphans, cancel_runs, did_not_run_log, failed_job, fault_jobs, own_red, own_red_api,
-    red_jobs, red_transient, settle_faults, stalled_red, verdict, wait_ci, CiConfig, Clock,
-    SettleOutcome, SystemClock, WaitOutcome,
+    red_jobs, red_transient, settle_faults, stalled_red, transient_log, verdict, wait_ci, CiConfig,
+    Clock, RedLogs, SettleOutcome, SystemClock, WaitOutcome,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -748,7 +748,7 @@ fn case_6_red_transient_unreadable_real_and_curl18_logs() {
             job_json(3, "ci-verdict", "failure"),
         ],
     );
-    // Job 2 has no log: unreadable counts as a dropped connection.
+    // Job 2 has no log: nothing says the forge or the runner failed, so the red stands.
     let forge = Scripted::new(script);
     let api = forge.api();
     let runs = cidq::ci::runs_on(&*api, &repo(), SHA).unwrap();
@@ -759,22 +759,16 @@ fn case_6_red_transient_unreadable_real_and_curl18_logs() {
             .flatten()
             .map(|b| String::from_utf8_lossy(&b).into_owned())
     };
-    assert!(red_transient(
-        &runs,
-        &jobs_of,
-        &log_of,
-        "",
-        &["ci.yml".to_owned()]
-    ));
+    assert_eq!(
+        red_transient(&runs, &jobs_of, &log_of, "", &["ci.yml".to_owned()]),
+        RedLogs::Unreadable
+    );
 
     forge.with(|s| s.logs.insert(2, "error: attribute missing".to_owned()));
-    assert!(!red_transient(
-        &runs,
-        &jobs_of,
-        &log_of,
-        "",
-        &["ci.yml".to_owned()]
-    ));
+    assert_eq!(
+        red_transient(&runs, &jobs_of, &log_of, "", &["ci.yml".to_owned()]),
+        RedLogs::Judged
+    );
 
     forge.with(|s| {
         s.logs.insert(
@@ -783,28 +777,45 @@ fn case_6_red_transient_unreadable_real_and_curl18_logs() {
                 .to_owned(),
         )
     });
-    assert!(red_transient(
-        &runs,
-        &jobs_of,
-        &log_of,
-        "",
-        &["ci.yml".to_owned()]
-    ));
+    assert_eq!(
+        red_transient(&runs, &jobs_of, &log_of, "", &["ci.yml".to_owned()]),
+        RedLogs::Dropped
+    );
 
     forge.with(|s| {
         s.jobs.insert(7, vec![job_json(3, "ci-verdict", "failure")]);
     });
-    assert!(!red_transient(
-        &runs,
-        &jobs_of,
-        &log_of,
-        "",
-        &["ci.yml".to_owned()]
-    ));
+    assert_eq!(
+        red_transient(&runs, &jobs_of, &log_of, "", &["ci.yml".to_owned()]),
+        RedLogs::Judged
+    );
+}
+
+/// A check `ccid` names as red beats a dropped connection in the same log, in either order; the words quoted inside
+/// a line are no verdict.
+#[test]
+fn a_named_red_check_beats_a_dropped_connection_in_the_same_log() {
+    const DROP: &str =
+        "2026-12-23T01:02:03.4Z error: RPC failed; curl 56 Recv failure: Connection reset by peer";
+    for verdict in [
+        "ccid: check rust failed: cargo fmt: the command cargo failed: exit status: 1; then cargo clippy: the command cargo failed: exit status: 101",
+        "ccid job-run: the job's command passed; the portable-paths check failed in enforce mode",
+    ] {
+        let line = format!("2026-12-23T01:02:04.0Z {verdict}");
+        assert!(!transient_log(&format!("{line}\n{DROP}\n")), "{verdict}");
+        assert!(!transient_log(&format!("{DROP}\r\n{line}\r\n")), "{verdict}");
+        assert!(!transient_log(&format!("{DROP}\n{verdict}")), "{verdict}");
+    }
+    assert!(transient_log(&format!(
+        "{DROP}\n2026-12-23T01:02:05.0Z test output: \"ccid: check rust failed: \" was expected\n"
+    )));
+    assert!(transient_log(&format!(
+        "{DROP}\nccid: check\nfailed: nothing is named\n"
+    )));
 }
 
 #[test]
-fn case_7_the_stalled_run_is_transient_and_red_jobs_names_the_job() {
+fn case_7_the_stalled_run_without_a_log_is_red_and_red_jobs_names_the_job() {
     let mut script = Script::default();
     script.runs =
         vec![json!({"id": 7, "workflow_id": "ci.yml", "status": "blocked", "commit_sha": SHA})];
@@ -825,13 +836,10 @@ fn case_7_the_stalled_run_is_transient_and_red_jobs_names_the_job() {
             .flatten()
             .map(|b| String::from_utf8_lossy(&b).into_owned())
     };
-    assert!(red_transient(
-        &runs,
-        &jobs_of,
-        &log_of,
-        "",
-        &["ci.yml".to_owned()]
-    ));
+    assert_eq!(
+        red_transient(&runs, &jobs_of, &log_of, "", &["ci.yml".to_owned()]),
+        RedLogs::Unreadable
+    );
     assert_eq!(
         red_jobs(&runs, &jobs_of, "", &["ci.yml".to_owned()]),
         "ci:dns-vm"

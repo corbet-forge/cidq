@@ -26,6 +26,10 @@ use std::time::Duration;
 /// How often a workflow dispatch is tried when the forge drops it, and the pause between tries.
 const DISPATCH_TRIES: u32 = 3;
 const DISPATCH_PAUSE: Duration = Duration::from_secs(5);
+/// Where it is marked that the red of a tree was run again: `<RETRIED_REFS>/<tree>`, pointing at the red batch.
+const RETRIED_REFS: &str = "refs/queue-retried";
+/// Said with a red when a failed job's log could not be read.
+const LOG_NOT_READABLE: &str = "log not readable";
 
 /// Whether the forge gave no answer to hold against the request: the connection broke, or the
 /// forge failed on its side.
@@ -755,18 +759,21 @@ impl<'a> QueueRun<'a> {
         if self.batch.drop_if_main_holds(&sha, &kept) {
             return true;
         }
-        if !self.state.retried.contains(&tree)
-            && ci::red_transient_api(
-                &*self.api,
-                &self.repo,
-                &sha,
-                &batch_ref,
-                &self.cfg.ci_list(),
-            )
-        {
-            self.state.retried.insert(tree.clone());
+        let logs = ci::red_transient_api(
+            &*self.api,
+            &self.repo,
+            &sha,
+            &batch_ref,
+            &self.cfg.ci_list(),
+        );
+        // Once per tree, also over a restart of the queue: never a red a log calls a verdict.
+        if logs != ci::RedLogs::Judged && !self.retried_before(&tree) {
+            self.mark_retried(&tree, &sha);
             self.say_notice(&cidn::Notice::TransientRed { sha: sha.clone() });
             return self.process(&kept);
+        }
+        if logs == ci::RedLogs::Unreadable {
+            self.state.last_red = format!("{LOG_NOT_READABLE}; {}", self.state.last_red);
         }
         let (_, main_tip) = self.git.capture(&["rev-parse", "origin/main"]);
         let main_tip = main_tip.trim().to_owned();
@@ -780,12 +787,12 @@ impl<'a> QueueRun<'a> {
         }
         if kept.len() == 1 {
             let _ = last_red_saved;
-            self.batch.reject(
-                &kept[0],
-                &cidn::Reason::Red {
-                    workflows: self.cfg.ci_workflows.clone(),
-                },
-            );
+            let mut workflows = self.cfg.ci_workflows.clone();
+            if logs == ci::RedLogs::Unreadable {
+                workflows = format!("{workflows}; {LOG_NOT_READABLE}");
+            }
+            self.batch
+                .reject(&kept[0], &cidn::Reason::Red { workflows });
             return true;
         }
         self.say_notice(&cidn::Notice::Bisecting { count: kept.len() });
@@ -795,6 +802,26 @@ impl<'a> QueueRun<'a> {
         let a = self.process(first);
         let b = self.process(second);
         a && b
+    }
+
+    /// Whether the red of this tree was run again before, by this run or an earlier one. A forge that does not
+    /// answer leaves this run's own memory.
+    fn retried_before(&self, tree: &str) -> bool {
+        if self.state.retried.contains(tree) {
+            return true;
+        }
+        let spec = format!("{RETRIED_REFS}/{tree}");
+        let (code, out) = self.gitq_capture(&["ls-remote", "origin", &spec]);
+        code == 0 && !out.trim().is_empty()
+    }
+
+    /// Written before the batch runs again, so that a queue stopped in between does not repeat it twice.
+    fn mark_retried(&mut self, tree: &str, sha: &str) {
+        self.state.retried.insert(tree.to_owned());
+        let spec = format!("+{sha}:{RETRIED_REFS}/{tree}");
+        if self.gitq_quiet(&["push", "-q", "origin", &spec]) != 0 {
+            eprintln!("{RUN_PREFIX}: cannot mark the tree {tree} as run again");
+        }
     }
 
     fn verdict_ref(&self, tree: &str) -> Option<String> {
