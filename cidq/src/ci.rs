@@ -80,6 +80,9 @@ impl Clock for SystemClock {
 /// interval. `ci_wait` and `poll` are the shell's `QUEUE_CI_WAIT` (3600) and `QUEUE_POLL` (15).
 #[derive(Debug, Clone)]
 pub struct CiConfig {
+    /// Set while the batch holds ONE ref: its red is final (no bisect follows) and the rejection must name every
+    /// reason, so [`wait_ci`] cancels no run and answers red only when every gating run has ended.
+    pub wait_all: bool,
     pub workflows: Vec<String>,
     pub ci_wait: Duration,
     pub poll: Duration,
@@ -93,6 +96,7 @@ impl CiConfig {
         Self {
             workflows: workflows.to_vec(),
             token: None,
+            wait_all: false,
             ci_wait: Duration::from_secs(3600),
             poll: Duration::from_secs(15),
         }
@@ -437,6 +441,104 @@ pub fn red_jobs(
     out.join(" ")
 }
 
+/// Whether every workflow of `workflows` has a run among `runs` and none of them can still change: it ended, or
+/// it is stuck (a failed or cancelled job, and no job runs or waits). Jobs that cannot be read are not ended.
+pub fn all_ended(
+    runs: &[Run],
+    jobs_of: &dyn Fn(u64) -> Option<Vec<Job>>,
+    workflows: &[String],
+) -> bool {
+    workflows
+        .iter()
+        .all(|w| runs.iter().any(|r| r.workflow == *w))
+        && runs
+            .iter()
+            .filter(|r| workflows.contains(&r.workflow) && !is_finished(&r.status))
+            .all(|r| {
+                jobs_of(r.id).is_some_and(|jobs| {
+                    jobs.iter().any(|j| is_red_status(&j.status))
+                        && !jobs.iter().any(|j| is_alive(&j.status))
+                })
+            })
+}
+
+/// The units the srv gate refused, read from the logs of the failed jobs: the lines `  <CLASS>  <unit>: <why>`
+/// under `<gate>: REFUSED: this switch ...`, each unit once, in the order found. A log that cannot be read gives
+/// none and loses no unit found in another.
+pub fn refused_units(
+    runs: &[Run],
+    jobs_of: &dyn Fn(u64) -> Option<Vec<Job>>,
+    log_of: &dyn Fn(u64) -> Option<String>,
+    batch_ref: &str,
+    workflows: &[String],
+) -> Vec<String> {
+    let mut units: Vec<String> = Vec::new();
+    for run in runs_of(runs, batch_ref, workflows) {
+        if matches!(run.status.as_str(), "success" | "skipped") {
+            continue;
+        }
+        let Some(jobs) = jobs_of(run.id) else {
+            continue;
+        };
+        for job in jobs.iter().filter(|j| is_verdict_job(j)) {
+            let Some(log) = log_of(job.id) else {
+                continue;
+            };
+            for unit in units_of_log(&log) {
+                if !units.contains(&unit) {
+                    units.push(unit);
+                }
+            }
+        }
+    }
+    units
+}
+
+fn units_of_log(log: &str) -> Vec<String> {
+    static UNIT: OnceLock<Regex> = OnceLock::new();
+    let unit = UNIT.get_or_init(|| {
+        Regex::new(r"^  [A-Z][A-Z-]* +([^ ]+): ").expect("the unit pattern is a literal")
+    });
+    let mut units = Vec::new();
+    let mut refused = false;
+    for line in log.lines() {
+        let line = strip_timestamp(line).unwrap_or(line);
+        if line.contains(": REFUSED: this switch ") {
+            refused = true;
+            continue;
+        }
+        refused = refused && line.starts_with("  ");
+        if let Some(found) = unit.captures(line).filter(|_| refused) {
+            units.push(found[1].to_owned());
+        }
+    }
+    units
+}
+
+/// Why the batch is red, what a commit must change first: the refused units, then every failed job; 400
+/// characters at most.
+pub fn reasons(
+    runs: &[Run],
+    jobs_of: &dyn Fn(u64) -> Option<Vec<Job>>,
+    log_of: &dyn Fn(u64) -> Option<String>,
+    batch_ref: &str,
+    workflows: &[String],
+) -> String {
+    let units = refused_units(runs, jobs_of, log_of, batch_ref, workflows);
+    let jobs = red_jobs(runs, jobs_of, batch_ref, workflows);
+    let jobs = if jobs.is_empty() {
+        "no job named"
+    } else {
+        &jobs
+    };
+    let out = if units.is_empty() {
+        jobs.to_owned()
+    } else {
+        format!("srv gate refuses {}; red jobs: {jobs}", units.join(" "))
+    };
+    out.chars().take(400).collect()
+}
+
 /// What the logs of a red batch's failed jobs say about the red.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedLogs {
@@ -664,6 +766,9 @@ pub fn wait_ci(
 ) -> WaitOutcome {
     let start = clock.now();
     let mut stalled = 0u32;
+    // Both for `wait_all` only: a red was seen, and on how many polls in a row every run had ended.
+    let mut red = false;
+    let mut ended = 0u32;
     while start.elapsed_via(clock) < cfg.ci_wait {
         let runs = runs_on(api, repo, sha).unwrap_or_default();
         let scoped: Vec<Run> = runs_of(&runs, batch_ref, &cfg.workflows)
@@ -673,7 +778,8 @@ pub fn wait_ci(
         let st = verdict(&scoped, &cfg.workflows);
         match st {
             CiVerdict::Success => return WaitOutcome::Green,
-            CiVerdict::Failure => return WaitOutcome::Red,
+            CiVerdict::Failure if !cfg.wait_all => return WaitOutcome::Red,
+            CiVerdict::Failure => red = true,
             CiVerdict::None | CiVerdict::Running => {}
         }
         let jobs_of = |run_id: u64| api.run_jobs(repo, run_id).ok().flatten();
@@ -683,6 +789,21 @@ pub fn wait_ci(
                 .flatten()
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
         };
+        if cfg.wait_all {
+            red = red || failed_job(&scoped, &jobs_of, &log_of, batch_ref, &cfg.workflows);
+            if all_ended(&scoped, &jobs_of, &cfg.workflows) {
+                ended += 1;
+            } else {
+                ended = 0;
+            }
+            // A run that ended without a verdict (`skipped`) is no red; a stuck run is one, also when its failed
+            // job never ran ([`settle_faults`] then re-runs it).
+            if ended >= 2 && (red || stalled_red(&scoped, &jobs_of, batch_ref, &cfg.workflows)) {
+                return WaitOutcome::Red;
+            }
+            clock.sleep(cfg.poll);
+            continue;
+        }
         if st == CiVerdict::Running
             && failed_job(&scoped, &jobs_of, &log_of, batch_ref, &cfg.workflows)
         {
@@ -707,7 +828,11 @@ pub fn wait_ci(
         }
         clock.sleep(cfg.poll);
     }
-    WaitOutcome::Timeout
+    if red {
+        WaitOutcome::Red
+    } else {
+        WaitOutcome::Timeout
+    }
 }
 
 trait ElapsedVia {
@@ -890,23 +1015,27 @@ pub fn red_transient_api(
     red_transient(&scoped, &jobs_of, &log_of, batch_ref, workflows)
 }
 
-/// The red jobs of the gating runs on `sha`, by [`red_jobs`]'s rules, read from the forge now.
-pub fn red_jobs_api(
+/// [`reasons`] for the gating runs on `sha`, read from the forge now.
+pub fn reasons_api(
     api: &dyn Api,
     repo: &RepoId,
     sha: &str,
     batch_ref: &str,
     workflows: &[String],
 ) -> String {
-    let Some(runs) = runs_on(api, repo, sha) else {
-        return String::new();
-    };
+    let runs = runs_on(api, repo, sha).unwrap_or_default();
     let scoped: Vec<Run> = runs_of(&runs, batch_ref, workflows)
         .into_iter()
         .cloned()
         .collect();
     let jobs_of = |run_id: u64| api.run_jobs(repo, run_id).ok().flatten();
-    red_jobs(&scoped, &jobs_of, batch_ref, workflows)
+    let log_of = |job_id: u64| {
+        api.job_log(repo, job_id)
+            .ok()
+            .flatten()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    reasons(&scoped, &jobs_of, &log_of, batch_ref, workflows)
 }
 
 #[cfg(test)]

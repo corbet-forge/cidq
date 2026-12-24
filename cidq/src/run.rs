@@ -165,6 +165,7 @@ impl Config {
             ci_wait: Duration::from_secs(self.ci_wait),
             poll: Duration::from_secs(self.poll),
             token: Some(Token::new(self.token.clone())),
+            wait_all: false,
         }
     }
 }
@@ -637,7 +638,6 @@ impl<'a> QueueRun<'a> {
 
         let mut outcome = WaitOutcome::Red;
         let mut runner_fault = false;
-        let mut last_red_saved = String::new();
         if let Some(v) = &vref {
             if self.verdict_of(v, "") == CiVerdict::Success {
                 self.say_notice(&cidn::Notice::TreeAlreadyGreen {
@@ -665,7 +665,8 @@ impl<'a> QueueRun<'a> {
                     return false;
                 }
             }
-            let ci_cfg = self.cfg.ci_config();
+            let mut ci_cfg = self.cfg.ci_config();
+            ci_cfg.wait_all = kept.len() == 1;
             let sink: &dyn cidn::Sink = self.sink;
             let mut say = |n: cidn::Notice| {
                 let _ = cidn::announce(sink, &n, None);
@@ -696,15 +697,21 @@ impl<'a> QueueRun<'a> {
                 }
             }
             if outcome != WaitOutcome::Green && !runner_fault {
-                // `LAST_RED=$(red_jobs ...)`: assigned even when it names nothing (empty), as the shell does.
-                last_red_saved = ci::red_jobs_api(
+                self.state.last_red = ci::reasons_api(
                     &*self.api,
                     &self.repo,
                     &sha,
                     &batch_ref,
                     &self.cfg.ci_list(),
                 );
-                self.state.last_red = last_red_saved.clone();
+            }
+            // Red and judged, after the reasons were read: a run that outlasted the wait is cancelled, nobody
+            // else does it. Never earlier: `settle_faults` reads a cancelled run without a failed job as a
+            // verdict, and the text would name the jobs the queue cancelled itself.
+            if outcome == WaitOutcome::Red && !runner_fault {
+                for notice in ci::cancel_runs(&*self.api, &self.repo, &sha, &batch_ref) {
+                    self.say_notice(&notice);
+                }
             }
             if outcome == WaitOutcome::Green {
                 let spec = format!("{sha}:refs/verdicts/{tree}");
@@ -786,11 +793,7 @@ impl<'a> QueueRun<'a> {
             return false;
         }
         if kept.len() == 1 {
-            let _ = last_red_saved;
-            let mut workflows = self.cfg.ci_workflows.clone();
-            if logs == ci::RedLogs::Unreadable {
-                workflows = format!("{workflows}; {LOG_NOT_READABLE}");
-            }
+            let workflows = self.state.last_red.clone();
             self.batch
                 .reject(&kept[0], &cidn::Reason::Red { workflows });
             return true;

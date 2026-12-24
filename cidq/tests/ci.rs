@@ -127,6 +127,7 @@ fn config(workflows: &[&str], wait_secs: u64, poll_secs: u64) -> CiConfig {
         workflows: workflows.iter().map(|s| s.to_string()).collect(),
         ci_wait: Duration::from_secs(wait_secs),
         poll: Duration::from_secs(poll_secs),
+        wait_all: false,
     }
 }
 
@@ -1744,4 +1745,92 @@ fn verdict_failure_error_and_cancelled_words_are_failure() {
             "{word}"
         );
     }
+}
+
+// -----------------------------------------------------------------------------------------------
+// A batch of one ref waits for every run, and a rejection names every reason
+// -----------------------------------------------------------------------------------------------
+
+/// A switch gate's refusal as its job log says it, after the forge's timestamps.
+const REFUSED_LOG: &str =
+    "2026-12-22T05:05:00.1Z srv-gate: REFUSED: this switch would stop units nobody declared\n\
+2026-12-22T05:05:00.2Z   STOP-START  app-one.service: changed\n\
+2026-12-22T05:05:00.3Z   RESTART  app-two.service: changed\n\
+2026-12-22T05:05:00.4Z done\n\
+2026-12-22T05:05:00.5Z   RESTART  not-listed.service: the refusal is over\n";
+
+fn two_runs(second: &str) -> Vec<Value> {
+    vec![
+        json!({"id": 61, "workflow_id": "fleet.yml", "status": "failure", "commit_sha": SHA}),
+        json!({"id": 62, "workflow_id": "gate.yml", "status": second, "commit_sha": SHA}),
+    ]
+}
+
+fn wait_one(script: Script) -> (WaitOutcome, Vec<u64>) {
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let mut cfg = config(&["fleet.yml", "gate.yml"], 4, 1);
+    cfg.wait_all = true;
+    let clock = FakeClock::new();
+    let mut said = new_said();
+    let outcome = wait_ci(&*api, &repo(), SHA, "", &cfg, &clock, &mut said.sink());
+    (outcome, forge.with(|s| s.cancelled.clone()))
+}
+
+#[test]
+fn a_batch_of_one_is_red_only_when_no_run_goes_and_cancels_none() {
+    // A run which still goes when the wait is over: red all the same, and nothing cancelled here.
+    let mut script = Script::default();
+    script.runs = two_runs("running");
+    script
+        .jobs
+        .insert(62, vec![job_json(621, "gate", "running")]);
+    assert_eq!(wait_one(script), (WaitOutcome::Red, Vec::new()));
+    // A run stuck behind a failed job has ended.
+    let mut script = Script::default();
+    script.runs = two_runs("blocked");
+    script.jobs.insert(
+        62,
+        vec![
+            job_json(621, "gate", "failure"),
+            job_json(622, "ci-verdict", "blocked"),
+        ],
+    );
+    assert_eq!(wait_one(script).0, WaitOutcome::Red);
+    // Nothing red and a run still going stays a timeout.
+    let mut script = Script::default();
+    script.runs = vec![two_runs("running").remove(1)];
+    script
+        .jobs
+        .insert(62, vec![job_json(621, "gate", "running")]);
+    assert_eq!(wait_one(script).0, WaitOutcome::Timeout);
+}
+
+#[test]
+fn reasons_name_the_refused_units_first_and_an_unreadable_log_loses_none() {
+    let mut script = Script::default();
+    script.runs = two_runs("failure");
+    script
+        .jobs
+        .insert(61, vec![job_json(611, "fleet", "failure")]);
+    script.jobs.insert(
+        62,
+        vec![
+            job_json(621, "srv-gate", "failure"),
+            job_json(622, "lost", "failure"),
+        ],
+    );
+    let api = Scripted::new(script).api();
+    let runs = cidq::ci::runs_on(&*api, &repo(), SHA).unwrap();
+    let jobs_of = |run: u64| api.run_jobs(&repo(), run).ok().flatten();
+    let log_of = |job: u64| (job == 621).then(|| REFUSED_LOG.replace('\n', "\r\n"));
+    let workflows = ["fleet.yml".to_owned(), "gate.yml".to_owned()];
+    assert_eq!(
+        cidq::ci::reasons(&runs, &jobs_of, &log_of, "", &workflows),
+        "srv gate refuses app-one.service app-two.service; red jobs: fleet:fleet gate:srv-gate gate:lost"
+    );
+    assert_eq!(
+        cidq::ci::reasons(&[], &jobs_of, &log_of, "", &workflows),
+        "no job named"
+    );
 }

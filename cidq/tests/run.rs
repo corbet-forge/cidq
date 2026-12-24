@@ -1720,3 +1720,44 @@ fn the_reason_of_an_entry_which_is_gone_is_deleted() {
         .iter()
         .all(|r| !r.contains(&format!("queue-reasons/{rejected}"))));
 }
+
+/// A batch of one is judged for good: the rejection waits for every gating run, names what the srv gate refused
+/// and then every red job, and a run which outlasted the wait is cancelled after that.
+#[test]
+fn a_rejected_single_ref_is_told_every_reason() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let mut script = Script::default();
+    script.runs = vec![
+        run_json(7, "fleet.yml", "failure", &bref(1), &tip),
+        run_json(8, "gate.yml", "running", &bref(1), &tip),
+    ];
+    script
+        .jobs
+        .insert(7, vec![job_json(71, 7, "fleet", "failure")]);
+    script.logs.insert(71, "error: boom\n".to_owned());
+    script.jobs.insert(
+        8,
+        vec![
+            job_json(81, 8, "srv-gate", "failure"),
+            job_json(82, 8, "verify", "running"),
+        ],
+    );
+    script.logs.insert(
+        81,
+        "srv-gate: REFUSED: this switch would stop a unit\n  STOP-START  app.service: changed\n"
+            .to_owned(),
+    );
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &lander);
+    cfg.ci_workflows = "fleet.yml gate.yml".to_owned();
+    let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg);
+    assert!(q.process(&["a".to_owned()]));
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
+    let said = sink.joined();
+    let why = "srv gate refuses app.service; red jobs: fleet:fleet gate:srv-gate";
+    assert!(said.contains(why), "{said}");
+    assert!(said.contains("cancelled run 8"), "{said}");
+}
