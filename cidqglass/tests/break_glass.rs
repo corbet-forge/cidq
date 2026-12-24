@@ -629,12 +629,12 @@ fn marker_pid(record: &Path) -> u32 {
 fn term_wrapper_closes_at_once_and_leaves_the_child_running() {
     let fx = Fixture::new();
     let forge = fx.start(&protection_script(json!(["ann"])));
-    // sleeper that records its own pid beside the marker
+    // sleeper that records its own pid, then the marker: whoever has seen the marker can read the pid
     let pidfile = fx.root.join("child.pid");
     let script = format!(
-        "printf '%s %s' \"$QUEUE_BREAK_GLASS\" \"${{QUEUE_TOKEN:-<unset>}}\" > {}; echo $$ > {}; exec sleep 60",
-        fx.root.join("seen.txt").display(),
-        pidfile.display()
+        "echo $$ > {}; printf '%s %s' \"$QUEUE_BREAK_GLASS\" \"${{QUEUE_TOKEN:-<unset>}}\" > {}; exec sleep 60",
+        pidfile.display(),
+        fx.root.join("seen.txt").display()
     );
     let mut child = base_command(&fx, &forge.url())
         .args(["--repo", "O/N", "--user", "bob", "--", "sh", "-c", &script])
@@ -678,9 +678,9 @@ fn hup_wrapper_closes_at_once_and_leaves_the_child_running() {
     let forge = fx.start(&protection_script(json!(["ann"])));
     let pidfile = fx.root.join("child.pid");
     let script = format!(
-        "printf '%s' \"$QUEUE_BREAK_GLASS\" > {}; echo $$ > {}; exec sleep 60",
-        fx.root.join("seen.txt").display(),
-        pidfile.display()
+        "echo $$ > {}; printf '%s' \"$QUEUE_BREAK_GLASS\" > {}; exec sleep 60",
+        pidfile.display(),
+        fx.root.join("seen.txt").display()
     );
     let mut child = base_command(&fx, &forge.url())
         .args(["--repo", "O/N", "--user", "bob", "--", "sh", "-c", &script])
@@ -790,9 +790,9 @@ fn child_term_closes_at_once_with_143() {
     let record = fx.root.join("seen.txt");
     let pidfile = fx.root.join("child.pid");
     let script = format!(
-        "printf '%s' \"$QUEUE_BREAK_GLASS\" > {}; echo $$ > {}; exec sleep 60",
-        record.display(),
-        pidfile.display()
+        "echo $$ > {}; printf '%s' \"$QUEUE_BREAK_GLASS\" > {}; exec sleep 60",
+        pidfile.display(),
+        record.display()
     );
     let mut child = base_command(&fx, &forge.url())
         .args(["--repo", "O/N", "--user", "bob", "--", "sh", "-c", &script])
