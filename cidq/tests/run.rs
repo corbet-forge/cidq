@@ -1660,6 +1660,31 @@ fn main_red_keeps_the_ref_queued() {
     assert_eq!(disp.last().unwrap().0, "queue.yml");
 }
 
+/// A red which is still unreadable or dropped after its repeat says nothing about the sources, main red or not.
+#[test]
+fn a_red_nobody_could_judge_on_a_red_main_gets_a_follow_up_run() {
+    for log in [None, Some(TRANSIENT_LOG)] {
+        let f = Fixture::new();
+        let tip = f.add_queue("a", "a.txt", 1);
+        let main_tip = git_in(&f.work, &["rev-parse", "origin/main"]);
+        let lander = f.lander("ok");
+        let mut script = two_reds(&tip, log);
+        script
+            .runs
+            .push(run_json(9, "ci.yml", "failure", "main", &main_tip));
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+        assert!(!q.process(&["a".to_owned()]));
+        assert!(f.origin_ref("refs/heads/queue/a").is_some(), "stays queued");
+        let before = forge.with(|s| s.dispatches.len());
+        q.queue_gave_up(&["a".to_owned()]);
+        let dispatches = forge.with(|s| s.dispatches.clone());
+        assert_eq!(dispatches.len(), before + 1, "{}", sink.joined());
+        assert_eq!(dispatches.last().unwrap().0, "queue.yml");
+    }
+}
+
 #[test]
 fn vanished_ref_is_skipped() {
     let f = Fixture::new();

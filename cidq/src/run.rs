@@ -821,6 +821,10 @@ impl<'a> QueueRun<'a> {
                 entries: kept.clone(),
             });
             self.state.main_red = true;
+            // A log which was dropped or cannot be read says nothing about the sources: tried again like a fault.
+            if logs != ci::RedLogs::Judged {
+                self.state.fault = true;
+            }
             return false;
         }
         if kept.len() == 1 {
