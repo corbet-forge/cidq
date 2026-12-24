@@ -8,11 +8,14 @@
 //!    are a success, read from the forge now (runs of other refs on the same commit are not the batch's: a fast-forward
 //!    batch's commit is the worker's and carries the runs of its hold ref); or the same TREE was green before
 //!    (`refs/verdicts/<tree>` names a commit with that tree whose runs are green);
-//! 3. main is an ancestor of the sha (a fast-forward, never a force).
+//! 3. main is an ancestor of the sha (a fast-forward, never a force);
+//! 4. with `QUEUE_LAND_SIGNATURE_RULES` and `QUEUE_LAND_UNSIGNED_PATHS` set, what would be pushed holds main's own rules on
+//!    unsigned commits ([`crate::landcheck`]).
 //!
 //! Exit codes of both: 0 landed (or already landed), 3 main moved (not a fast-forward: the queue rebuilds), 1 refused or
 //! anything else. A failed git command ends the run with git's own exit code.
 use crate::gitproc::{code_of, Git};
+use crate::landcheck;
 use crate::notice;
 use crate::verdict;
 use cidf::http::{Client, Redirects, Settings};
@@ -41,6 +44,8 @@ pub struct LandEnv {
     pub known_hosts: Option<String>,
     /// `QUEUE_GIT_COPY`: the root of a local git copy whose objects the scratch repository borrows.
     pub git_copy: Option<String>,
+    /// `QUEUE_LAND_SIGNATURE_RULES` and `QUEUE_LAND_UNSIGNED_PATHS`: the lander's own rules, both or neither.
+    pub rules: Option<landcheck::Rules>,
 }
 
 /// Why the environment of `land` is refused.
@@ -52,6 +57,8 @@ pub enum EnvError {
     NoWorkflow,
     /// `QUEUE_LAND_UNIT` has no `{sha}`: every commit would start the same unit.
     UnitWithoutSha,
+    /// One of the two rule files is named and the other is not: the look would be half a look.
+    HalfRules,
 }
 
 impl EnvError {
@@ -61,6 +68,7 @@ impl EnvError {
             EnvError::Missing(name) => notice::missing_variable(prefix, name),
             EnvError::NoWorkflow => notice::no_workflow(prefix),
             EnvError::UnitWithoutSha => notice::unit_without_sha(prefix),
+            EnvError::HalfRules => notice::half_rules(prefix),
         }
     }
 }
@@ -87,7 +95,19 @@ impl LandEnv {
         if verdict::workflows(&ci_workflows).is_empty() {
             return Err(EnvError::NoWorkflow);
         }
+        let rules = match (
+            set(get, "QUEUE_LAND_SIGNATURE_RULES"),
+            set(get, "QUEUE_LAND_UNSIGNED_PATHS"),
+        ) {
+            (Some(signatures), Some(unsigned_paths)) => Some(landcheck::Rules {
+                signatures,
+                unsigned_paths,
+            }),
+            (None, None) => None,
+            _ => return Err(EnvError::HalfRules),
+        };
         Ok(Self {
+            rules,
             forge,
             repo,
             read_token,
@@ -354,6 +374,17 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
     if !git.succeeds(&["merge-base", "--is-ancestor", "main", sha]) {
         eprintln!("{}", notice::land_main_moved(sha));
         return Ok(3);
+    }
+    if let Some(rules) = &env.rules {
+        match landcheck::check(&git, &scratch, work, sha, rules) {
+            Ok(count) => println!("{}", notice::land_rules_hold(count)),
+            Err(reasons) => {
+                for why in reasons {
+                    eprintln!("{}", notice::land_rules_refused(&why));
+                }
+                return Ok(1);
+            }
+        }
     }
     if git.run(&[
         "push",

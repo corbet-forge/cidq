@@ -53,6 +53,23 @@ Every other line of both subcommands is listed in [`notice.rs`](cidq/src/notice.
 | `QUEUE_CI_WORKFLOWS` | the workflows that must be green, separated by spaces; unset or empty is `ci.yml`. A value that names no workflow (only spaces) is refused with exit 1: nothing wanted would make every batch green |
 | `QUEUE_KNOWN_HOSTS` | optional: a file with the pinned SSH host key of the forge |
 | `QUEUE_GIT_COPY` | optional: the root of a local git copy (`<owner>/<repo>.git`, lowercase); its objects become the alternate of the scratch repository, so the forge sends only what the copy lacks |
+| `QUEUE_LAND_SIGNATURE_RULES`, `QUEUE_LAND_UNSIGNED_PATHS` | optional, both or neither: the lander's own look at unsigned commits, see below |
+
+### The lander's own look at unsigned commits
+
+The checks of a batch run from the batch's own tree: a queued ref can edit the check that judges it, and green workflows
+say nothing then. With the two variables set, `cidq land` judges `main..<sha>` itself, right before the push, with both
+rule files read from **main**, never from the batch:
+
+1. `verifysig present` (on the lander's `PATH`) with the rules file named by `QUEUE_LAND_SIGNATURE_RULES`;
+2. a commit without a signature, merges included, changes by itself only what `QUEUE_LAND_UNSIGNED_PATHS` allows it:
+   `{"merge": ["path", "folder/"], "trailers": {"Key: value": ["path"]}}`. A merge's own changes are what differs from the
+   automatic merge of its parents, and the paths that merge leaves conflicted.
+
+A refusal is exit `1`, one line per reason, and nothing is pushed; the refs stay queued until the ref that carries the
+commit is deleted. Whatever cannot be read or run refuses. A signature is looked for, not verified: a commit with a made-up
+signature header passes here, and whose a signature is stays with the checks of the batch. A batch which changes one of the
+two files is judged by the files main has, so a new path that unsigned commits write has to be on main first.
 
 ## `cidq land-remote <sha40>`
 

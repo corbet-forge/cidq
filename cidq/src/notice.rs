@@ -54,6 +54,20 @@ pub fn land_main_moved_during_push() -> String {
     format!("{LAND}: main moved during the push")
 }
 
+pub fn half_rules(prefix: &str) -> String {
+    format!(
+        "{prefix}: QUEUE_LAND_SIGNATURE_RULES and QUEUE_LAND_UNSIGNED_PATHS: set both or neither"
+    )
+}
+
+pub fn land_rules_hold(commits: usize) -> String {
+    format!("{LAND}: main's rules on unsigned commits hold for {commits} commit(s)")
+}
+
+pub fn land_rules_refused(why: &str) -> String {
+    format!("{LAND}: REFUSED, nothing pushed: {why}")
+}
+
 pub fn land_push_refused() -> String {
     format!("{LAND}: the push was refused")
 }

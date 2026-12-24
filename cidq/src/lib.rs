@@ -10,6 +10,7 @@ pub mod batch;
 pub mod ci;
 pub mod gitproc;
 pub mod land;
+pub mod landcheck;
 pub mod lock;
 pub mod notice;
 pub mod qbatch;

@@ -1087,3 +1087,247 @@ fn land_remote_needs_the_token_that_reads_main_but_starts_the_unit_first() {
     );
     assert_eq!(unit_calls(&fx).len(), 1);
 }
+
+// ---- the lander's own look at unsigned commits ----
+
+const RULES: [(&str, &str); 2] = [
+    ("QUEUE_LAND_SIGNATURE_RULES", "rules.toml"),
+    ("QUEUE_LAND_UNSIGNED_PATHS", "unsigned.json"),
+];
+const LIST: &str = r#"{"merge":["gen"],"trailers":{"Made-by: queue":["gen","made/"]}}"#;
+
+/// The fixture with both rule files on main, and a `verifysig` of the test's own on the path: it refuses when the rules it
+/// is handed hold the word `refuse`, and writes down how it was called.
+struct Ruled {
+    fx: Fixture,
+    work: PathBuf,
+    path: String,
+    main: String,
+}
+
+impl Ruled {
+    fn new(list: &str) -> Self {
+        let fx = Fixture::new();
+        let work = fx.root.join("work");
+        git_in(&work, &["checkout", "-q", "-B", "main", &fx.c3]);
+        std::fs::write(work.join("rules.toml"), "# main's rules\n").unwrap();
+        std::fs::write(work.join("unsigned.json"), list).unwrap();
+        let main = Self::commit_in(&work, &["rules.toml", "unsigned.json"], "rules");
+        git_in(&work, &["push", "-q", &fx.url(), "main:refs/heads/main"]);
+        let bin = fx.root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let stub = bin.join("verifysig");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\necho \"$1 $2 $4 $6\" > {}\ncat \"$5\" >> {0}\n! grep -q refuse \"$5\"\n",
+                fx.root.join("verifysig.log").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        Self {
+            fx,
+            work,
+            path,
+            main,
+        }
+    }
+
+    fn commit_in(work: &Path, files: &[&str], message: &str) -> String {
+        let mut args = vec!["add", "--"];
+        args.extend(files);
+        git_in(work, &args);
+        git_in(work, &["commit", "-q", "-m", message]);
+        git_in(work, &["rev-parse", "HEAD"])
+    }
+
+    /// A commit on the current head which writes `files`.
+    fn change(&self, files: &[&str], message: &str) -> String {
+        for file in files {
+            let path = self.work.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, message).unwrap();
+        }
+        Self::commit_in(&self.work, files, message)
+    }
+
+    fn start_on_main(&self) {
+        git_in(&self.work, &["checkout", "-q", "--detach", &self.main]);
+    }
+
+    /// The same commit with a signature header of no meaning.
+    fn signed(&self, commit: &str) -> String {
+        let object = git_in(&self.work, &["cat-file", "commit", commit]);
+        let (head, body) = object.split_once("\n\n").unwrap();
+        let file = self.fx.root.join("object");
+        std::fs::write(&file, format!("{head}\ngpgsig x\n\n{body}\n")).unwrap();
+        let id = git_in(
+            &self.work,
+            &["hash-object", "-t", "commit", "-w", file.to_str().unwrap()],
+        );
+        git_in(&self.work, &["checkout", "-q", "--detach", &id]);
+        id
+    }
+
+    /// Land `tip` as a green batch.
+    fn land(&self, tip: &str) -> Outcome {
+        git_in(
+            &self.work,
+            &[
+                "push",
+                "-q",
+                &self.fx.url(),
+                &format!("{tip}:refs/heads/{BATCH}"),
+                "--force",
+            ],
+        );
+        let forge = start(&self.fx, &[(tip, ok_run(tip))]);
+        let mut extra = RULES.to_vec();
+        extra.push(("PATH", &self.path));
+        land(&self.fx, &forge, tip, &extra)
+    }
+
+    fn refused(&self, tip: &str, words: &str) {
+        let out = self.land(tip);
+        assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("REFUSED, nothing pushed"),
+            "{}",
+            out.stderr
+        );
+        assert!(out.stderr.contains(words), "{words}: {}", out.stderr);
+        assert_eq!(self.fx.main_tip(), self.main);
+    }
+
+    fn landed(&self, tip: &str) {
+        let out = self.land(tip);
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+        assert_eq!(self.fx.main_tip(), tip);
+    }
+}
+
+#[test]
+fn an_unsigned_commit_lands_when_nothing_is_asked_of_the_lander() {
+    let ruled = Ruled::new(LIST);
+    ruled.start_on_main();
+    let tip = ruled.change(&["code"], "by hand");
+    git_in(
+        &ruled.work,
+        &[
+            "push",
+            "-q",
+            &ruled.fx.url(),
+            &format!("{tip}:refs/heads/{BATCH}"),
+            "--force",
+        ],
+    );
+    let forge = start(&ruled.fx, &[(&tip, ok_run(&tip))]);
+    assert_eq!(land(&ruled.fx, &forge, &tip, &[]).code, Some(0));
+}
+
+#[test]
+fn verifysig_gets_mains_rules_and_its_refusal_lands_nothing() {
+    let ruled = Ruled::new(LIST);
+    ruled.start_on_main();
+    // the batch edits the rules file: main's is the one handed over
+    std::fs::write(ruled.work.join("rules.toml"), "# the batch's rules\n").unwrap();
+    let edited = Ruled::commit_in(&ruled.work, &["rules.toml"], "edits the check");
+    let tip = ruled.signed(&edited);
+    ruled.landed(&tip);
+    let log = std::fs::read_to_string(ruled.fx.root.join("verifysig.log")).unwrap();
+    assert!(
+        log.contains(&format!("present --repo --rules main..{tip}")),
+        "{log}"
+    );
+    assert!(
+        log.contains("# main's rules") && !log.contains("batch's"),
+        "{log}"
+    );
+
+    let ruled = Ruled::new(LIST);
+    std::fs::write(ruled.work.join("rules.toml"), "refuse\n").unwrap();
+    let main = Ruled::commit_in(&ruled.work, &["rules.toml"], "strict");
+    git_in(
+        &ruled.work,
+        &[
+            "push",
+            "-q",
+            &ruled.fx.url(),
+            &format!("{main}:refs/heads/main"),
+        ],
+    );
+    let tip = ruled.change(&["code"], "anything");
+    let out = ruled.land(&tip);
+    assert_eq!(out.code, Some(1));
+    assert!(
+        out.stderr.contains("verifysig present refused"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(ruled.fx.main_tip(), main);
+}
+
+#[test]
+fn an_unsigned_commit_changes_only_what_mains_list_allows_its_trailer() {
+    let ruled = Ruled::new(LIST);
+    ruled.start_on_main();
+    let hand = ruled.change(&["code"], "by hand");
+    ruled.refused(&hand, "nobody may change unsigned: code");
+    ruled.start_on_main();
+    let wide = ruled.change(&["gen", "code"], "regenerated\n\nMade-by: queue");
+    ruled.refused(&wide, "nobody may change unsigned: code");
+    // the batch edits the list: main's list still judges
+    ruled.start_on_main();
+    std::fs::write(
+        ruled.work.join("unsigned.json"),
+        r#"{"trailers":{"Made-by: queue":["code","unsigned.json"]}}"#,
+    )
+    .unwrap();
+    git_in(&ruled.work, &["add", "unsigned.json"]);
+    let widened = ruled.change(&["code"], "widens the list\n\nMade-by: queue");
+    ruled.refused(&widened, "unsigned.json");
+    ruled.start_on_main();
+    let generated = ruled.change(&["gen", "made/deep/file"], "regenerated\n\nMade-by: queue");
+    ruled.landed(&generated);
+}
+
+#[test]
+fn an_unsigned_merge_is_held_to_its_own_changes() {
+    let ruled = Ruled::new(LIST);
+    ruled.start_on_main();
+    let side = ruled.change(&["code"], "signed work");
+    let side = ruled.signed(&side);
+    let merge = |message: &str, own: &[&str]| {
+        ruled.start_on_main();
+        git_in(
+            &ruled.work,
+            &["merge", "-q", "--no-ff", "--no-commit", &side],
+        );
+        for file in own {
+            std::fs::write(ruled.work.join(file), message).unwrap();
+            git_in(&ruled.work, &["add", file]);
+        }
+        git_in(&ruled.work, &["commit", "-q", "-m", message]);
+        git_in(&ruled.work, &["rev-parse", "HEAD"])
+    };
+    ruled.refused(
+        &merge("evil merge", &["slipped"]),
+        "nobody may change unsigned: slipped",
+    );
+    ruled.landed(&merge("queue: side", &["gen"]));
+}
+
+#[test]
+fn a_list_that_main_lacks_or_that_is_no_list_refuses_and_half_a_setting_ends_the_run() {
+    let ruled = Ruled::new("not a list");
+    ruled.start_on_main();
+    let tip = ruled.change(&["gen"], "x");
+    ruled.refused(&tip, "is not a list");
+    let ruled = Ruled::new(LIST);
+    let forge = start(&ruled.fx, &[]);
+    let out = land(&ruled.fx, &forge, &ruled.main, &RULES[..1]);
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("set both or neither"), "{}", out.stderr);
+}
