@@ -46,6 +46,9 @@ pub const REASONS: &str = "refs/queue-reasons";
 /// or (`generator`) leaves open which of them failed.
 pub const REASON_RED: &str = "red";
 
+/// The word of [`REASONS`] of an entry whose checks ran into their time limit twice in a row.
+pub const REASON_TIME_LIMIT: &str = "time-limit";
+
 /// How many lines of a failed generator's error output are shown.
 const ERROR_TAIL_LINES: usize = 40;
 
@@ -224,12 +227,18 @@ impl<'a> Batch<'a> {
     /// against nobody, so a forge which refuses the ref costs a repeated round and no wrong verdict.
     /// The entry is rejected all the same and is named by [`Batch::unwritten_reasons`].
     pub fn reject(&mut self, entry: &str, reason: &cidn::Reason) -> bool {
+        self.reject_as(entry, reason, reason_word(reason))
+    }
+
+    /// [`Batch::reject`] with another word for the reason ref than the reason's own: a red which is only time
+    /// limits is told by `reason`'s text and counts against nobody ([`REASON_TIME_LIMIT`]).
+    pub fn reject_as(&mut self, entry: &str, reason: &cidn::Reason, why: &str) -> bool {
         let Some(sha) = self.queue_sha(entry) else {
             return true;
         };
         let src = format!("+{sha}:refs/heads/queue-rejected/{entry}");
         let dst = format!(":refs/heads/queue/{entry}");
-        let word = format!("+{sha}:{REASONS}/{sha}/{}", reason_word(reason));
+        let word = format!("+{sha}:{REASONS}/{sha}/{why}");
         if self.git.run(&["push", "-q", "origin", &word]) != 0 {
             self.unwritten.push(entry.to_owned());
         }

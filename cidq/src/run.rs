@@ -28,6 +28,9 @@ const DISPATCH_TRIES: u32 = 3;
 const DISPATCH_PAUSE: Duration = Duration::from_secs(5);
 /// Where it is marked that the red of a tree was run again: `<RETRIED_REFS>/<tree>`, pointing at the red batch.
 const RETRIED_REFS: &str = "refs/queue-retried";
+/// `<TIMEOUT_REFS>/<tip>`: the checks of a batch with this tip ran into their time limit and nothing has judged
+/// it since.
+const TIMEOUT_REFS: &str = "refs/queue-timeouts";
 /// Said with a red when a failed job's log could not be read.
 const LOG_NOT_READABLE: &str = "log not readable";
 
@@ -182,6 +185,8 @@ impl Config {
 pub struct RunState {
     /// Trees already retried once for a transient red (`RETRIED`).
     pub retried: HashSet<String>,
+    /// Tips whose batch ran into its time limit and was not judged since (`refs/queue-timeouts/*`).
+    pub timed_out: HashSet<String>,
     /// This round left entries queued for a red batch on a red main: nothing to run again by itself.
     pub main_red: bool,
     /// This round left entries queued for a transport or machine fault, or anything else than a red main.
@@ -388,6 +393,7 @@ impl<'a> QueueRun<'a> {
             "ls-remote",
             "origin",
             &reasons,
+            &format!("{TIMEOUT_REFS}/*"),
             "refs/heads/queue/*",
             "refs/heads/queue-rejected/*",
         ]);
@@ -406,6 +412,10 @@ impl<'a> QueueRun<'a> {
             .filter(|(_, name)| {
                 name.strip_prefix(prefix.as_str())
                     .and_then(|rest| rest.split('/').next())
+                    .or_else(|| {
+                        name.strip_prefix(TIMEOUT_REFS)
+                            .and_then(|rest| rest.strip_prefix('/'))
+                    })
                     .is_some_and(|tip| !entries.contains(tip))
             })
             .map(|(_, name)| format!(":{name}"))
@@ -759,6 +769,7 @@ impl<'a> QueueRun<'a> {
 
         let delete_batch = format!(":refs/heads/{batch_ref}", batch_ref = batch_ref);
         if outcome == WaitOutcome::Green {
+            self.clear_time_marks(&kept);
             let lrc = land(&self.cfg.land_cmd, &sha);
             let _ = self.gitq_quiet(&["push", "-q", "origin", &delete_batch]);
             if lrc == 0 {
@@ -796,6 +807,16 @@ impl<'a> QueueRun<'a> {
         if self.batch.drop_if_main_holds(&sha, &kept) {
             return true;
         }
+        // Before every other reading of the red: a check which the time limit ended judged nothing.
+        if ci::red_time_limit_api(
+            &*self.api,
+            &self.repo,
+            &sha,
+            &batch_ref,
+            &self.cfg.ci_list(),
+        ) {
+            return self.time_limited(&kept);
+        }
         let logs = ci::red_transient_api(
             &*self.api,
             &self.repo,
@@ -811,6 +832,9 @@ impl<'a> QueueRun<'a> {
         }
         if logs == ci::RedLogs::Unreadable {
             self.state.last_red = format!("{LOG_NOT_READABLE}; {}", self.state.last_red);
+        }
+        if logs == ci::RedLogs::Judged {
+            self.clear_time_marks(&kept);
         }
         let (_, main_tip) = self.git.capture(&["rev-parse", "origin/main"]);
         let main_tip = main_tip.trim().to_owned();
@@ -839,6 +863,84 @@ impl<'a> QueueRun<'a> {
         let second = &kept[half..];
         let a = self.process(first);
         let b = self.process(second);
+        a && b
+    }
+
+    /// The tips marked in [`TIMEOUT_REFS`], by this run or an earlier one.
+    fn time_marks(&self) -> std::collections::HashSet<String> {
+        let spec = format!("{TIMEOUT_REFS}/*");
+        let (code, out) = self.gitq_capture(&["ls-remote", "origin", &spec]);
+        let mut marks = self.state.timed_out.clone();
+        if code == 0 {
+            marks.extend(
+                out.lines()
+                    .filter_map(|l| l.split_whitespace().next())
+                    .map(str::to_owned),
+            );
+        }
+        marks
+    }
+
+    /// A check of these entries gave a verdict: a time limit before it is not in a row with one after it.
+    fn clear_time_marks(&mut self, entries: &[String]) {
+        let marks = self.time_marks();
+        for entry in entries {
+            if let Some(tip) = self.batch.queue_sha(entry) {
+                if marks.contains(&tip) {
+                    self.drop_time_mark(&tip);
+                }
+            }
+        }
+    }
+
+    fn drop_time_mark(&mut self, tip: &str) {
+        self.state.timed_out.remove(tip);
+        let spec = format!(":{TIMEOUT_REFS}/{tip}");
+        let _ = self.gitq_quiet(&["push", "-q", "origin", &spec]);
+    }
+
+    /// The red of the batch is only time limits, so it judges nothing: the entries stay queued and are tried
+    /// once more. When that happens a second time in a row, an entry alone in its batch leaves the queue, and
+    /// several are halved, so that only the one whose checks do not end leaves and the others land.
+    fn time_limited(&mut self, kept: &[String]) -> bool {
+        let marks = self.time_marks();
+        let tips: Vec<(String, String)> = kept
+            .iter()
+            .filter_map(|e| self.batch.queue_sha(e).map(|t| (e.clone(), t)))
+            .collect();
+        let again = tips.iter().any(|(_, t)| marks.contains(t));
+        if let ([entry], [(_, tip)], true) = (kept, tips.as_slice(), again) {
+            let why = format!(
+                "time limit twice in a row, no check failed: {}",
+                self.state.last_red
+            );
+            self.batch.reject_as(
+                entry,
+                &cidn::Reason::Red { workflows: why },
+                crate::batch::REASON_TIME_LIMIT,
+            );
+            let tip = tip.clone();
+            self.drop_time_mark(&tip);
+            return true;
+        }
+        for (_, tip) in &tips {
+            if !marks.contains(tip) {
+                self.state.timed_out.insert(tip.clone());
+                let spec = format!("+{tip}:{TIMEOUT_REFS}/{tip}");
+                if self.gitq_quiet(&["push", "-q", "origin", &spec]) != 0 {
+                    eprintln!("{RUN_PREFIX}: cannot mark {tip} as ended by a time limit");
+                }
+            }
+        }
+        let names = kept.join(" ");
+        if !again {
+            println!("queue: time limit: the checks of {names} did not end, which is no verdict; they stay queued and are tried once more in the next batch");
+            return true;
+        }
+        println!("queue: time limit a second time in a row: {names} are halved to find the entry whose checks do not end");
+        let half = kept.len() / 2;
+        let a = self.process(&kept[..half]);
+        let b = self.process(&kept[half..]);
         a && b
     }
 

@@ -1857,3 +1857,115 @@ fn a_batch_of_one_waits_for_the_run_which_still_goes() {
     let said = sink.joined();
     assert!(!said.contains("cancelled run"), "{said}");
 }
+
+// ---------- a red which is only a time limit ----------
+
+const LIMIT_LOG: &str = "2026-12-24T17:00:00Z Run Main verify\n2026-12-24T17:45:00Z ccid: check verify failed: Check interrupted or timed out; its owned process group/job was terminated (time limit: it did not end within CI_TIMEOUT, which is no failed assertion; last line: building)\n";
+
+/// One failed run with one failed job and `log` for each of the batches `1..=batches` of a single entry.
+fn limited(tip: &str, batches: u32, log: &str) -> Script {
+    let mut script = Script::default();
+    for n in 1..=batches {
+        let (run, job) = (u64::from(n) + 6, u64::from(n) * 100);
+        script
+            .runs
+            .push(run_json(run, "ci.yml", "failure", &bref(n), tip));
+        script
+            .jobs
+            .insert(run, vec![job_json(job, run, "verify", "failure")]);
+        script.logs.insert(job, log.to_owned());
+    }
+    script
+}
+
+fn marks(f: &Fixture) -> Vec<String> {
+    f.origin_refs()
+        .into_iter()
+        .filter(|r| r.contains("queue-timeouts"))
+        .collect()
+}
+
+#[test]
+fn a_time_limit_is_no_verdict_and_the_second_in_a_row_leaves_the_queue() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(
+        &f,
+        limited(&tip, 2, LIMIT_LOG),
+        &sink,
+        &clock,
+        cfg_for(&f, &lander),
+    );
+    assert!(q.process(&["a".to_owned()]));
+    assert!(f.origin_ref("refs/heads/queue/a").is_some(), "stays queued");
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_none());
+    assert_eq!(marks(&f).len(), 1, "{:?}", f.origin_refs());
+    assert_eq!(forge.with(|s| s.dispatches.len()), 1);
+
+    // the next batch, by a queue run which remembers nothing
+    let sink = TestSink::default();
+    let mut script = limited(&tip, 2, LIMIT_LOG);
+    script.runs.remove(0);
+    let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    q.state.seq = 1;
+    assert!(q.process(&["a".to_owned()]));
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
+    assert!(f
+        .origin_ref(&format!("refs/queue-reasons/{tip}/time-limit"))
+        .is_some());
+    assert!(marks(&f).is_empty());
+    assert!(
+        sink.joined().contains("time limit twice in a row"),
+        "{}",
+        sink.joined()
+    );
+}
+
+#[test]
+fn a_time_limit_of_two_entries_bisects_nothing() {
+    let f = Fixture::new();
+    let a = f.add_queue("a", "a.txt", 1);
+    f.add_queue("b", "b.txt", 2);
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(
+        &f,
+        limited(&a, 1, LIMIT_LOG),
+        &sink,
+        &clock,
+        cfg_for(&f, &lander),
+    );
+    assert!(q.process(&["a".to_owned(), "b".to_owned()]));
+    assert_eq!(forge.with(|s| s.dispatches.len()), 1, "no bisect");
+    assert!(f.origin_ref("refs/heads/queue/a").is_some());
+    assert!(f.origin_ref("refs/heads/queue/b").is_some());
+    assert_eq!(marks(&f).len(), 2, "{:?}", f.origin_refs());
+}
+
+#[test]
+fn a_time_limit_beside_a_failed_check_is_a_verdict() {
+    for log in [
+        format!("{LIMIT_LOG}2026-12-24T17:46:00Z ccid: check rust failed: cargo test: exit status: 101\n"),
+        REAL_FAIL.to_owned(),
+    ] {
+        let f = Fixture::new();
+        let tip = f.add_queue("a", "a.txt", 1);
+        let lander = f.lander("ok");
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let (mut q, _) = queue_run(
+            &f,
+            limited(&tip, 2, &log),
+            &sink,
+            &clock,
+            cfg_for(&f, &lander),
+        );
+        assert!(q.process(&["a".to_owned()]));
+        assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
+        assert!(marks(&f).is_empty());
+    }
+}

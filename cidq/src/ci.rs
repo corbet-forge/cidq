@@ -133,7 +133,7 @@ fn workflow_stem(workflow: &str) -> &str {
 }
 
 /// Whether `status` is one of the finished states the shell names: success, failure, error, cancelled, skipped.
-fn is_finished(status: &RunStatus) -> bool {
+pub fn is_finished(status: &RunStatus) -> bool {
     matches!(
         status.as_str(),
         "success" | "failure" | "error" | "cancelled" | "skipped"
@@ -236,6 +236,54 @@ fn red_check_regex() -> &'static Regex {
 /// that drops inside a check is a verdict too. An unreadable log is handled by [`red_transient`] itself, not here.
 pub fn transient_log(log: &str) -> bool {
     transient_regex().is_match(log) && !red_check_regex().is_match(log)
+}
+
+/// `ccid`'s words for a command its time limit ended: a check's, or the fetch before the checks.
+fn time_limit_line(line: &str) -> bool {
+    (line.contains("time limit") && line.contains("did not end"))
+        || line.contains("Check interrupted or total deadline exceeded")
+}
+
+/// Whether one job log shows a command its time limit ended and no check which failed otherwise: no verdict
+/// about what was checked.
+pub fn time_limit_log(log: &str) -> bool {
+    log.lines().any(time_limit_line)
+        && log
+            .lines()
+            .filter(|l| red_check_regex().is_match(l))
+            .all(time_limit_line)
+}
+
+/// Whether the red of the gating runs on `sha` is only time limits: there is a failed job, and every failed
+/// job other than `ci-verdict` has a readable log for which [`time_limit_log`] holds. A listing or a log which
+/// cannot be read is no proof, so `false`.
+pub fn red_time_limit_api(
+    api: &dyn Api,
+    repo: &RepoId,
+    sha: &str,
+    batch_ref: &str,
+    workflows: &[String],
+) -> bool {
+    let Some(runs) = runs_on(api, repo, sha) else {
+        return false;
+    };
+    let mut n = 0usize;
+    for run in runs_of(&runs, batch_ref, workflows) {
+        if matches!(run.status.as_str(), "success" | "skipped") {
+            continue;
+        }
+        let Some(jobs) = api.run_jobs(repo, run.id).ok().flatten() else {
+            return false;
+        };
+        for job in jobs.iter().filter(|j| is_verdict_job(j)) {
+            let log = || api.job_log(repo, job.id).ok().flatten();
+            match log().or_else(log) {
+                Some(b) if time_limit_log(&String::from_utf8_lossy(&b)) => n += 1,
+                _ => return false,
+            }
+        }
+    }
+    n > 0
 }
 
 /// Whether a job log is the whole story of a job that never ran a step: after stripping each line's leading
