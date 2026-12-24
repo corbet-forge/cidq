@@ -282,7 +282,7 @@ The proof shows every other line, request and exit code equal. These differ on p
 | `QUEUE_CI_WORKFLOWS` of only spaces | landed any batch tip (nothing wanted, nothing missing) | exit 1 and a line |
 | an extra argument | ignored | usage, exit 2 |
 | `land-remote` without the three inputs | paths fixed in the script | exit 1 before the unit is started |
-| the line about the git copy | names the copy "srv copy" | "the local copy's objects are this fetch's alternate" |
+| the line about the git copy | names the copy after the machine the script runs on | "the local copy's objects are this fetch's alternate" |
 | the listing of runs | the forge's whole table, no page | `page=1&limit=50` and every page, up to 1000 runs, then "unreadable" |
 | a run the forge lists for another commit | counted | ignored |
 | the credential header | `Authorization: token <value>` | `Authorization: Bearer <value>` (the forge takes both) |

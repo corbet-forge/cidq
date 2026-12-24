@@ -475,7 +475,7 @@ fn case_2_a_failed_job_is_red_at_once_and_cancels_only_the_batch_run() {
     let mut script = Script::default();
     script.runs = vec![
         hr(7, "ci.yml", "running", "queue-batch/9-1"),
-        hr(8, "ci.yml", "running", "hold/orch/x"),
+        hr(8, "ci.yml", "running", "hold/demo/x"),
     ];
     script.jobs.insert(
         7,
@@ -878,9 +878,9 @@ fn case_8_red_jobs_after_a_fail_fast_cancel_and_of_a_cancelled_run() {
 #[test]
 fn case_12_only_the_batch_ref_counts_beside_the_hold_runs() {
     let hold = [
-        hr(31, "ci.yml", "cancelled", "hold/orch/x"),
-        hr(32, "ci.yml", "failure", "hold/orch/x"),
-        hr(33, "ci.yml", "running", "hold/orch/x"),
+        hr(31, "ci.yml", "cancelled", "hold/demo/x"),
+        hr(32, "ci.yml", "failure", "hold/demo/x"),
+        hr(33, "ci.yml", "running", "hold/demo/x"),
     ];
     let mut script = Script::default();
     script.runs = hold.to_vec();
@@ -1014,9 +1014,9 @@ fn case_9_own_red_the_newest_gating_run_outside_batches() {
     // b2: red ci, green render-fresh.
     let mut script = Script::default();
     script.runs = vec![
-        json!({"id": 10, "workflow_id": "ci.yml", "status": "success", "prettyref": "hold/orch/good", "commit_sha": SHA_B2}),
-        json!({"id": 11, "workflow_id": "ci.yml", "status": "failure", "prettyref": "hold/orch/bad", "commit_sha": SHA_BAD}),
-        json!({"id": 12, "workflow_id": "render-fresh.yml", "status": "success", "prettyref": "hold/orch/bad", "commit_sha": SHA_BAD}),
+        json!({"id": 10, "workflow_id": "ci.yml", "status": "success", "prettyref": "hold/demo/good", "commit_sha": SHA_B2}),
+        json!({"id": 11, "workflow_id": "ci.yml", "status": "failure", "prettyref": "hold/demo/bad", "commit_sha": SHA_BAD}),
+        json!({"id": 12, "workflow_id": "render-fresh.yml", "status": "success", "prettyref": "hold/demo/bad", "commit_sha": SHA_BAD}),
     ];
     let forge = Scripted::new(script);
     let api = forge.api();
@@ -1029,8 +1029,8 @@ fn case_9_own_red_the_newest_gating_run_outside_batches() {
     // An older red counts for nothing after a newer green.
     forge.with(|s| {
         s.runs = vec![
-            json!({"id": 11, "workflow_id": "ci.yml", "status": "failure", "prettyref": "hold/orch/bad", "commit_sha": SHA_BAD}),
-            json!({"id": 13, "workflow_id": "ci.yml", "status": "success", "prettyref": "hold/orch/bad", "commit_sha": SHA_BAD}),
+            json!({"id": 11, "workflow_id": "ci.yml", "status": "failure", "prettyref": "hold/demo/bad", "commit_sha": SHA_BAD}),
+            json!({"id": 13, "workflow_id": "ci.yml", "status": "success", "prettyref": "hold/demo/bad", "commit_sha": SHA_BAD}),
         ]
     });
     assert_eq!(own_red_api(&*api, &repo(), SHA_BAD, &wfs), Some(false));
@@ -1038,8 +1038,8 @@ fn case_9_own_red_the_newest_gating_run_outside_batches() {
     // A cancelled newest run (the worker pushed again) is no verdict.
     forge.with(|s| {
         s.runs = vec![
-            json!({"id": 11, "workflow_id": "ci.yml", "status": "failure", "prettyref": "hold/orch/bad", "commit_sha": SHA_BAD}),
-            json!({"id": 14, "workflow_id": "ci.yml", "status": "cancelled", "prettyref": "hold/orch/bad", "commit_sha": SHA_BAD}),
+            json!({"id": 11, "workflow_id": "ci.yml", "status": "failure", "prettyref": "hold/demo/bad", "commit_sha": SHA_BAD}),
+            json!({"id": 14, "workflow_id": "ci.yml", "status": "cancelled", "prettyref": "hold/demo/bad", "commit_sha": SHA_BAD}),
         ]
     });
     assert_eq!(own_red_api(&*api, &repo(), SHA_BAD, &wfs), Some(false));
@@ -1052,15 +1052,15 @@ fn case_9_own_red_the_newest_gating_run_outside_batches() {
 
     // A red non-gating workflow is no reason.
     forge.with(|s| {
-        s.runs = vec![json!({"id": 16, "workflow_id": "verify.yml", "status": "failure", "prettyref": "hold/orch/bad", "commit_sha": SHA_BAD})]
+        s.runs = vec![json!({"id": 16, "workflow_id": "verify.yml", "status": "failure", "prettyref": "hold/demo/bad", "commit_sha": SHA_BAD})]
     });
     assert_eq!(own_red_api(&*api, &repo(), SHA_BAD, &wfs), Some(false));
 
     // A red render-fresh run is seen.
     forge.with(|s| {
         s.runs = vec![
-            json!({"id": 17, "workflow_id": "ci.yml", "status": "success", "prettyref": "hold/orch/bad", "commit_sha": SHA_BAD}),
-            json!({"id": 18, "workflow_id": "render-fresh.yml", "status": "failure", "prettyref": "hold/orch/bad", "commit_sha": SHA_BAD}),
+            json!({"id": 17, "workflow_id": "ci.yml", "status": "success", "prettyref": "hold/demo/bad", "commit_sha": SHA_BAD}),
+            json!({"id": 18, "workflow_id": "render-fresh.yml", "status": "failure", "prettyref": "hold/demo/bad", "commit_sha": SHA_BAD}),
         ]
     });
     assert_eq!(own_red_api(&*api, &repo(), SHA_BAD, &wfs), Some(true));
@@ -1083,7 +1083,7 @@ fn case_10_isolate_partition_keeps_order_and_never_asks_a_single_ref() {
         id: 10,
         workflow: "ci.yml".into(),
         status: cidf::RunStatus::Success,
-        git_ref: "hold/orch/good".into(),
+        git_ref: "hold/demo/good".into(),
         commit: SHA_B2.into(),
         event: "push".into(),
         number: 0,
@@ -1097,7 +1097,7 @@ fn case_10_isolate_partition_keeps_order_and_never_asks_a_single_ref() {
         id: 11,
         workflow: "ci.yml".into(),
         status: cidf::RunStatus::Failure,
-        git_ref: "hold/orch/bad".into(),
+        git_ref: "hold/demo/bad".into(),
         commit: SHA_BAD.into(),
         event: "push".into(),
         number: 0,
@@ -1124,28 +1124,28 @@ fn case_10_isolate_partition_keeps_order_and_never_asks_a_single_ref() {
         }
         (batch, alone)
     };
-    let good = ("orch/good", runs_a1.as_slice());
-    let bad = ("orch/bad", runs_b2.as_slice());
-    let other = ("orch/other", &[][..]);
+    let good = ("demo/good", runs_a1.as_slice());
+    let bad = ("demo/bad", runs_b2.as_slice());
+    let other = ("demo/other", &[][..]);
     assert_eq!(
         partition(&[good, bad, other]),
         (
-            vec!["orch/good".to_owned(), "orch/other".to_owned()],
-            vec!["orch/bad".to_owned()]
+            vec!["demo/good".to_owned(), "demo/other".to_owned()],
+            vec!["demo/bad".to_owned()]
         )
     );
     assert_eq!(
         partition(&[good, other]),
         (
-            vec!["orch/good".to_owned(), "orch/other".to_owned()],
+            vec!["demo/good".to_owned(), "demo/other".to_owned()],
             vec![]
         )
     );
-    assert_eq!(partition(&[bad]), (vec!["orch/bad".to_owned()], vec![]));
+    assert_eq!(partition(&[bad]), (vec!["demo/bad".to_owned()], vec![]));
     // Every ref red: the batch is empty (the shell calls `process` with no batch refs first).
     assert_eq!(
         partition(&[bad, bad]),
-        (vec![], vec!["orch/bad".to_owned(), "orch/bad".to_owned()])
+        (vec![], vec!["demo/bad".to_owned(), "demo/bad".to_owned()])
     );
 }
 
@@ -1156,35 +1156,35 @@ fn case_11_cancel_orphans_cancels_deleted_and_moved_refs_only() {
         o(
             21,
             "ci.yml",
-            "hold/orch/gone",
+            "hold/demo/gone",
             SHA_A,
             "push",
-            "refs/heads/hold/orch/gone",
+            "refs/heads/hold/demo/gone",
         ),
         o(
             22,
             "ci.yml",
-            "hold/orch/moved",
+            "hold/demo/moved",
             SHA_A,
             "workflow_dispatch",
-            "refs/heads/hold/orch/moved",
+            "refs/heads/hold/demo/moved",
         ),
         o(
             23,
             "candidate-render.yml",
-            "hold/orch/tip",
+            "hold/demo/tip",
             SHA_B,
             "push",
-            "refs/heads/hold/orch/tip",
+            "refs/heads/hold/demo/tip",
         ),
         o(24, "ci.yml", "main", SHA_A, "push", "refs/heads/main"),
         o(
             25,
             "queue.yml",
-            "queue/orch/x",
+            "queue/demo/x",
             SHA_A,
             "push",
-            "refs/heads/queue/orch/x",
+            "refs/heads/queue/demo/x",
         ),
         o(
             26,
@@ -1198,36 +1198,36 @@ fn case_11_cancel_orphans_cancels_deleted_and_moved_refs_only() {
         o(
             28,
             "history.yml",
-            "hold/orch/gone",
+            "hold/demo/gone",
             SHA_A,
             "pull_request",
-            "refs/heads/hold/orch/gone",
+            "refs/heads/hold/demo/gone",
         ),
     ];
     script.waiting = vec![o(
         29,
         "render-fresh.yml",
-        "hold/orch/moved",
+        "hold/demo/moved",
         SHA_A,
         "push",
-        "refs/heads/hold/orch/moved",
+        "refs/heads/hold/demo/moved",
     )];
     let forge = Scripted::new(script);
     let api = forge.api();
     let mut heads: BTreeMap<String, String> = BTreeMap::new();
-    heads.insert("hold/orch/moved".to_owned(), SHA_B.to_owned());
-    heads.insert("hold/orch/tip".to_owned(), SHA_B.to_owned());
+    heads.insert("hold/demo/moved".to_owned(), SHA_B.to_owned());
+    heads.insert("hold/demo/tip".to_owned(), SHA_B.to_owned());
     heads.insert("main".to_owned(), SHA_C.to_owned());
 
     let notices = cancel_orphans(&*api, &repo(), Some(&heads));
     let said_lines: Vec<String> = notices.iter().filter_map(cidn::Notice::line).collect();
     assert_eq!(forge.with(|s| s.cancelled.clone()), vec![21, 22, 29]);
-    assert!(said_lines.contains(&"queue: cancelled run 21 of hold/orch/gone (deleted)".to_owned()));
+    assert!(said_lines.contains(&"queue: cancelled run 21 of hold/demo/gone (deleted)".to_owned()));
     assert!(said_lines.contains(&format!(
-        "queue: cancelled run 22 of hold/orch/moved (moved to {SHA_B})"
+        "queue: cancelled run 22 of hold/demo/moved (moved to {SHA_B})"
     )));
     assert!(said_lines.contains(&format!(
-        "queue: cancelled run 29 of hold/orch/moved (moved to {SHA_B})"
+        "queue: cancelled run 29 of hold/demo/moved (moved to {SHA_B})"
     )));
 
     // An unreadable ls-remote cancels nothing.
@@ -1251,7 +1251,7 @@ fn case_11_cancel_orphans_cancels_deleted_and_moved_refs_only() {
     let notices = cancel_orphans(&*api, &repo(), Some(&heads));
     let said_lines: Vec<String> = notices.iter().filter_map(cidn::Notice::line).collect();
     assert!(said_lines.contains(
-        &"queue: could not cancel run 21 of hold/orch/gone (it ends by itself)".to_owned()
+        &"queue: could not cancel run 21 of hold/demo/gone (it ends by itself)".to_owned()
     ));
 }
 

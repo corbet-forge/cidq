@@ -1080,7 +1080,7 @@ mod tests {
     #[test]
     fn runs_of_keeps_only_the_batch_ref_and_the_listed_workflows() {
         let batch = run(1, "ci.yml", "running", "queue-batch/9-1");
-        let hold = run(2, "ci.yml", "running", "hold/orch/x");
+        let hold = run(2, "ci.yml", "running", "hold/demo/x");
         let other = run(3, "render.yml", "running", "queue-batch/9-1");
         let runs = vec![batch, hold, other];
         let got: Vec<u64> = runs_of(&runs, "queue-batch/9-1", &wfs(&["ci.yml"]))
@@ -1188,15 +1188,15 @@ mod tests {
     #[test]
     fn own_red_looks_at_the_newest_run_of_each_gating_workflow_outside_batches() {
         let good = vec![
-            run(10, "ci.yml", "success", "hold/orch/good"),
-            run(18, "render-fresh.yml", "failure", "hold/orch/bad"),
+            run(10, "ci.yml", "success", "hold/demo/good"),
+            run(18, "render-fresh.yml", "failure", "hold/demo/bad"),
         ];
         assert!(!own_red(&good[..1], &wfs(&["ci.yml", "render-fresh.yml"])));
         assert!(own_red(&good, &wfs(&["ci.yml", "render-fresh.yml"])));
         // An older red counts for nothing after a newer green.
         let newer_green = vec![
-            run(11, "ci.yml", "failure", "hold/orch/bad"),
-            run(13, "ci.yml", "success", "hold/orch/bad"),
+            run(11, "ci.yml", "failure", "hold/demo/bad"),
+            run(13, "ci.yml", "success", "hold/demo/bad"),
         ];
         assert!(!own_red(
             &newer_green,
@@ -1204,15 +1204,15 @@ mod tests {
         ));
         // A cancelled newest run is no verdict.
         let cancelled = vec![
-            run(11, "ci.yml", "failure", "hold/orch/bad"),
-            run(14, "ci.yml", "cancelled", "hold/orch/bad"),
+            run(11, "ci.yml", "failure", "hold/demo/bad"),
+            run(14, "ci.yml", "cancelled", "hold/demo/bad"),
         ];
         assert!(!own_red(&cancelled, &wfs(&["ci.yml", "render-fresh.yml"])));
         // A red run of a queue batch is the bisect's business, not the ref's own red.
         let batch = vec![run(15, "ci.yml", "failure", "queue-batch/9-1")];
         assert!(!own_red(&batch, &wfs(&["ci.yml", "render-fresh.yml"])));
         // A red non-gating workflow is no reason.
-        let other = vec![run(16, "verify.yml", "failure", "hold/orch/bad")];
+        let other = vec![run(16, "verify.yml", "failure", "hold/demo/bad")];
         assert!(!own_red(&other, &wfs(&["ci.yml", "render-fresh.yml"])));
         assert!(!own_red(&[], &wfs(&["ci.yml"])));
     }
@@ -1225,26 +1225,26 @@ mod tests {
             r.commit = sha.clone();
             r
         };
-        assert!(is_orphan(&orphan("hold/orch/gone")));
+        assert!(is_orphan(&orphan("hold/demo/gone")));
         assert!(!is_orphan(&orphan("main")));
-        assert!(!is_orphan(&orphan("queue/orch/x")));
+        assert!(!is_orphan(&orphan("queue/demo/x")));
         assert!(!is_orphan(&orphan("queue-batch/9-1")));
-        assert!(!is_orphan(&orphan("queue-rejected/orch/x")));
+        assert!(!is_orphan(&orphan("queue-rejected/demo/x")));
         assert!(!is_orphan(&orphan("")));
-        let mut queue_yml = orphan("hold/orch/gone");
+        let mut queue_yml = orphan("hold/demo/gone");
         queue_yml.workflow = "queue.yml".to_owned();
         assert!(!is_orphan(&queue_yml));
-        let mut pull = orphan("hold/orch/gone");
+        let mut pull = orphan("hold/demo/gone");
         pull.event = "pull_request".to_owned();
         assert!(!is_orphan(&pull));
         let mut tag = orphan("v1");
         tag.event_payload = "{\"ref\":\"refs/tags/v1\"}".to_owned();
         assert!(!is_orphan(&tag));
-        let mut short_sha = orphan("hold/orch/gone");
+        let mut short_sha = orphan("hold/demo/gone");
         short_sha.commit = "abc".to_owned();
         assert!(!is_orphan(&short_sha));
         // A moved ref with a full sha is still an orphan candidate (the caller compares tips).
-        let mut planned = orphan("hold/orch/moved");
+        let mut planned = orphan("hold/demo/moved");
         planned.event = "workflow_dispatch".to_owned();
         assert!(is_orphan(&planned));
     }

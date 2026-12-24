@@ -642,7 +642,7 @@ pub enum Follow {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Enforcement {
-    /// Merges require the CI status; pushes stay as they are. Julian's
+    /// Merges require the CI status; pushes stay as they are. The owner's
     /// decision on strictness is pending, so nothing stricter exists.
     #[default]
     Soft,

@@ -90,7 +90,7 @@ reset() { KILLAFTER=''; SCRIPT=''; EXTRA=(); UNSET=(); SETUP=''; DROP_ERR=''; NO
 fails=0; count=0; combined=$W/combined.log; : > "$combined"
 norm() { # norm <dir> <port>: temporary names to placeholders
   # the first two lines of the substitutions: bash names the script and the line in the message of `${X:?}`; the new program does not
-  sed -e "s#the srv copy's objects#the local copy's objects#" -e 's#^.*/\(queue-land\(-remote\)\{0,1\}\)\.sh: line [0-9]*: 1: usage#\1: usage#' -e 's#^.*/\(queue-land\(-remote\)\{0,1\}\)\.sh: line [0-9]*: #\1: #' \
+  sed -e "s#the [a-z]\{1,\} copy's objects#the local copy's objects#" -e 's#^.*/\(queue-land\(-remote\)\{0,1\}\)\.sh: line [0-9]*: 1: usage#\1: usage#' -e 's#^.*/\(queue-land\(-remote\)\{0,1\}\)\.sh: line [0-9]*: #\1: #' \
     -e "s#$1/tmp/tmp\.[A-Za-z0-9]*#<work>#g" -e "s#$1#<d>#g" -e "s#127\.0\.0\.1:$2#<forge>#g"
 }
 run_one() { # run_one <name> <old|new>: one program on one scenario, every observable into $W/<name>/<which>/
@@ -204,11 +204,11 @@ ok "$b1" "$BREF"; EXTRA=(QUEUE_CI_WORKFLOWS="$WF"); ARGS=("$b1"); COPY=copy; sna
 if [ "$(id -u)" != 0 ]; then scenario l05_unreadable_copy_is_left_out; chmod -R u+rwX "$W/l05_unreadable_copy_is_left_out" 2> /dev/null || true; else echo "SKIP  l05_unreadable_copy_is_left_out (root reads every directory)"; reset; fi
 PREPARE=''
 ok "$stale" queue-batch/10511702-1; EXTRA=(QUEUE_CI_WORKFLOWS="$WF"); ARGS=("$stale"); snapshot l06; scenario l06_not_a_fast_forward_exit_3
-make_script "$W/s.json" tok "$(runs_of "$b2" "$(run 1 ci.yml cancelled hold/orch/x "$b2")" "$(run 2 ci.yml failure hold/orch/x "$b2")" "$(run 3 ci.yml success queue-batch/10511701-1 "$b2")" "$(run 4 render-fresh.yml success queue-batch/10511701-1 "$b2")")"
+make_script "$W/s.json" tok "$(runs_of "$b2" "$(run 1 ci.yml cancelled hold/demo/x "$b2")" "$(run 2 ci.yml failure hold/demo/x "$b2")" "$(run 3 ci.yml success queue-batch/10511701-1 "$b2")" "$(run 4 render-fresh.yml success queue-batch/10511701-1 "$b2")")"
 EXTRA=(QUEUE_CI_WORKFLOWS="$WF"); ARGS=("$b2"); snapshot l07; scenario l07_hold_runs_beside_a_green_batch
-make_script "$W/s.json" tok "$(runs_of "$b2" "$(run 1 ci.yml success hold/orch/x "$b2")" "$(run 3 ci.yml cancelled queue-batch/10511701-1 "$b2")" "$(run 4 render-fresh.yml success queue-batch/10511701-1 "$b2")")"
+make_script "$W/s.json" tok "$(runs_of "$b2" "$(run 1 ci.yml success hold/demo/x "$b2")" "$(run 3 ci.yml cancelled queue-batch/10511701-1 "$b2")" "$(run 4 render-fresh.yml success queue-batch/10511701-1 "$b2")")"
 EXTRA=(QUEUE_CI_WORKFLOWS="$WF"); ARGS=("$b2"); snapshot l08; scenario l08_own_run_cancelled_is_refused
-make_script "$W/s.json" tok "$(runs_of "$b2" "$(run 1 ci.yml success hold/orch/x "$b2")")"
+make_script "$W/s.json" tok "$(runs_of "$b2" "$(run 1 ci.yml success hold/demo/x "$b2")")"
 ARGS=("$b2"); snapshot l09; scenario l09_no_run_of_its_own_is_refused
 make_script "$W/s.json" tok "$(runs_of "$b2" "$(run 3 ci.yml success queue-batch/10511701-1 "$b2")")"
 EXTRA=(QUEUE_CI_WORKFLOWS="$WF"); ARGS=("$b2"); snapshot l10; scenario l10_second_workflow_missing_is_refused
