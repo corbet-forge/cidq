@@ -770,6 +770,8 @@ impl<'a> QueueRun<'a> {
             entries: kept.clone(),
             sha: sha.clone(),
         });
+        // the tips this batch is made of
+        let built: Vec<Option<String>> = kept.iter().map(|e| self.batch.queue_sha(e)).collect();
         for entry in &kept {
             if let Some(tip) = self.batch.queue_sha(entry) {
                 self.say_status(
@@ -922,6 +924,14 @@ impl<'a> QueueRun<'a> {
         if self.batch.drop_if_main_holds(&sha, &kept) {
             return true;
         }
+        // A ref alone that was pushed again while it was checked: what the checks say is about the old tip.
+        if let ([entry], [Some(built)]) = (kept.as_slice(), built.as_slice()) {
+            if self.batch.queue_sha(entry).is_some_and(|now| now != *built) {
+                println!("queue: {entry} was pushed again while it was checked; it stays queued and its new tip is checked");
+                return true;
+            }
+        }
+
         // Before every other reading of the red: what a time limit or a stop from outside ended judged nothing.
         match ci::unjudged_red_api(
             &*self.api,

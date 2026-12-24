@@ -1258,3 +1258,42 @@ fn a_refused_reason_is_named_and_the_entry_still_rejected() {
     assert_eq!(b.unwritten_reasons(), ["sig2".to_owned()]);
     assert!(f.origin_ref("refs/heads/queue-rejected/sig2").is_some());
 }
+
+/// Someone else pushes to `queue/plain1` after the batch fetched: the remote-tracking ref stays what was judged.
+/// Returns the new tip.
+fn pushed_since_the_fetch(f: &Fixture) -> String {
+    let judged = git_in(&f.work, &["rev-parse", "origin/queue/plain1"]);
+    git_in(&f.work, &["checkout", "-q", "--detach", &judged]);
+    git_in(&f.work, &["commit", "-q", "--allow-empty", "-m", "again"]);
+    git_in(
+        &f.work,
+        &["push", "-q", "origin", "HEAD:refs/heads/queue/plain1"],
+    );
+    // git moves the tracking ref with a push of its own; another writer's would not
+    let tracking = "refs/remotes/origin/queue/plain1";
+    git_in(&f.work, &["update-ref", tracking, &judged]);
+    f.origin_ref("refs/heads/queue/plain1").unwrap()
+}
+
+/// A push since the last fetch: the rename must not delete the new tip under the old one's name.
+#[test]
+fn a_ref_pushed_again_since_the_fetch_is_not_renamed_away() {
+    let f = signed_fixture();
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    let new = pushed_since_the_fetch(&f);
+    assert!(b.reject("plain1", &cidn::Reason::Conflict));
+    assert_eq!(f.origin_ref("refs/heads/queue/plain1"), Some(new));
+    assert!(f.origin_ref("refs/heads/queue-rejected/plain1").is_none());
+}
+
+/// The same for the delete of an entry which adds nothing to main.
+#[test]
+fn a_ref_pushed_again_since_the_fetch_is_not_dropped_as_nothing_to_land() {
+    let f = signed_fixture();
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    let new = pushed_since_the_fetch(&f);
+    assert!(b.nothing_to_land("plain1"));
+    assert_eq!(f.origin_ref("refs/heads/queue/plain1"), Some(new));
+}

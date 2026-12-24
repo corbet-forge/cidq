@@ -554,7 +554,11 @@ impl Clock for FakeClock {
 struct TestSink {
     lines: Arc<Mutex<Vec<String>>>,
     statuses: Arc<Mutex<Vec<(String, String, String)>>>,
+    /// Called with each line: a test acts in the middle of a run.
+    on_line: Arc<Mutex<Option<OnLine>>>,
 }
+
+type OnLine = Box<dyn FnMut(&str) + Send>;
 
 impl TestSink {
     fn lines(&self) -> Vec<String> {
@@ -578,6 +582,9 @@ impl cidn::Sink for TestSink {
         Ok(())
     }
     fn say(&self, line: &str) {
+        if let Some(act) = self.on_line.lock().unwrap().as_mut() {
+            act(line);
+        }
         self.lines.lock().unwrap().push(line.to_owned());
     }
 }
@@ -2358,4 +2365,49 @@ fn a_batch_without_a_verdict_is_halved_and_the_silent_ref_leaves() {
         .origin_refs()
         .iter()
         .any(|r| r.contains("queue-noverdict")));
+}
+
+/// A ref pushed again while its batch is checked: the red is about the old tip, so the new one is not rejected.
+#[test]
+fn a_ref_pushed_again_while_its_batch_is_red_is_not_rejected_with_its_new_tip() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let work = f.work.clone();
+    let judged = tip.clone();
+    let mut done = false;
+    *sink.on_line.lock().unwrap() = Some(Box::new(move |line: &str| {
+        if !done && line.contains(&bref(1)) {
+            done = true;
+            git_in(&work, &["checkout", "-q", "a"]);
+            git_in(&work, &["commit", "-q", "--allow-empty", "-m", "again"]);
+            git_in(
+                &work,
+                &["push", "-q", "-f", "origin", "a:refs/heads/queue/a"],
+            );
+            // git moves the tracking ref with a push of its own; another writer's would not
+            git_in(
+                &work,
+                &["update-ref", "refs/remotes/origin/queue/a", &judged],
+            );
+        }
+    }));
+    let clock = FakeClock::new();
+    let red = "ccid: check verify failed: the command [\"x\"] failed: exit status: 1\n";
+    let (mut q, _) = queue_run(
+        &f,
+        two_reds(&tip, Some(red)),
+        &sink,
+        &clock,
+        cfg_for(&f, &lander),
+    );
+    assert!(q.process(&["a".to_owned()]), "{}", sink.joined());
+    let now = f.origin_ref("refs/heads/queue/a").expect("still queued");
+    assert_ne!(now, tip);
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_none());
+    assert!(!sink
+        .statuses()
+        .iter()
+        .any(|(sha, state, _)| *sha == now && state == "failure"));
 }

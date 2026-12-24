@@ -296,8 +296,10 @@ impl<'a> Batch<'a> {
         if self.git.run(&["push", "-q", "origin", &word]) != 0 {
             self.unwritten.push(entry.to_owned());
         }
+        // only while the ref is what was judged: a push since the last fetch keeps it queued
+        let lease = format!("--force-with-lease=refs/heads/queue/{entry}:{sha}");
         self.git
-            .run(&["push", "-q", "--atomic", "origin", &src, &dst])
+            .run(&["push", "-q", "--atomic", &lease, "origin", &src, &dst])
             == 0
     }
 
@@ -493,8 +495,7 @@ impl<'a> Batch<'a> {
             None,
         );
         let _ = cidn::announce(self.sink, &cidn::Notice::NothingToLand, Some(&sha));
-        let dst = format!(":refs/heads/queue/{entry}");
-        let _ = self.git.run(&["push", "-q", "origin", &dst]);
+        self.delete_entry(entry, &sha);
         Some(())
     }
 
@@ -615,13 +616,19 @@ impl<'a> Batch<'a> {
                 .succeeds(&["merge-base", "--is-ancestor", &sha, "origin/main"])
             {
                 let _ = cidn::announce(self.sink, &cidn::Notice::Landed, Some(&sha));
-                let dst = format!(":refs/heads/queue/{entry}");
-                let _ = self.git.run(&["push", "-q", "origin", &dst]);
+                self.delete_entry(entry, &sha);
             }
         }
     }
 
     // -- helpers --
+
+    /// Delete `queue/<entry>`, only while it still is `sha`: what was pushed since stays in the line.
+    fn delete_entry(&mut self, entry: &str, sha: &str) {
+        let lease = format!("--force-with-lease=refs/heads/queue/{entry}:{sha}");
+        let dst = format!(":refs/heads/queue/{entry}");
+        let _ = self.git.run(&["push", "-q", &lease, "origin", &dst]);
+    }
 
     fn say_notice(&self, notice: &cidn::Notice) {
         let _ = cidn::announce(self.sink, notice, None);
