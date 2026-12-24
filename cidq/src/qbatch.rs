@@ -1326,10 +1326,12 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
                     Check::CouldNotRun
                 }
             });
-            // The check judged the entry red, and could run on main too: the machine is not in doubt.
+            // The check judged the entry red and passes on main: only then is the chain at fault. With main red
+            // too, or a machine on which everything is red, it is checked again once things are healthy, also on
+            // the same main.
             if let [only] = chains.as_slice() {
                 if verdict == Check::Red
-                    && on_main != Check::CouldNotRun
+                    && on_main == Check::Pass
                     && !ledger::record_red(&cfg.state_dir, only, &main_tip)
                 {
                     eprintln!("queue-qbatch: cannot record the red of {}", entry.tag);

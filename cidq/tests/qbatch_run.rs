@@ -1183,6 +1183,31 @@ fn a_red_main_counts_against_nobody() {
     assert_eq!(r.names("sent"), vec!["chain-repair"]);
 }
 
+/// A check which is red for everything says nothing about the chain: it runs again on the same main.
+#[test]
+fn a_red_with_main_red_too_is_checked_again_on_the_same_main() {
+    let r = Round::new();
+    let tip = r.chain("chain-one", &[("one.nix", "x = 1;\n")]);
+    r.summary(&[("chain-one".to_owned(), tip, "bob")]);
+    let ill = r.state.parent().unwrap().join("ill");
+    let stub = r.state.parent().unwrap().join("ill-check.sh");
+    exec(&stub, &format!("#!/bin/sh\n[ ! -e {} ]\n", ill.display()));
+    let mut vars = r.vars();
+    vars.insert(
+        "QUEUE_QBATCH_CHECK_CMD".to_owned(),
+        stub.display().to_string(),
+    );
+    let env = move |name: &str| vars.get(name).cloned();
+    write(&ill, "");
+    let main = r.main_tip();
+    assert_eq!(cidq::qbatch::run(&env, "1", false, NOW), 0);
+    assert!(r.names("sent").is_empty());
+    fs::remove_file(&ill).unwrap();
+    assert_eq!(cidq::qbatch::run(&env, "2", false, NOW), 0);
+    assert_eq!(r.main_tip(), main);
+    assert_eq!(r.names("sent"), ["chain-one"]);
+}
+
 /// A red on an entry of one chain is not asked for again while main and the chain stand: the
 /// check does not run a second time. A new main is new sources.
 #[test]
