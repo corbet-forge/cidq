@@ -1795,3 +1795,40 @@ fn a_rejected_single_ref_is_told_every_reason() {
     assert!(said.contains(why), "{said}");
     assert!(said.contains("cancelled run 8"), "{said}");
 }
+
+/// A batch of one is judged for good: a red first run does not end the wait, and the run which still goes is
+/// not cancelled.
+#[test]
+fn a_batch_of_one_waits_for_the_run_which_still_goes() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let listing = |second: &str| {
+        vec![
+            run_json(7, "fleet.yml", "failure", &bref(1), &tip),
+            run_json(8, "gate.yml", second, &bref(1), &tip),
+        ]
+    };
+    let mut script = Script::default();
+    script.runs = listing("success");
+    let mut seq = vec![listing("running"); 6];
+    seq.push(listing("success"));
+    script.run_seq.insert(tip.clone(), seq);
+    script
+        .jobs
+        .insert(7, vec![job_json(71, 7, "fleet", "failure")]);
+    script.logs.insert(71, "error: boom\n".to_owned());
+    script
+        .jobs
+        .insert(8, vec![job_json(81, 8, "gate", "running")]);
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &lander);
+    cfg.ci_workflows = "fleet.yml gate.yml".to_owned();
+    cfg.ci_wait = 20;
+    let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg);
+    assert!(q.process(&["a".to_owned()]));
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
+    let said = sink.joined();
+    assert!(!said.contains("cancelled run"), "{said}");
+}
