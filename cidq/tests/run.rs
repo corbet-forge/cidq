@@ -1969,3 +1969,53 @@ fn a_time_limit_beside_a_failed_check_is_a_verdict() {
         assert!(marks(&f).is_empty());
     }
 }
+
+#[test]
+fn the_checks_of_a_batch_whose_queue_run_is_gone_are_cancelled_and_no_others() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    // the batch of a cancelled run, of a run still going, of a run the forge does not show, and a hand-made name
+    for r in ["100-1", "100-2", "200-1", "300-1", "by-hand"] {
+        git_in(
+            &f.work,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{tip}:refs/heads/queue-batch/{r}"),
+            ],
+        );
+    }
+    let mut script = Script::default();
+    for (id, r) in [(11, "100-1"), (12, "200-1"), (13, "300-1"), (14, "by-hand")] {
+        script.runs.push(run_json(
+            id,
+            "ci.yml",
+            "running",
+            &format!("queue-batch/{r}"),
+            &tip,
+        ));
+    }
+    script
+        .runs
+        .push(run_json(15, "ci.yml", "success", &bref(1), &tip));
+    script.run_by_id.insert(
+        100,
+        run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
+    );
+    script
+        .run_by_id
+        .insert(200, run_json(200, "queue.yml", "running", "queue/b", &tip));
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    assert!(q.process(&["a".to_owned()]));
+    assert_eq!(forge.with(|s| s.cancelled.clone()), vec![11]);
+    let refs = f.origin_refs().join("\n");
+    // the dead run's refs go, the one whose checks had ended too
+    assert!(!refs.contains("queue-batch/100-"), "{refs}");
+    for kept in ["200-1", "300-1", "by-hand"] {
+        assert!(refs.contains(&format!("queue-batch/{kept}")), "{refs}");
+    }
+}

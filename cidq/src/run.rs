@@ -31,6 +31,17 @@ const RETRIED_REFS: &str = "refs/queue-retried";
 /// `<TIMEOUT_REFS>/<tip>`: the checks of a batch with this tip ran into their time limit and nothing has judged
 /// it since.
 const TIMEOUT_REFS: &str = "refs/queue-timeouts";
+/// The workflow whose runs are queue runs.
+const QUEUE_WORKFLOW: &str = "queue.yml";
+
+/// The queue run which made the batch ref `queue-batch/<run id>-<seq>`; `None` for a ref of another shape.
+fn batch_owner(batch_ref: &str) -> Option<u64> {
+    let (run, seq) = batch_ref.strip_prefix("queue-batch/")?.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (digits(run) && digits(seq))
+        .then(|| run.parse().ok())
+        .flatten()
+}
 /// Said with a red when a failed job's log could not be read.
 const LOG_NOT_READABLE: &str = "log not readable";
 
@@ -478,6 +489,43 @@ impl<'a> QueueRun<'a> {
         }
     }
 
+    /// Cancel the checks of batches whose queue run is gone: a run cancelled or killed while its batch was
+    /// checked leaves them going beside the next batch. Only what a queue run made itself: the ref is
+    /// `queue-batch/<run id>-<seq>`, the forge knows run `<run id>` as a finished run of `queue.yml`, and only
+    /// the runs of that ref are cancelled and the ref is deleted. A run the forge does not show leaves its batch alone.
+    fn cancel_dead_batches(&self) {
+        let Some(heads) = self.heads() else {
+            return;
+        };
+        for (batch_ref, sha) in &heads {
+            let Some(owner) = batch_owner(batch_ref) else {
+                continue;
+            };
+            if owner.to_string() == self.cfg.run_id {
+                continue;
+            }
+            let gone = matches!(
+                self.api.run(&self.repo, owner),
+                Ok(Some(run)) if run.workflow == QUEUE_WORKFLOW && ci::is_finished(&run.status)
+            );
+            if !gone {
+                continue;
+            }
+            let said = ci::cancel_runs(&*self.api, &self.repo, sha, batch_ref);
+            if !said.is_empty() {
+                println!(
+                    "queue: queue run {owner} is gone and left the checks of {batch_ref} going"
+                );
+            }
+            for notice in said {
+                self.say_notice(&notice);
+            }
+            // The dead batch's ref goes too: a fast-forward batch made again has the same commit, and the lander
+            // would read the runs of the dead ref.
+            let _ = self.gitq_quiet(&["push", "-q", "origin", &format!(":refs/heads/{batch_ref}")]);
+        }
+    }
+
     fn heads(&self) -> Option<BTreeMap<String, String>> {
         let (code, out) = self.gitq_capture(&["ls-remote", "--heads", "origin"]);
         if code != 0 {
@@ -630,6 +678,7 @@ impl<'a> QueueRun<'a> {
             return true;
         }
         self.cancel_orphans_now();
+        self.cancel_dead_batches();
         let kept = self.batch.build(&refs);
         self.state.kept = kept.clone();
         if kept.is_empty() {
