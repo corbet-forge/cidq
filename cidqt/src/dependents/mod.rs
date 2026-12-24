@@ -4,11 +4,15 @@
 //! dependents to test, the dependents that read none of the changed files, and the users that do not follow main.
 //! It writes nothing but its own copies of the listed repositories.
 //!
+//! `cidq dependents test` then builds them against the candidates: see [`trial`].
+//!
 //! Exit `0` when every listed repository was read, `1` when one was not (it could be a dependent), `2` for a wrong
-//! call or configuration.
+//! call or configuration. `test`: `0` every dependent was judged and none is broken by the change, `1` the change
+//! breaks one or does not pass itself, `3` not judged.
 mod graph;
 mod reads;
 mod store;
+mod trial;
 
 pub use graph::{Graph, Spec, Use};
 pub use store::{Repo, Store};
@@ -20,8 +24,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 
 const PREFIX: &str = "dependents";
-const USAGE: &str =
-    "usage: cidq dependents plan <repositories.json> <store> <owner/name>[=<git dir>@<revision>]...";
+const USAGE: &str = "usage: cidq dependents plan|test <repositories.json> <store> <owner/name>[=<git dir>@<revision>]...";
 
 /// One changed repository. Without a candidate the question is only who uses it. With one, the candidate is what
 /// stands in the place of that repository's main: the whole override of a run is a list of these.
@@ -272,7 +275,8 @@ pub fn run(
     let [word, declaration, root, changed @ ..] = args else {
         return wrong(stderr, USAGE.to_owned());
     };
-    if word != "plan" || changed.is_empty() {
+    let test = word == "test";
+    if (!test && word != "plan") || changed.is_empty() {
         return wrong(stderr, USAGE.to_owned());
     }
     let Some(forge) = env("QUEUE_FORGE").filter(|value| !value.is_empty()) else {
@@ -299,26 +303,65 @@ pub fn run(
         if changes.iter().any(|c: &Change| c.repo == change.repo) {
             return wrong(stderr, format!("{PREFIX}: {} is named twice", change.repo));
         }
+        if test && change.candidate.is_none() {
+            return wrong(
+                stderr,
+                format!(
+                    "{PREFIX}: {}: a test needs =<git dir>@<revision>",
+                    change.repo
+                ),
+            );
+        }
         changes.push(change);
     }
     let store = Store::new(Path::new(root), &forge);
     let fleet = read_fleet(&store, &all);
-    match report(&store, &fleet, &changes, &graph::host(&forge), stdout) {
-        Ok(()) => i32::from(!fleet.unread.is_empty()),
-        Err(error) => {
-            let _ = writeln!(stderr, "{PREFIX}: {error}");
+    let done = survey(&store, &fleet, &changes, &graph::host(&forge)).and_then(|plan| {
+        print(stdout, &plan.lines)?;
+        if test {
+            Ok(
+                match trial::run(&store, &fleet, &changes, &plan, env, stdout)? {
+                    trial::Verdict::Passed => 0,
+                    trial::Verdict::Broken => 1,
+                    trial::Verdict::NotJudged => NOT_JUDGED,
+                },
+            )
+        } else {
+            Ok(i32::from(!fleet.unread.is_empty()))
+        }
+    });
+    done.unwrap_or_else(|error| {
+        let _ = writeln!(stderr, "{PREFIX}: {error}");
+        // Whatever stops a test says nothing about the change.
+        if test {
+            NOT_JUDGED
+        } else {
             1
         }
-    }
+    })
 }
 
-fn report(
-    store: &Store,
-    fleet: &Fleet,
-    changes: &[Change],
-    forge: &str,
-    out: &mut dyn Write,
-) -> Result<(), String> {
+/// The exit code of a `test` which found no break and cannot say there is none.
+const NOT_JUDGED: i32 = 3;
+
+fn print(out: &mut dyn Write, lines: &[String]) -> Result<(), String> {
+    for line in lines {
+        // A path or an address read from a repository must not make a line of its own.
+        let line = line.replace(char::is_control, "?");
+        writeln!(out, "{PREFIX}: {line}").map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// What a change reaches: the lines to print and the repositories to test.
+struct Plan {
+    lines: Vec<String>,
+    /// How many repositories follow or pin a changed one, directly or through another.
+    users: usize,
+    dependents: BTreeSet<Repo>,
+}
+
+fn survey(store: &Store, fleet: &Fleet, changes: &[Change], forge: &str) -> Result<Plan, String> {
     let mut lines = Vec::new();
     // The candidates of the changed repositories; a repository without one is changed in an unknown way.
     let mut candidates = BTreeMap::new();
@@ -497,12 +540,11 @@ fn report(
         fleet.without_main,
         fleet.unread.len()
     ));
-    for line in lines {
-        // A path or an address read from a repository must not make a line of its own.
-        let line = line.replace(char::is_control, "?");
-        writeln!(out, "{PREFIX}: {line}").map_err(|error| error.to_string())?;
-    }
-    Ok(())
+    Ok(Plan {
+        lines,
+        users: users.len(),
+        dependents: tested.keys().map(|repo| (*repo).clone()).collect(),
+    })
 }
 
 #[cfg(test)]

@@ -50,7 +50,7 @@ pub(super) fn owner_name(url: &str) -> Option<Repo> {
 }
 
 /// The address and the reference of `git+<url>[?<key>=<value>]#<commit>`.
-fn git_source(source: &str) -> Option<(&str, Spec)> {
+pub(super) fn git_source(source: &str) -> Option<(&str, Spec)> {
     let rest = source.strip_prefix("git+")?;
     let rest = rest.split_once('#').map_or(rest, |(url, _)| url);
     Some(match rest.split_once('?') {

@@ -189,9 +189,20 @@ pub struct Store {
 impl Store {
     pub fn new(root: &Path, forge: &str) -> Self {
         Self {
-            root: root.to_owned(),
+            // Absolute: the builds run inside the checkouts, so a relative path would point into them.
+            root: std::path::absolute(root).unwrap_or_else(|_| root.to_owned()),
             forge: forge.trim_end_matches('/').to_owned(),
         }
+    }
+
+    /// The directory everything is written below.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The forge's address.
+    pub fn forge(&self) -> &str {
+        &self.forge
     }
 
     /// The address of `repo` on the forge.
@@ -406,5 +417,16 @@ mod http {
             "{out:?}"
         );
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_store_is_named_from_anywhere() {
+        let store = Store::new(Path::new("store"), "https://forge.example");
+        assert!(store.root().is_absolute());
     }
 }

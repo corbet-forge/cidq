@@ -387,6 +387,45 @@ again after the answer's `Retry-After`, else after 5, 10, 20 and 40 seconds.
 |---|---|
 | `QUEUE_FORGE` | the forge's web address; a repository is `<QUEUE_FORGE>/<owner>/<name>.git`, read with git's own credentials |
 
+## `cidq dependents test <repositories.json> <store> <change>...`
+
+Builds the changed repositories and then every dependent of the plan against the candidates, one after another. Each
+`<change>` needs its `=<git dir>@<revision>`. The plan is printed first. No dependent is tested unless every changed
+repository passes itself.
+
+The candidates reach a build through git's address override: a mirror below the store whose main is the candidate, and
+`url.<mirror>.insteadOf` for each spelling the locks use. In a checkout below the store the lock entries of the changed
+repositories, and of the dependents on the way to them, are moved with `cargo update`. A dependent whose locks then
+hold no package of the change is skipped; one which holds such a package from another address is not judged. For the jobs of `[verdict] jobs` in `.ci/ccid.toml`, else `verify`, every declared check
+is run by itself (`ccid runtime-run -- ccid check --check <name>`), so the comparison of generated adapters is left out;
+a job without checks is run with `ccid job-run --local`. Events the job declares are not asked; what these do not build
+is not tested. `ccid`, `cargo` and `git` are taken from `PATH`; `ccid check` needs the fleet data named by `CCID_FLEET_FILE` where a
+repository floats dependencies. The store keeps the checkouts and their build output for
+the next run.
+
+What does not pass is run again without the candidates. A check ran and failed when `ccid` names it
+(`ccid: check <name> failed`); it was red before only when the same check fails without the change too. A check which cargo
+stopped at the lock compiled nothing and is not red before. After the update one `cargo metadata` settles the lock. A run
+killed by signal 9 is repeated once.
+
+| Line | Meaning |
+|---|---|
+| `ok <repo>: passes with the change` | the lock files it passed with are kept in `<store>/tested/<repo>/` |
+| `RED <repo> <check>: fails with the change, passes without it` (or `another check fails without it`) | broken by the change; the first errors and the log follow |
+| `ALREADY RED <repo> <checks>: a check fails with and without the change` | the same checks fail without it; does not refuse |
+| `skip <repo>: no lock of it holds a package of the change` | nothing to run; does not refuse |
+| `NOT JUDGED <repo>: <reason>` | no answer: no verdict job, a checkout, lock or runner that fails outside a check, `ccid` ending with 2 and naming no failed check, two kills, a lock that does not name the candidate |
+| `refused: <why>; no dependent was tested` | a changed repository did not pass itself |
+
+| Exit | Meaning |
+|---|---|
+| `0` | every dependent was judged and none is broken by the change |
+| `1` | the change breaks a dependent, or does not pass itself |
+| `2` | a wrong call or configuration |
+| `3` | not judged: a dependent or a changed repository could not be judged, a listed repository could not be read, or the test itself could not be set up |
+
+A lander takes only `0`.
+
 ## `queue-break-glass [--forge URL] [--repo OWNER/NAME] [--user NAME] [--token-sops FILE] [--log FILE] [--config FILE] -- COMMAND...`
 
 The one manual path to main when the queue cannot be used, as its own program (`cidqglass`, one binary
