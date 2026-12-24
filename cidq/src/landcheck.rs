@@ -20,6 +20,8 @@ pub struct Rules {
     pub signatures: String,
     /// `QUEUE_LAND_UNSIGNED_PATHS`: what a commit without a signature may change.
     pub unsigned_paths: String,
+    /// The `verifysig` to run; the program found on the `PATH` but for the tests.
+    pub program: String,
 }
 
 /// What a commit without a signature may change: a merge, or a commit carrying the trailer line.
@@ -171,31 +173,41 @@ fn refusal(git: &Git, commit: &str, allowed: &Allowed) -> Result<Option<String>,
     )))
 }
 
-/// Judge `main..sha` in the repository `repo`; `work` takes the rule file handed to `verifysig`. `Ok` is the number of
-/// commits looked at, `Err` every reason why the range may not be pushed. What cannot be asked refuses.
+/// Why a range may not be pushed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The look could not be made: nothing is known about the commits.
+    Cannot(String),
+    /// The commits may not land; one reason each.
+    Commits(Vec<String>),
+}
+
+/// Judge `base..sha` in the repository `repo`, with both rule files of `base`; `work` takes the rule file handed to
+/// `verifysig`. `Ok` is the number of commits looked at. What cannot be asked refuses.
 pub fn check(
     git: &Git,
     repo: &Path,
     work: &Path,
+    base: &str,
     sha: &str,
     rules: &Rules,
-) -> Result<usize, Vec<String>> {
-    let one = |why: String| vec![why];
+) -> Result<usize, Refused> {
     let show = |path: &str| {
-        ask(git, &["show", &format!("main:{path}")])
-            .map_err(|_| one(format!("{path} cannot be read from main")))
+        ask(git, &["show", &format!("{base}:{path}")])
+            .map_err(|_| Refused::Cannot(format!("{path} cannot be read from main")))
     };
     let signatures = show(&rules.signatures)?;
     let allowed = Allowed::parse(&show(&rules.unsigned_paths)?).ok_or_else(|| {
-        one(format!(
+        Refused::Cannot(format!(
             "{} of main is not a list of paths a commit may change unsigned",
             rules.unsigned_paths
         ))
     })?;
     let file = work.join("signature-rules.toml");
-    std::fs::write(&file, signatures).map_err(|e| one(format!("cannot write the rules: {e}")))?;
-    let range = format!("main..{sha}");
-    let status = Command::new("verifysig")
+    std::fs::write(&file, signatures)
+        .map_err(|e| Refused::Cannot(format!("cannot write the rules: {e}")))?;
+    let range = format!("{base}..{sha}");
+    let status = Command::new(&rules.program)
         .arg("present")
         .arg("--repo")
         .arg(repo)
@@ -203,28 +215,29 @@ pub fn check(
         .arg(&file)
         .arg(&range)
         .status();
-    match status.map(code_of) {
-        Ok(0) => {}
+    let present = match status.map(code_of) {
+        Ok(0) => None,
+        Ok(1) => Some(format!("verifysig present refused {range}")),
         Ok(code) => {
-            return Err(one(format!(
-                "verifysig present refused {range} (exit {code})"
+            return Err(Refused::Cannot(format!(
+                "verifysig present ended with {code} on {range}"
             )))
         }
-        Err(e) => return Err(one(format!("verifysig cannot be run: {e}"))),
-    }
-    let list = ask(git, &["rev-list", "--reverse", &range]).map_err(one)?;
-    let mut refused = Vec::new();
+        Err(e) => return Err(Refused::Cannot(format!("verifysig cannot be run: {e}"))),
+    };
+    let list = ask(git, &["rev-list", "--reverse", &range]).map_err(Refused::Cannot)?;
+    let mut refused: Vec<String> = present.into_iter().collect();
     for commit in list.lines() {
         match refusal(git, commit, &allowed) {
             Ok(None) => {}
             Ok(Some(why)) => refused.push(why),
-            Err(why) => refused.push(format!("{commit}: {why}")),
+            Err(why) => return Err(Refused::Cannot(format!("{commit}: {why}"))),
         }
     }
     if refused.is_empty() {
         Ok(list.lines().count())
     } else {
-        Err(refused)
+        Err(Refused::Commits(refused))
     }
 }
 

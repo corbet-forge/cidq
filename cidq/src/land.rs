@@ -102,6 +102,7 @@ impl LandEnv {
             (Some(signatures), Some(unsigned_paths)) => Some(landcheck::Rules {
                 signatures,
                 unsigned_paths,
+                program: "verifysig".to_owned(),
             }),
             (None, None) => None,
             _ => return Err(EnvError::HalfRules),
@@ -376,9 +377,13 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
         return Ok(3);
     }
     if let Some(rules) = &env.rules {
-        match landcheck::check(&git, &scratch, work, sha, rules) {
+        match landcheck::check(&git, &scratch, work, "main", sha, rules) {
             Ok(count) => println!("{}", notice::land_rules_hold(count)),
-            Err(reasons) => {
+            Err(refused) => {
+                let reasons = match refused {
+                    landcheck::Refused::Cannot(why) => vec![why],
+                    landcheck::Refused::Commits(reasons) => reasons,
+                };
                 for why in reasons {
                     eprintln!("{}", notice::land_rules_refused(&why));
                 }

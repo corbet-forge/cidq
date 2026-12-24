@@ -46,6 +46,9 @@ pub const REASONS: &str = "refs/queue-reasons";
 /// or (`generator`) leaves open which of them failed.
 pub const REASON_RED: &str = "red";
 
+/// The word of [`REASONS`] of an entry which holds a commit the lander would refuse.
+pub const REASON_SIGNATURE: &str = "signature";
+
 /// The word of [`REASONS`] of an entry whose checks ran into their time limit twice in a row.
 pub const REASON_TIME_LIMIT: &str = "time-limit";
 
@@ -227,26 +230,10 @@ impl<'a> Batch<'a> {
     /// against nobody, so a forge which refuses the ref costs a repeated round and no wrong verdict.
     /// The entry is rejected all the same and is named by [`Batch::unwritten_reasons`].
     pub fn reject(&mut self, entry: &str, reason: &cidn::Reason) -> bool {
-        self.reject_as(entry, reason, reason_word(reason))
-    }
-
-    /// [`Batch::reject`] with another word for the reason ref than the reason's own: a red which is only time
-    /// limits is told by `reason`'s text and counts against nobody ([`REASON_TIME_LIMIT`]).
-    pub fn reject_as(&mut self, entry: &str, reason: &cidn::Reason, why: &str) -> bool {
         let Some(sha) = self.queue_sha(entry) else {
             return true;
         };
-        let src = format!("+{sha}:refs/heads/queue-rejected/{entry}");
-        let dst = format!(":refs/heads/queue/{entry}");
-        let word = format!("+{sha}:{REASONS}/{sha}/{why}");
-        if self.git.run(&["push", "-q", "origin", &word]) != 0 {
-            self.unwritten.push(entry.to_owned());
-        }
-        if self
-            .git
-            .run(&["push", "-q", "--atomic", "origin", &src, &dst])
-            == 0
-        {
+        if self.rename_rejected(entry, &sha, reason_word(reason)) {
             let _ = cidn::announce(
                 self.sink,
                 &cidn::Notice::Rejected {
@@ -273,6 +260,42 @@ impl<'a> Batch<'a> {
             );
         }
         true
+    }
+
+    /// Take the entry out of the queue for a reason [`cidn::Reason`] has no words for: `word` names it in [`REASONS`],
+    /// `why` is what the run says and what the commit's status in `state` carries.
+    pub fn set_aside(&mut self, entry: &str, word: &str, state: cidf::StatusState, why: &str) {
+        let Some(sha) = self.queue_sha(entry) else {
+            return;
+        };
+        if !self.rename_rejected(entry, &sha, word) {
+            self.sink.say(&format!("queue: could not reject queue/{entry}: the forge refused the rename to queue-rejected, so it stays queued ({why})"));
+            return;
+        }
+        self.sink
+            .say(&format!("queue: REJECTED queue/{entry}: {why}"));
+        let status = cidn::Status {
+            state,
+            description: why.to_owned(),
+            target_url: None,
+        };
+        if self.sink.set_status(&sha, &status).is_err() {
+            self.sink
+                .say(&format!("queue: could not set the status of {sha}"));
+        }
+    }
+
+    /// The reason ref first, then `queue/<entry>` becomes `queue-rejected/<entry>` in one update.
+    fn rename_rejected(&mut self, entry: &str, sha: &str, word: &str) -> bool {
+        let src = format!("+{sha}:refs/heads/queue-rejected/{entry}");
+        let dst = format!(":refs/heads/queue/{entry}");
+        let word = format!("+{sha}:{REASONS}/{sha}/{word}");
+        if self.git.run(&["push", "-q", "origin", &word]) != 0 {
+            self.unwritten.push(entry.to_owned());
+        }
+        self.git
+            .run(&["push", "-q", "--atomic", "origin", &src, &dst])
+            == 0
     }
 
     /// Whether the ref changes a configured signed path against main.

@@ -28,8 +28,8 @@ const DISPATCH_TRIES: u32 = 3;
 const DISPATCH_PAUSE: Duration = Duration::from_secs(5);
 /// Where it is marked that the red of a tree was run again: `<RETRIED_REFS>/<tree>`, pointing at the red batch.
 const RETRIED_REFS: &str = "refs/queue-retried";
-/// `<TIMEOUT_REFS>/<tip>`: the checks of a batch with this tip ran into their time limit and nothing has judged
-/// it since.
+/// `<TIMEOUT_REFS>/<tip>/<n>`: the checks of a batch of `n` entries with this tip ran into their time limit and
+/// nothing has judged it since. `n` is the smallest such batch: how far the halving has come, kept in the forge.
 const TIMEOUT_REFS: &str = "refs/queue-timeouts";
 /// The workflow whose runs are queue runs.
 const QUEUE_WORKFLOW: &str = "queue.yml";
@@ -102,6 +102,9 @@ pub struct Config {
     pub git_name: String,
     pub git_email: String,
     pub automation_trailer: String,
+    /// `QUEUE_LAND_SIGNATURE_RULES` and `QUEUE_LAND_UNSIGNED_PATHS`, the lander's two settings: an entry holding a
+    /// commit it would refuse is set aside before it is checked.
+    pub rules: Option<crate::landcheck::Rules>,
 }
 
 impl Config {
@@ -139,7 +142,20 @@ impl Config {
         let git_email = identity("QUEUE_GIT_EMAIL")?;
         let automation_trailer = nonempty(get, "QUEUE_AUTOMATION_TRAILER")
             .unwrap_or_else(|| crate::batch::DEFAULT_AUTOMATION_TRAILER.to_owned());
+        let rules = match (
+            nonempty(get, "QUEUE_LAND_SIGNATURE_RULES"),
+            nonempty(get, "QUEUE_LAND_UNSIGNED_PATHS"),
+        ) {
+            (Some(signatures), Some(unsigned_paths)) => Some(crate::landcheck::Rules {
+                signatures,
+                unsigned_paths,
+                program: "verifysig".to_owned(),
+            }),
+            (None, None) => None,
+            _ => return Err("QUEUE_LAND_SIGNATURE_RULES and QUEUE_LAND_UNSIGNED_PATHS"),
+        };
         Ok(Self {
+            rules,
             forge,
             repo,
             token,
@@ -197,7 +213,7 @@ pub struct RunState {
     /// Trees already retried once for a transient red (`RETRIED`).
     pub retried: HashSet<String>,
     /// Tips whose batch ran into its time limit and was not judged since (`refs/queue-timeouts/*`).
-    pub timed_out: HashSet<String>,
+    pub timed_out: std::collections::HashMap<String, usize>,
     /// This round left entries queued for a red batch on a red main: nothing to run again by itself.
     pub main_red: bool,
     /// This round left entries queued for a transport or machine fault, or anything else than a red main.
@@ -426,6 +442,7 @@ impl<'a> QueueRun<'a> {
                     .or_else(|| {
                         name.strip_prefix(TIMEOUT_REFS)
                             .and_then(|rest| rest.strip_prefix('/'))
+                            .and_then(|rest| rest.split('/').next())
                     })
                     .is_some_and(|tip| !entries.contains(tip))
             })
@@ -630,6 +647,31 @@ impl<'a> QueueRun<'a> {
 
     /// `isolate_and_process REF...`: refs known red on their own tip go each alone after the batch.
     pub fn isolate_and_process(&mut self, refs: &[String]) -> bool {
+        // Entries under suspicion of not finishing are batched apart, by how far the halving of each came, after the
+        // others: a new entry neither waits for them nor starts their search again.
+        let marks = self.time_marks();
+        let mut suspects: std::collections::BTreeMap<usize, Vec<String>> = Default::default();
+        let mut others = Vec::new();
+        for r in refs {
+            match self.batch.queue_sha(r).and_then(|t| marks.get(&t).copied()) {
+                Some(n) => suspects.entry(n).or_default().push(r.clone()),
+                None => others.push(r.clone()),
+            }
+        }
+        let mut ok = others.is_empty() || self.isolate_and_process_clean(&others);
+        for (n, group) in suspects {
+            if n == 1 {
+                for r in &group {
+                    ok &= self.process(std::slice::from_ref(r));
+                }
+            } else {
+                ok &= self.process(&group);
+            }
+        }
+        ok
+    }
+
+    fn isolate_and_process_clean(&mut self, refs: &[String]) -> bool {
         let (batch_refs, alone) = if refs.len() > 1 {
             let mut batch_refs = Vec::new();
             let mut alone = Vec::new();
@@ -679,6 +721,13 @@ impl<'a> QueueRun<'a> {
         }
         self.cancel_orphans_now();
         self.cancel_dead_batches();
+        let Some(refs) = self.set_aside_refused(refs) else {
+            self.state.fault = true;
+            return false;
+        };
+        if refs.is_empty() {
+            return true;
+        }
         let kept = self.batch.build(&refs);
         self.state.kept = kept.clone();
         if kept.is_empty() {
@@ -856,15 +905,21 @@ impl<'a> QueueRun<'a> {
         if self.batch.drop_if_main_holds(&sha, &kept) {
             return true;
         }
-        // Before every other reading of the red: a check which the time limit ended judged nothing.
-        if ci::red_time_limit_api(
+        // Before every other reading of the red: what a time limit or a stop from outside ended judged nothing.
+        match ci::unjudged_red_api(
             &*self.api,
             &self.repo,
             &sha,
             &batch_ref,
             &self.cfg.ci_list(),
         ) {
-            return self.time_limited(&kept);
+            Some(ci::Unjudged::TimeLimit { minutes }) => return self.time_limited(&kept, minutes),
+            Some(ci::Unjudged::Stopped) => {
+                println!("queue: the checks of {} were stopped from outside, which is no verdict; the refs stay queued", kept.join(" "));
+                self.state.fault = true;
+                return false;
+            }
+            None => {}
         }
         let logs = ci::red_transient_api(
             &*self.api,
@@ -880,7 +935,10 @@ impl<'a> QueueRun<'a> {
             return self.process(&kept);
         }
         if logs == ci::RedLogs::Unreadable {
+            // A runner which went away leaves no log: after the one repeat still nothing is known about the refs.
             self.state.last_red = format!("{LOG_NOT_READABLE}; {}", self.state.last_red);
+            self.state.fault = true;
+            return false;
         }
         if logs == ci::RedLogs::Judged {
             self.clear_time_marks(&kept);
@@ -915,17 +973,71 @@ impl<'a> QueueRun<'a> {
         a && b
     }
 
-    /// The tips marked in [`TIMEOUT_REFS`], by this run or an earlier one.
-    fn time_marks(&self) -> std::collections::HashSet<String> {
+    /// The entries the lander would not land are taken out of the queue before anything is checked, so that one of
+    /// them never holds up the others. `None`: the look could not be made, so nothing is known about any entry.
+    fn set_aside_refused(&mut self, refs: Vec<String>) -> Option<Vec<String>> {
+        let Some(rules) = self.cfg.rules.clone() else {
+            return Some(refs);
+        };
+        let work = tempfile::tempdir().ok()?;
+        let git = self.git.clone();
+        let repo = self.git.capture(&["rev-parse", "--absolute-git-dir"]).1;
+        let repo = std::path::PathBuf::from(repo.trim());
+        let mut left = Vec::new();
+        for entry in refs {
+            let Some(tip) = self.batch.queue_sha(&entry) else {
+                continue;
+            };
+            match crate::landcheck::check(&git, &repo, work.path(), "origin/main", &tip, &rules) {
+                Ok(_) => left.push(entry),
+                Err(crate::landcheck::Refused::Commits(reasons)) => {
+                    let why = format!(
+                        "holds a commit which may not land: {}; push it again without",
+                        reasons.last().map(String::as_str).unwrap_or_default()
+                    );
+                    self.batch.set_aside(
+                        &entry,
+                        crate::batch::REASON_SIGNATURE,
+                        cidf::StatusState::Failure,
+                        &why,
+                    );
+                }
+                Err(crate::landcheck::Refused::Cannot(why)) => {
+                    println!(
+                        "queue: the signatures cannot be looked at: {why}; the refs stay queued"
+                    );
+                    return None;
+                }
+            }
+        }
+        Some(left)
+    }
+
+    /// The marks of [`TIMEOUT_REFS`], by this run or an earlier one: tip to the size of the smallest batch with it
+    /// that ran into its time limit.
+    fn time_marks(&self) -> std::collections::HashMap<String, usize> {
         let spec = format!("{TIMEOUT_REFS}/*");
         let (code, out) = self.gitq_capture(&["ls-remote", "origin", &spec]);
-        let mut marks = self.state.timed_out.clone();
+        let mut marks = std::collections::HashMap::new();
         if code == 0 {
-            marks.extend(
-                out.lines()
-                    .filter_map(|l| l.split_whitespace().next())
-                    .map(str::to_owned),
-            );
+            for line in out.lines() {
+                let Some((tip, n)) = line
+                    .split_once('\t')
+                    .and_then(|(_, name)| name.strip_prefix(TIMEOUT_REFS))
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .and_then(|rest| rest.split_once('/'))
+                else {
+                    continue;
+                };
+                if let Ok(n) = n.parse::<usize>() {
+                    let at = marks.entry(tip.to_owned()).or_insert(n);
+                    *at = n.min(*at);
+                }
+            }
+        }
+        for (tip, n) in &self.state.timed_out {
+            let at = marks.entry(tip.clone()).or_insert(*n);
+            *at = *n.min(at);
         }
         marks
     }
@@ -935,58 +1047,71 @@ impl<'a> QueueRun<'a> {
         let marks = self.time_marks();
         for entry in entries {
             if let Some(tip) = self.batch.queue_sha(entry) {
-                if marks.contains(&tip) {
-                    self.drop_time_mark(&tip);
+                if let Some(n) = marks.get(&tip) {
+                    self.drop_time_mark(&tip, *n);
                 }
             }
         }
     }
 
-    fn drop_time_mark(&mut self, tip: &str) {
+    fn drop_time_mark(&mut self, tip: &str, n: usize) {
         self.state.timed_out.remove(tip);
-        let spec = format!(":{TIMEOUT_REFS}/{tip}");
+        let spec = format!(":{TIMEOUT_REFS}/{tip}/{n}");
         let _ = self.gitq_quiet(&["push", "-q", "origin", &spec]);
     }
 
-    /// The red of the batch is only time limits, so it judges nothing: the entries stay queued and are tried
-    /// once more. When that happens a second time in a row, an entry alone in its batch leaves the queue, and
-    /// several are halved, so that only the one whose checks do not end leaves and the others land.
-    fn time_limited(&mut self, kept: &[String]) -> bool {
+    fn set_time_mark(&mut self, tip: &str, n: usize, before: Option<usize>) {
+        if let Some(before) = before {
+            if before != n {
+                self.drop_time_mark(tip, before);
+            }
+        }
+        self.state.timed_out.insert(tip.to_owned(), n);
+        let spec = format!("+{tip}:{TIMEOUT_REFS}/{tip}/{n}");
+        if self.gitq_quiet(&["push", "-q", "origin", &spec]) != 0 {
+            eprintln!("{RUN_PREFIX}: cannot mark {tip} as ended by a time limit");
+        }
+    }
+
+    /// The red of the batch is only time limits, so it judges nothing. Several entries stay queued for one more
+    /// batch; a second time limit in a row halves them, and a half which runs into it is halved at once. An entry
+    /// alone gets one more batch of its own and leaves the queue when that does not finish either.
+    fn time_limited(&mut self, kept: &[String], minutes: Option<u64>) -> bool {
         let marks = self.time_marks();
         let tips: Vec<(String, String)> = kept
             .iter()
             .filter_map(|e| self.batch.queue_sha(e).map(|t| (e.clone(), t)))
             .collect();
-        let again = tips.iter().any(|(_, t)| marks.contains(t));
-        if let ([entry], [(_, tip)], true) = (kept, tips.as_slice(), again) {
-            let why = format!(
-                "time limit twice in a row, no check failed: {}",
-                self.state.last_red
-            );
-            self.batch.reject_as(
-                entry,
-                &cidn::Reason::Red { workflows: why },
-                crate::batch::REASON_TIME_LIMIT,
-            );
-            let tip = tip.clone();
-            self.drop_time_mark(&tip);
+        let limit = minutes.map_or_else(|| "its time limit".to_owned(), |m| format!("{m} minutes"));
+        if let ([entry], [(_, tip)]) = (kept, tips.as_slice()) {
+            let before = marks.get(tip).copied();
+            if before == Some(1) {
+                let why = format!(
+                    "did not finish in {limit} twice, alone; it judged nothing and is out of the queue"
+                );
+                self.batch.set_aside(
+                    entry,
+                    crate::batch::REASON_TIME_LIMIT,
+                    cidf::StatusState::Error,
+                    &why,
+                );
+                self.drop_time_mark(tip, 1);
+                return true;
+            }
+            println!("queue: time limit: {entry} alone did not finish in {limit}; it stays queued and is tried once more");
+            self.set_time_mark(tip, 1, before);
             return true;
         }
+        let again = tips.iter().any(|(_, t)| marks.contains_key(t));
         for (_, tip) in &tips {
-            if !marks.contains(tip) {
-                self.state.timed_out.insert(tip.clone());
-                let spec = format!("+{tip}:{TIMEOUT_REFS}/{tip}");
-                if self.gitq_quiet(&["push", "-q", "origin", &spec]) != 0 {
-                    eprintln!("{RUN_PREFIX}: cannot mark {tip} as ended by a time limit");
-                }
-            }
+            self.set_time_mark(tip, kept.len(), marks.get(tip).copied());
         }
         let names = kept.join(" ");
         if !again {
-            println!("queue: time limit: the checks of {names} did not end, which is no verdict; they stay queued and are tried once more in the next batch");
+            println!("queue: time limit: the checks of {names} did not finish in {limit}, which is no verdict; they stay queued and are tried once more");
             return true;
         }
-        println!("queue: time limit a second time in a row: {names} are halved to find the entry whose checks do not end");
+        println!("queue: time limit again: {names} are halved to find the entry whose checks do not finish");
         let half = kept.len() / 2;
         let a = self.process(&kept[..half]);
         let b = self.process(&kept[half..]);

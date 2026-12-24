@@ -254,36 +254,84 @@ pub fn time_limit_log(log: &str) -> bool {
             .all(time_limit_line)
 }
 
-/// Whether the red of the gating runs on `sha` is only time limits: there is a failed job, and every failed
-/// job other than `ci-verdict` has a readable log for which [`time_limit_log`] holds. A listing or a log which
-/// cannot be read is no proof, so `false`.
-pub fn red_time_limit_api(
+/// Whether one job log shows a command stopped from outside and no check which failed otherwise: the run was
+/// interrupted, or the command was killed with signal 9.
+pub fn stopped_log(log: &str) -> bool {
+    let stopped = |line: &str| {
+        line.contains("process group/job was terminated (interrupted")
+            || (red_check_regex().is_match(line) && line.contains("failed: signal: 9"))
+    };
+    log.lines().any(stopped)
+        && log
+            .lines()
+            .filter(|l| red_check_regex().is_match(l))
+            .all(|l| stopped(l) || time_limit_line(l))
+}
+
+/// A red which judged nothing about what was checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unjudged {
+    /// Every failed job ran into its time limit; the longest of them ran `minutes`, when its log tells.
+    TimeLimit { minutes: Option<u64> },
+    /// Stopped from outside: a cancelled run, an interrupted or killed command.
+    Stopped,
+}
+
+/// The seconds of the day a log line's time stamp names.
+fn second_of_day(line: &str) -> Option<u64> {
+    let time = line.split_once('T')?.1.get(..8)?;
+    let mut parts = time.split(':').map(|p| p.parse::<u64>().ok());
+    Some(parts.next()?? * 3600 + parts.next()?? * 60 + parts.next()??)
+}
+
+/// The minutes between the first and the last stamped line of a job log (less than a day).
+fn log_minutes(log: &str) -> Option<u64> {
+    let first = log.lines().find_map(second_of_day)?;
+    let last = log.lines().rev().find_map(second_of_day)?;
+    Some((last + 86400 - first) % 86400 / 60)
+}
+
+/// Whether the red of the gating runs on `sha` judged nothing: every failed job other than `ci-verdict` has a
+/// readable log for which [`time_limit_log`] or [`stopped_log`] holds, or no job failed and a run was cancelled.
+/// Anything else, and a listing or a log which cannot be read, is `None`: the other readings of a red decide.
+pub fn unjudged_red_api(
     api: &dyn Api,
     repo: &RepoId,
     sha: &str,
     batch_ref: &str,
     workflows: &[String],
-) -> bool {
-    let Some(runs) = runs_on(api, repo, sha) else {
-        return false;
-    };
-    let mut n = 0usize;
+) -> Option<Unjudged> {
+    let runs = runs_on(api, repo, sha)?;
+    let (mut limited, mut stopped, mut cancelled, mut failed) = (0usize, false, false, false);
+    let mut minutes = None;
     for run in runs_of(&runs, batch_ref, workflows) {
         if matches!(run.status.as_str(), "success" | "skipped") {
             continue;
         }
-        let Some(jobs) = api.run_jobs(repo, run.id).ok().flatten() else {
-            return false;
-        };
+        cancelled |= run.status.as_str() == "cancelled";
+        failed |= matches!(run.status.as_str(), "failure" | "error");
+        let jobs = api.run_jobs(repo, run.id).ok().flatten()?;
         for job in jobs.iter().filter(|j| is_verdict_job(j)) {
             let log = || api.job_log(repo, job.id).ok().flatten();
-            match log().or_else(log) {
-                Some(b) if time_limit_log(&String::from_utf8_lossy(&b)) => n += 1,
-                _ => return false,
+            let bytes = log().or_else(log)?;
+            let text = String::from_utf8_lossy(&bytes);
+            if time_limit_log(&text) {
+                limited += 1;
+                minutes = minutes.max(log_minutes(&text));
+            } else if stopped_log(&text) {
+                stopped = true;
+            } else {
+                return None;
             }
         }
     }
-    n > 0
+    if stopped || (limited == 0 && cancelled && !failed) {
+        Some(Unjudged::Stopped)
+    } else if limited > 0 {
+        Some(Unjudged::TimeLimit { minutes })
+    } else {
+        None
+    }
 }
 
 /// Whether a job log is the whole story of a job that never ran a step: after stripping each line's leading

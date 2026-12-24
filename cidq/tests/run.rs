@@ -585,6 +585,7 @@ fn cfg_for(_f: &Fixture, lander: &str) -> Config {
         git_name: "t".to_owned(),
         git_email: "t@invalid".to_owned(),
         automation_trailer: "Queue-Automation: test".to_owned(),
+        rules: None,
     }
 }
 
@@ -996,10 +997,10 @@ fn two_reds(tip: &str, log: Option<&str>) -> Script {
     script
 }
 
-/// A job whose runner was lost leaves no log: such a red is run again once, then it stands, and the rejection
-/// says that the log was not readable.
+/// A job whose runner was lost leaves no log: such a red is run again once, and after that it is still no
+/// verdict: nothing is rejected, the refs stay queued.
 #[test]
-fn a_red_with_an_unreadable_log_is_run_again_exactly_once() {
+fn a_red_with_an_unreadable_log_is_run_again_once_and_rejects_nobody() {
     let f = Fixture::new();
     let tip = f.add_queue("a", "a.txt", 1);
     let lander = f.lander("ok");
@@ -1012,14 +1013,10 @@ fn a_red_with_an_unreadable_log_is_run_again_exactly_once() {
         &clock,
         cfg_for(&f, &lander),
     );
-    assert!(q.process(&["a".to_owned()]));
+    assert!(!q.process(&["a".to_owned()]));
     assert_eq!(forge.with(|s| s.dispatches.len()), 2, "run again once");
-    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
-    assert!(
-        sink.joined().contains("log not readable"),
-        "{}",
-        sink.joined()
-    );
+    assert!(f.origin_ref("refs/heads/queue/a").is_some());
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_none());
 }
 
 /// The one repeat of a tree is used up for the queue run that follows: the mark is in the forge.
@@ -1032,7 +1029,7 @@ fn a_restarted_queue_does_not_repeat_the_red_of_a_tree_again() {
         let sink = TestSink::default();
         let clock = FakeClock::new();
         let (mut q, _) = queue_run(&f, two_reds(&tip, log), &sink, &clock, cfg_for(&f, &lander));
-        assert!(q.process(&["a".to_owned()]));
+        assert_eq!(q.process(&["a".to_owned()]), log.is_some());
         let tree = git_in(&f.work, &["rev-parse", &format!("{tip}^{{tree}}")]);
         let mark = format!("refs/queue-retried/{tree}");
         assert!(f.origin_ref(&mark).is_some(), "{:?}", f.origin_refs());
@@ -1045,7 +1042,7 @@ fn a_restarted_queue_does_not_repeat_the_red_of_a_tree_again() {
         let sink = TestSink::default();
         let (mut q, forge) =
             queue_run(&f, two_reds(&tip, log), &sink, &clock, cfg_for(&f, &lander));
-        assert!(q.process(&["a".to_owned()]));
+        assert_eq!(q.process(&["a".to_owned()]), log.is_some());
         assert_eq!(forge.with(|s| s.dispatches.len()), 1, "not run again");
         assert!(!sink.joined().contains("forge connection reset"));
     }
@@ -1918,7 +1915,8 @@ fn a_time_limit_is_no_verdict_and_the_second_in_a_row_leaves_the_queue() {
         .is_some());
     assert!(marks(&f).is_empty());
     assert!(
-        sink.joined().contains("time limit twice in a row"),
+        sink.joined()
+            .contains("did not finish in 45 minutes twice, alone"),
         "{}",
         sink.joined()
     );
@@ -2018,4 +2016,145 @@ fn the_checks_of_a_batch_whose_queue_run_is_gone_are_cancelled_and_no_others() {
     for kept in ["200-1", "300-1", "by-hand"] {
         assert!(refs.contains(&format!("queue-batch/{kept}")), "{refs}");
     }
+}
+
+#[test]
+fn a_stop_from_outside_judges_nothing_and_leaves_no_mark() {
+    let killed = "2026-12-24T17:00:00Z ccid: check verify failed: the command [\"x\"] failed: signal: 9 (SIGKILL)\n";
+    for (run_status, job_status, log) in [
+        ("failure", "failure", Some(killed)),
+        ("cancelled", "cancelled", None),
+    ] {
+        let f = Fixture::new();
+        let tip = f.add_queue("a", "a.txt", 1);
+        let lander = f.lander("ok");
+        let mut script = Script::default();
+        script.runs = vec![run_json(7, "ci.yml", run_status, &bref(1), &tip)];
+        script
+            .jobs
+            .insert(7, vec![job_json(71, 7, "verify", job_status)]);
+        if let Some(log) = log {
+            script.logs.insert(71, log.to_owned());
+        }
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+        assert!(!q.process(&["a".to_owned()]), "{run_status}");
+        assert_eq!(forge.with(|s| s.dispatches.len()), 1);
+        assert!(f.origin_ref("refs/heads/queue/a").is_some(), "{run_status}");
+        assert!(marks(&f).is_empty());
+    }
+}
+
+/// A search which a queue run left in the middle goes on: a marked batch which does not finish is halved at once,
+/// and each entry left alone gets its one more batch before it may leave.
+#[test]
+fn a_marked_batch_is_halved_at_once_and_nobody_leaves_on_the_first_time_alone() {
+    let f = Fixture::new();
+    let a = f.add_queue("a", "a.txt", 1);
+    let b = f.add_queue("b", "b.txt", 2);
+    for tip in [&a, &b] {
+        let mark = format!("{tip}:refs/queue-timeouts/{tip}/2");
+        git_in(&f.work, &["push", "-q", "origin", &mark]);
+    }
+    let lander = f.lander("ok");
+    let mut script = limited(&a, 3, LIMIT_LOG);
+    for run in &mut script.runs {
+        run["commit_sha"] = json!(a.clone());
+    }
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    assert!(q.process(&["a".to_owned(), "b".to_owned()]));
+    assert_eq!(
+        forge.with(|s| s.dispatches.len()),
+        3,
+        "the batch and each half"
+    );
+    for name in ["a", "b"] {
+        assert!(f.origin_ref(&format!("refs/heads/queue/{name}")).is_some());
+    }
+    let left = marks(&f);
+    assert!(
+        left.len() == 2 && left.iter().all(|m| m.ends_with("/1") || m.contains("/1 ")),
+        "{left:?}"
+    );
+}
+
+/// The list and the rules on main, and a `verifysig` of the test's own which finds nothing.
+fn with_rules(f: &Fixture, cfg: &mut Config, list: Option<&str>) {
+    let stub = f.work.parent().unwrap().join("verifysig-stub");
+    exec_file(&stub, "#!/bin/sh\nexit 0\n");
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    write(&f.work.join("rules.toml"), "# rules\n");
+    if let Some(list) = list {
+        write(&f.work.join("unsigned.json"), list);
+    }
+    git_in(&f.work, &["add", "-A"]);
+    git_in(&f.work, &["commit", "-q", "-m", "rules"]);
+    git_in(&f.work, &["push", "-q", "origin", "main"]);
+    cfg.rules = Some(cidq::landcheck::Rules {
+        signatures: "rules.toml".to_owned(),
+        unsigned_paths: "unsigned.json".to_owned(),
+        program: stub.display().to_string(),
+    });
+}
+
+#[test]
+fn every_entry_with_a_commit_that_may_not_land_is_set_aside_and_the_others_go_on() {
+    let f = Fixture::new();
+    let lander = f.lander("ok");
+    let mut cfg = cfg_for(&f, &lander);
+    with_rules(
+        &f,
+        &mut cfg,
+        Some(r#"{"trailers":{"May: yes":["good.txt"]}}"#),
+    );
+    let bad = f.add_queue("bad", "bad.txt", 1);
+    let worse = f.add_queue("worse", "worse.txt", 2);
+    git_in(&f.work, &["checkout", "-q", "--detach", "origin/main"]);
+    write(&f.work.join("good.txt"), "good");
+    git_in(&f.work, &["add", "good.txt"]);
+    git_in(&f.work, &["commit", "-q", "-m", "good\n\nMay: yes"]);
+    git_in(
+        &f.work,
+        &["push", "-q", "origin", "HEAD:refs/heads/queue/good"],
+    );
+    let good = git_in(&f.work, &["rev-parse", "HEAD"]);
+    let mut script = Script::default();
+    script.runs = vec![run_json(7, "ci.yml", "success", &bref(1), &good)];
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg);
+    let refs: Vec<String> = ["bad", "good", "worse"].map(str::to_owned).to_vec();
+    assert!(q.process(&refs), "{}", sink.joined());
+    assert_eq!(
+        forge.with(|s| s.dispatches.len()),
+        1,
+        "one batch, of the good one"
+    );
+    for (name, tip) in [("bad", &bad), ("worse", &worse)] {
+        assert!(f
+            .origin_ref(&format!("refs/heads/queue-rejected/{name}"))
+            .is_some());
+        assert!(f
+            .origin_ref(&format!("refs/queue-reasons/{tip}/signature"))
+            .is_some());
+    }
+    assert!(f.origin_ref("refs/heads/queue/good").is_none(), "landed");
+}
+
+#[test]
+fn a_look_which_cannot_be_made_sets_nobody_aside() {
+    let f = Fixture::new();
+    let lander = f.lander("ok");
+    let mut cfg = cfg_for(&f, &lander);
+    with_rules(&f, &mut cfg, None);
+    f.add_queue("a", "a.txt", 1);
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
+    assert!(!q.process(&["a".to_owned()]));
+    assert_eq!(forge.with(|s| s.dispatches.len()), 0);
+    assert!(f.origin_ref("refs/heads/queue/a").is_some());
 }
