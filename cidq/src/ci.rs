@@ -805,9 +805,22 @@ pub fn runs_of_api(
 }
 
 /// Cancel the batch's remaining runs on `sha`: every run of `batch_ref` that still goes (not success, failure,
-/// error, cancelled or skipped). A refused cancel is only said, as its [`cidn::Notice`]. With no batch ref
+/// error, cancelled or skipped) and is verified as that batch's run: the dispatched workflow is a gating
+/// workflow for the batch (never the queue's own `queue.yml`), the run's commit is `sha`, and its ref is
+/// the full batch ref. A refused cancel is only said, as its [`cidn::Notice`]. With no batch ref
 /// nothing is cancelled. Returns the notices said.
 pub fn cancel_runs(api: &dyn Api, repo: &RepoId, sha: &str, batch_ref: &str) -> Vec<cidn::Notice> {
+    cancel_runs_workflows(api, repo, sha, batch_ref, &[])
+}
+
+/// [`cancel_runs`] narrowed to runs of one of `workflows` (empty: every workflow but `queue.yml`).
+pub fn cancel_runs_workflows(
+    api: &dyn Api,
+    repo: &RepoId,
+    sha: &str,
+    batch_ref: &str,
+    workflows: &[String],
+) -> Vec<cidn::Notice> {
     if batch_ref.is_empty() {
         return Vec::new();
     }
@@ -815,8 +828,11 @@ pub fn cancel_runs(api: &dyn Api, repo: &RepoId, sha: &str, batch_ref: &str) -> 
     let Some(runs) = runs_on(api, repo, sha) else {
         return said;
     };
-    for run in runs_of(&runs, batch_ref, &[]) {
+    for run in runs_of(&runs, batch_ref, workflows) {
         if is_finished(&run.status) {
+            continue;
+        }
+        if run.commit != sha || run.git_ref != batch_ref || run.workflow == "queue.yml" {
             continue;
         }
         match api.cancel_run(repo, run.id) {

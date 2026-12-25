@@ -34,9 +34,15 @@ const TIMEOUT_REFS: &str = "refs/queue-timeouts";
 /// The workflow whose runs are queue runs.
 const QUEUE_WORKFLOW: &str = "queue.yml";
 
-/// The queue run which made the batch ref `queue-batch/<run id>-<seq>`; `None` for a ref of another shape.
+/// The queue run which made the batch ref `queue-batch/<run id>-<seq>`; `None` for a ref of another
+/// shape. The digits are the whole name either side of the dash: a numeric branch name alone, a seq
+/// with a dot, or a name with a second dash is no batch ref a queue run made.
 fn batch_owner(batch_ref: &str) -> Option<u64> {
-    let (run, seq) = batch_ref.strip_prefix("queue-batch/")?.split_once('-')?;
+    let rest = batch_ref.strip_prefix("queue-batch/")?;
+    let (run, seq) = rest.split_once('-')?;
+    if seq.contains('-') {
+        return None;
+    }
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     (digits(run) && digits(seq))
         .then(|| run.parse().ok())
@@ -532,18 +538,51 @@ impl<'a> QueueRun<'a> {
             if !gone {
                 continue;
             }
-            let said = ci::cancel_runs(&*self.api, &self.repo, sha, batch_ref);
+            let said = ci::cancel_runs_workflows(
+                &*self.api,
+                &self.repo,
+                sha,
+                batch_ref,
+                &self.cfg.ci_list(),
+            );
             if !said.is_empty() {
                 println!(
                     "queue: queue run {owner} is gone and left the checks of {batch_ref} going"
                 );
             }
+            let failed = said
+                .iter()
+                .any(|n| matches!(n, cidn::Notice::CancelRunFailed { .. }));
             for notice in said {
                 self.say_notice(&notice);
             }
-            // The dead batch's ref goes too: a fast-forward batch made again has the same commit, and the lander
-            // would read the runs of the dead ref.
-            let _ = self.gitq_quiet(&["push", "-q", "origin", &format!(":refs/heads/{batch_ref}")]);
+            // A still-going run on the ref which is not a verified batch check (the queue's
+            // own workflow, another commit, a short ref) keeps the ref: it was never this
+            // batch's to cancel, and deleting under it would lose it without a cancel.
+            let unverified_left = ci::runs_on(&*self.api, &self.repo, sha).is_some_and(|runs| {
+                runs.iter().any(|r| {
+                    r.git_ref == *batch_ref
+                        && !ci::is_finished(&r.status)
+                        && (r.workflow == QUEUE_WORKFLOW
+                            || !self.cfg.ci_list().contains(&r.workflow))
+                })
+            });
+            if failed || unverified_left {
+                // A cancel the forge refused is kept for another try: the ref stays, so the
+                // next round cancels again instead of losing the runs under a deleted ref.
+                continue;
+            }
+            // The dead batch's ref goes too, only while it still is the sha that was checked:
+            // a fast-forward batch made again has the same commit, and the lander would read
+            // the runs of the dead ref.
+            let lease = format!("--force-with-lease=refs/heads/{batch_ref}:{sha}");
+            let _ = self.gitq_quiet(&[
+                "push",
+                "-q",
+                &lease,
+                "origin",
+                &format!(":refs/heads/{batch_ref}"),
+            ]);
         }
     }
 

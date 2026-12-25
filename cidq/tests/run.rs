@@ -2059,6 +2059,51 @@ fn the_checks_of_a_batch_whose_queue_run_is_gone_are_cancelled_and_no_others() {
     }
 }
 
+/// A cancel the forge refuses keeps the dead batch's ref for another try, and a run of
+/// `queue.yml` itself on the batch ref is never cancelled.
+#[test]
+fn a_refused_cancel_keeps_the_dead_batch_for_another_try() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    for r in ["100-1", "100-3"] {
+        git_in(
+            &f.work,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{tip}:refs/heads/queue-batch/{r}"),
+            ],
+        );
+    }
+    let mut script = Script::default();
+    script.runs = vec![
+        run_json(11, "ci.yml", "running", "queue-batch/100-1", &tip),
+        run_json(13, "queue.yml", "running", "queue-batch/100-3", &tip),
+        run_json(15, "ci.yml", "success", &bref(1), &tip),
+    ];
+    script.cancel_refused = vec![11];
+    script.run_by_id.insert(
+        100,
+        run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
+    );
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    assert!(q.process(&["a".to_owned()]), "{}", sink.joined());
+    assert_eq!(forge.with(|s| s.cancelled.clone()), vec![11]);
+    let refs = f.origin_refs().join("\n");
+    assert!(
+        refs.contains("queue-batch/100-1"),
+        "the refused cancel keeps its ref: {refs}"
+    );
+    assert!(
+        refs.contains("queue-batch/100-3"),
+        "the queue's own run is no batch check to cancel: {refs}"
+    );
+}
+
 #[test]
 fn a_stop_from_outside_is_set_aside_and_leaves_no_mark() {
     let killed = "2026-12-24T17:00:00Z ccid: check verify failed: the command [\"x\"] failed: signal: 9 (SIGKILL)\n";
