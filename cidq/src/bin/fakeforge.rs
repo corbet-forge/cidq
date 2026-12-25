@@ -418,6 +418,14 @@ mod tests {
             .collect()
     }
 
+    // The count of PATCHes is one static of this process, and the tests run in parallel: a test which sends one takes
+    // this lock, so that it never counts against the `patch_fail_after` of another.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn a_missing_or_wrong_token_is_refused_and_token_or_bearer_is_accepted() {
         let script = json!({"token": "s3cret"});
@@ -478,6 +486,7 @@ mod tests {
 
     #[test]
     fn a_protection_rule_is_read_and_a_patch_logs_its_body() {
+        let _serial = serial();
         PATCHES.store(0, std::sync::atomic::Ordering::SeqCst);
         let script = json!({
             "token": "tok",
@@ -535,6 +544,7 @@ mod tests {
 
     #[test]
     fn serve_logs_a_patch_body_between_markers() {
+        let _serial = serial();
         let script = json!({"token": "tok", "protection": {"push_whitelist_usernames": []}});
         let body = "{\n  \"push_whitelist_usernames\": [\n    \"ann\"\n  ]\n}";
         let request = format!(
