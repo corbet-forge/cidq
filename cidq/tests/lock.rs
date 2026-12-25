@@ -111,10 +111,6 @@ impl Fixture {
             ],
         );
     }
-
-    fn head(&self) -> String {
-        git_in(&self.work, &["rev-parse", "HEAD"])
-    }
 }
 
 /// Two readers both see no lock and both try to take it: the create-only push lets one win.
