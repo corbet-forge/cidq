@@ -8,7 +8,8 @@
 #
 # A shell holder and a Rust contender (and the reverse) run against ONE bare origin: one holder at a time, the
 # stale lock removed, the simultaneous-push rule, a non-numeric ref. After every step the origin's lock refs and
-# the say lines are compared; both sides must agree.
+# the say lines are compared; both sides must agree. Note: an older version does not see the one shared lock
+# (refs/meta/queue-lock): before switching versions, or going back, let the old workers finish.
 #
 # What is compared, per scenario: the origin's refs/queue-lock/* holdership after every step, each side's say
 # lines, and whether each acquire took the lock. What is NOT compared: wall-clock timing (the drain cases run
