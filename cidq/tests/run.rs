@@ -5628,6 +5628,31 @@ fn the_verdict_of_a_tree_is_the_last_one() {
     }
 }
 
+/// The lander finds the commit a batch was built on under the batch's record.
+#[test]
+fn the_record_of_a_batch_stands_on_the_main_it_was_built_on() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    let main = git_in(&f.origin, &["rev-parse", "main"]);
+    let lander = f.root.join("asks.sh");
+    exec_file(
+        &lander,
+        &format!(
+            "#!/bin/sh\ngit -C {origin} rev-parse \"refs/queue-batches/$QUEUE_BATCH_REF^@\" > {out}\nexit 1\n",
+            origin = f.origin.display(),
+            out = f.root.join("base").display()
+        ),
+    );
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let cfg = cfg_for(&f, &lander.to_string_lossy());
+    let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
+    answer_by_entries(&sink, &forge, |_| "green");
+    let _ = q.round(&["a".to_owned()]);
+    let base = std::fs::read_to_string(f.root.join("base")).unwrap();
+    assert_eq!(base.trim(), main, "{}", sink.joined());
+}
+
 /// Main needs both: neither is green alone.
 #[test]
 fn two_entries_which_repair_main_together_land_together() {
@@ -5861,6 +5886,49 @@ fn an_entry_pushed_again_before_the_end_of_the_round_is_not_rejected() {
     let new = new.lock().unwrap().clone();
     assert_eq!(f.origin_ref("refs/heads/queue/a"), Some(new));
     assert!(rejected(&f, "b"), "{}", sink.joined());
+}
+
+/// A run which has to stop hands over to a first attempt only when an entry left the queue in it; the cap of 50 rounds
+/// ends in the same call.
+#[test]
+fn a_handover_counts_the_attempt_unless_something_moved() {
+    for (moved, attempt) in [(false, "2"), (true, "1")] {
+        let f = Fixture::new();
+        f.add_queue("a", "a.txt", 1);
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg_for(&f, "false"));
+        q.state.moved = moved;
+        assert!(cidq::lock::Run::handover(&mut q, &["a".to_owned()]));
+        assert_eq!(follow_ups(&forge), [attempt]);
+    }
+}
+
+/// `a` lands and the forge refuses to delete its ref: the landing stands, and the round failed for a fault of its own, so
+/// that also on a red main a run follows.
+#[test]
+fn a_refused_delete_after_a_landing_fails_the_round() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    exec_file(
+        &f.origin.join("hooks/pre-receive"),
+        "#!/bin/sh\nwhile read -r _ new name; do case $name:$new in refs/heads/queue/*:0000*) exit 1 ;; esac; done\n",
+    );
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(
+        &f,
+        Script::default(),
+        &sink,
+        &clock,
+        cfg_for(&f, &f.lander("ok")),
+    );
+    answer_by_entries(&sink, &forge, |_| "green");
+    let out = q.round(&["a".to_owned()]);
+    assert_eq!(git_in(&f.origin, &["rev-parse", "main"]), tip);
+    assert_eq!(out.kept, ["a"]);
+    assert_eq!(out.refusals, ["a"], "{}", sink.joined());
+    assert!(q.state.fault);
 }
 
 /// The attempts of the queue runs which were started.

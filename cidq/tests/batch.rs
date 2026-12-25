@@ -1528,3 +1528,23 @@ fn a_checkout_which_cannot_reach_main_builds_nothing() {
     assert!(f.origin_ref("refs/heads/queue/plain1").is_some());
     assert!(f.origin_ref("refs/heads/queue-rejected/plain1").is_none());
 }
+
+/// The forge refuses the delete and then does not answer: nothing says that the ref is gone, so it is a refusal.
+#[test]
+fn a_failed_delete_nobody_can_look_at_is_a_refusal() {
+    let f = signed_fixture();
+    let sig1 = f.origin_ref("refs/heads/queue/sig1").unwrap();
+    git_in(
+        &f.work,
+        &["push", "-q", "origin", &format!("{sig1}:refs/heads/main")],
+    );
+    f.fetch();
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    exec_file(
+        &f.origin.join("hooks/pre-receive"),
+        "#!/bin/sh\nmv \"$GIT_DIR/HEAD\" \"$GIT_DIR/HEAD.gone\"\nexit 1\n",
+    );
+    b.landed_cleanup_at(&["sig1".to_owned()], &[Some(sig1.clone())]);
+    assert_eq!(b.build_refused(), ["sig1"]);
+}
