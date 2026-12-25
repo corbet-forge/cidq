@@ -99,16 +99,9 @@ fn main() {
             );
         }
         "acquire-race" => {
-            // The first read is empty (both runs looked while no lock existed), later reads are real.
-            let first = std::cell::Cell::new(true);
-            let refs = |g: &Gitq| -> Vec<String> {
-                if first.replace(false) {
-                    Vec::new()
-                } else {
-                    lock_refs(g)
-                }
-            };
-            let taken = cidq::lock::acquire_race(&mut driver, &git, id, &refs);
+            // Both runs read no shared lock and try to create it at once (the
+            // barrier between the read and the create, in `acquire_with`).
+            let taken = cidq::lock::acquire_race(&mut driver, &git, id, &|| {});
             println!("{}", if taken { "taken" } else { "busy" });
         }
         "release" => lock_release(&git, id),

@@ -125,18 +125,13 @@ fn two_readers_both_seeing_no_lock_only_one_wins() {
         let barrier = barrier.clone();
         handles.push(std::thread::spawn(move || {
             let mut run = Stub::new(&["10", "20"], &[]);
-            // The first read is the empty one both see (the barrier holds both
-            // there); later reads are real, as after the rival pushed.
-            let first = std::cell::Cell::new(true);
-            let refs = |g: &Gitq| -> Vec<String> {
-                if first.replace(false) {
-                    barrier.wait();
-                    Vec::new()
-                } else {
-                    lock_refs(g)
-                }
+            // The barrier lies between the read of the SHARED lock and its
+            // creation: both read "no lock" in `acquire_with`, wait here, and
+            // only then try to create it — exactly one create wins.
+            let between = || {
+                barrier.wait();
             };
-            acquire_race(&mut run, &gitq, me, &refs)
+            acquire_race(&mut run, &gitq, me, &between)
         }));
     }
     let results: Vec<bool> = handles.into_iter().map(|h| h.join().unwrap()).collect();

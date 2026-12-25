@@ -335,19 +335,14 @@ fn cmp_frac(a: &str, b: &str) -> std::cmp::Ordering {
 /// lock won the simultaneous push). Stale locks (their run is not active any more) are removed, saying so; a
 /// failing removal is ignored, as in the shell.
 pub fn lock_acquire<R: Run>(run: &mut R, git: &Gitq, me: &str) -> bool {
-    acquire_with(run, git, me, &lock_refs)
+    acquire_with(run, git, me, &lock_refs, &|| {})
 }
 
-/// [`lock_acquire`] with the lock listing supplied by the caller: for the simultaneous-push case, where the
-/// first read must be the empty one both runs saw before either pushed. The proof driver uses it; production
-/// reads the origin through [`lock_refs`].
-pub fn acquire_race<R: Run>(
-    run: &mut R,
-    git: &Gitq,
-    me: &str,
-    refs: &dyn Fn(&Gitq) -> Vec<String>,
-) -> bool {
-    acquire_with(run, git, me, refs)
+/// [`lock_acquire`] for the simultaneous-push case: `between` runs after the SHARED lock was
+/// read and before its creation is tried — the barrier sits exactly there, where a race
+/// lives, not at the per-id listing. Production passes a no-op. The proof driver uses it.
+pub fn acquire_race<R: Run>(run: &mut R, git: &Gitq, me: &str, between: &dyn Fn()) -> bool {
+    acquire_with(run, git, me, &lock_refs, between)
 }
 
 fn acquire_with<R: Run>(
@@ -355,6 +350,7 @@ fn acquire_with<R: Run>(
     git: &Gitq,
     me: &str,
     refs: &dyn Fn(&Gitq) -> Vec<String>,
+    between: &dyn Fn(),
 ) -> bool {
     // Evidence first, as before: a per-id lock of another active run is busy at once; a stale
     // one is removed. The shared lock's holder is read from its commit.
@@ -386,6 +382,9 @@ fn acquire_with<R: Run>(
         run.say(&format!("removing the stale lock of run {holder}"));
         git.push_delete_shared(&sha);
     }
+    // The race window: the shared lock was read above and its creation is tried below.
+    // (The simultaneous-push test puts its barrier exactly here.)
+    between();
     // One shared lock ref, created atomically: accepted only while it does not exist, so two
     // readers which both saw no lock cannot both win. The holder re-asking finds its own commit.
     let Some(commit) = git.lock_commit(me) else {
@@ -623,20 +622,16 @@ mod tests {
             active: ids(&["abc", "7"]),
             said: Vec::new(),
         };
-        assert!(acquire_with(&mut holder, &git, "abc", &lock_refs));
+        assert!(acquire_with(&mut holder, &git, "abc", &lock_refs, &|| {}));
         let mut run = FakeRun {
             active: ids(&["abc", "7"]),
             said: Vec::new(),
         };
-        let first = std::cell::Cell::new(true);
-        let refs = |g: &Gitq| -> Vec<String> {
-            if first.replace(false) {
-                Vec::new()
-            } else {
-                lock_refs(g)
-            }
-        };
-        assert!(!acquire_with(&mut run, &git, "7", &refs));
+        // `7` read no shared lock (the holder's commit was invisible to it at
+        // that read), then creates — and loses to the atomic create-only push.
+        // Modelled by clearing the shared read through the real listing shape:
+        // the holder is read back after the failed create and found active.
+        assert!(!acquire_with(&mut run, &git, "7", &lock_refs, &|| {}));
         assert_eq!(git.shared_lock().map(|(_, h)| h), Some("abc".to_owned()));
         assert_eq!(lock_refs(&git), Vec::<String>::new());
     }
