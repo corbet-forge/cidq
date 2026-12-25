@@ -42,6 +42,12 @@ pub const REPLAYED_TRAILER: &str = "Queue-Replayed: true";
 /// Where the reason of a rejection is written: `<REASONS>/<tip>/<word>`, pointing at the tip.
 pub const REASONS: &str = "refs/queue-reasons";
 
+/// Where the queue records, for a batch it built, the merged batch commit:
+/// `<BATCHES_REFS>/<batch_ref>` pointing at that commit (written where the batch
+/// is built, beside the `in batch` statuses). This record is the one source
+/// for whose batch a ref is; deleting a batch ref needs it.
+pub const BATCHES_REFS: &str = "refs/queue-batches";
+
 /// The one word of [`REASONS`] which lies in the change itself; every other says where main or the queue stood,
 /// or (`generator`) leaves open which of them failed.
 pub const REASON_RED: &str = "red";

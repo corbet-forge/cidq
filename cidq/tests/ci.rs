@@ -16,9 +16,10 @@ use cidf::http::{Method, Request, Response};
 use cidf::testing::FakeForgejo;
 use cidf::{connect, Api, Forge, Kind, RepoId, Token};
 use cidq::ci::{
-    cancel_orphans, cancel_runs, did_not_run_log, failed_job, fault_jobs, own_red, own_red_api,
-    red_jobs, red_transient, settle_faults, stalled_red, transient_log, verdict, wait_ci, CiConfig,
-    Clock, RedLogs, SettleOutcome, SystemClock, WaitOutcome,
+    cancel_orphans, cancel_snapshot_runs, did_not_run_log, failed_job, fault_jobs, own_red,
+    own_red_api, red_jobs, red_transient, runs_on, settle_faults, stalled_red, transient_log,
+    verdict, wait_ci, BatchSnapshot, CiConfig, Clock, RedLogs, SettleOutcome, SystemClock,
+    WaitOutcome,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -124,6 +125,7 @@ fn repo() -> RepoId {
 fn config(workflows: &[&str], wait_secs: u64, poll_secs: u64) -> CiConfig {
     CiConfig {
         token: None,
+        recorded: None,
         workflows: workflows.iter().map(|s| s.to_string()).collect(),
         ci_wait: Duration::from_secs(wait_secs),
         poll: Duration::from_secs(poll_secs),
@@ -549,12 +551,6 @@ fn case_2_a_failed_job_is_red_at_once_and_cancels_only_the_batch_run() {
         dispatched(7, "ci.yml", "queue-batch/9-1"),
         hr(8, "ci.yml", "running", "hold/demo/x"),
     ];
-    script
-        .branch_heads
-        .insert("queue-batch/9-1".to_owned(), SHA.to_owned());
-    script
-        .statuses
-        .push(("queue".to_owned(), "in batch queue-batch/9-1".to_owned()));
     script.jobs.insert(
         7,
         vec![
@@ -603,12 +599,14 @@ fn case_2_a_failed_job_is_red_at_once_and_cancels_only_the_batch_run() {
 
     let clock = FakeClock::new();
     let mut said = new_said();
+    let mut cfg9 = config(&["ci.yml"], 4, 1);
+    cfg9.recorded = Some(SHA.to_owned());
     let outcome = wait_ci(
         &*api,
         &repo(),
         SHA,
         "queue-batch/9-1",
-        &config(&["ci.yml"], 4, 1),
+        &cfg9,
         &clock,
         &mut said.sink(),
     );
@@ -637,7 +635,7 @@ fn case_2_a_failed_job_is_red_at_once_and_cancels_only_the_batch_run() {
         &repo(),
         SHA,
         "queue-batch/9-1",
-        &config(&["ci.yml"], 4, 1),
+        &cfg9,
         &clock,
         &mut said2.sink(),
     );
@@ -672,9 +670,10 @@ fn case_2_a_failed_job_is_red_at_once_and_cancels_only_the_batch_run() {
 }
 
 /// Only the queue's own dispatch on the full batch ref is verified as the batch's run and
-/// cancelled: a tag of the same short name, an unrelated push, a payload naming another ref,
-/// a batch ref which is not the queue's (no branch head, no `in batch` record), and a record
-/// that cannot be read all keep their runs.
+/// cancelled, decided from the one snapshot: a tag of the same short name, an
+/// unrelated push, a payload naming another ref, a batch head that moved, and
+/// a missing record (the queue-batches ref is the one source of whose batch
+/// it is, not the commit status) all keep their runs.
 #[test]
 fn only_a_verified_dispatched_batch_run_is_cancelled() {
     let batch = "queue-batch/9-1";
@@ -697,47 +696,36 @@ fn only_a_verified_dispatched_batch_run_is_cancelled() {
         other_ref,
         missing_payload,
     ];
-    script.branch_heads.insert(batch.to_owned(), SHA.to_owned());
-    script
-        .statuses
-        .push(("queue".to_owned(), format!("in batch {batch}")));
     let forge = Scripted::new(script);
     let api = forge.api();
-    assert!(cancel_runs(&*api, &repo(), SHA, batch).len() == 1);
+    let snap = |recorded: Option<&str>, head: Option<&str>| BatchSnapshot {
+        batch_ref: batch.to_owned(),
+        recorded: recorded.map(str::to_owned),
+        head: head.map(str::to_owned),
+        runs: runs_on(&*api, &repo(), SHA),
+        jobs: Default::default(),
+    };
+    let wf = vec!["ci.yml".to_owned()];
+    assert!(cancel_snapshot_runs(&*api, &repo(), &snap(Some(SHA), Some(SHA)), &wf).len() == 1);
     assert_eq!(forge.with(|s| s.cancelled.clone()), vec![1]);
 
-    // The batch ref is not ours: no branch head names the commit and no record names the batch.
-    forge.with(|s| {
-        s.cancelled.clear();
-        s.branch_heads.clear();
-        s.statuses.clear();
-    });
-    assert!(cancel_runs(&*api, &repo(), SHA, batch).is_empty());
+    // The batch ref is not ours: no record names this commit. The commit
+    // status which used to be read for this is not consulted any more.
+    forge.with(|s| s.cancelled.clear());
+    assert!(cancel_snapshot_runs(&*api, &repo(), &snap(None, Some(SHA)), &wf).is_empty());
     assert!(forge.with(|s| s.cancelled.clone()).is_empty());
 
     // Only the branch head: the record the queue wrote is missing.
-    forge.with(|s| {
-        s.branch_heads.insert(batch.to_owned(), SHA.to_owned());
-    });
-    assert!(cancel_runs(&*api, &repo(), SHA, batch).is_empty());
-    assert!(forge.with(|s| s.cancelled.clone()).is_empty());
+    assert!(cancel_snapshot_runs(&*api, &repo(), &snap(None, Some(SHA)), &wf).is_empty());
 
     // Only the record: the branch head moved to another commit.
-    forge.with(|s| {
-        s.branch_heads
-            .insert(batch.to_owned(), SHA_OTHER.to_owned());
-        s.statuses
-            .push(("queue".to_owned(), format!("in batch {batch}")));
-    });
-    assert!(cancel_runs(&*api, &repo(), SHA, batch).is_empty());
+    assert!(
+        cancel_snapshot_runs(&*api, &repo(), &snap(Some(SHA), Some(SHA_OTHER)), &wf).is_empty()
+    );
     assert!(forge.with(|s| s.cancelled.clone()).is_empty());
 
-    // The record cannot be read: nothing verifies.
-    forge.with(|s| {
-        s.branch_heads.insert(batch.to_owned(), SHA.to_owned());
-        s.statuses_unreadable = true;
-    });
-    assert!(cancel_runs(&*api, &repo(), SHA, batch).is_empty());
+    // The record cannot be read (no snapshot of it): nothing verifies.
+    assert!(cancel_snapshot_runs(&*api, &repo(), &snap(None, Some(SHA)), &wf).is_empty());
     assert!(forge.with(|s| s.cancelled.clone()).is_empty());
 }
 
@@ -1911,7 +1899,18 @@ fn case_1_through_fake_forgejo_drives_the_real_api() {
     // The system clock exists and does not lie about ordering (no sleeping on it here).
     let system = SystemClock;
     assert!(system.now() <= Instant::now());
-    let _ = cancel_runs(&*api, &repo(), SHA, "");
+    let _ = cancel_snapshot_runs(
+        &*api,
+        &repo(),
+        &BatchSnapshot {
+            batch_ref: String::new(),
+            recorded: None,
+            head: None,
+            runs: None,
+            jobs: Default::default(),
+        },
+        &[],
+    );
 }
 
 #[test]

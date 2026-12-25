@@ -10,7 +10,7 @@
 //! fails because another run holds the lock ([`crate::lock::queue_drain`]), 1 on a missing required variable.
 //! The lander is `$QUEUE_LAND_CMD`, invoked as `sh -c '<cmd> "$1"' -- <sha>` so an arbitrary command string with
 //! arguments works exactly as the shell's `$QUEUE_LAND_CMD "$sha"`.
-use crate::batch::{Batch, BatchConfig};
+use crate::batch::{Batch, BatchConfig, BATCHES_REFS};
 use crate::ci::{self, CiVerdict, Clock, SettleOutcome, SystemClock, WaitOutcome};
 use crate::gitproc::Git;
 use crate::lock::{Gitq, Run as LockRun};
@@ -33,11 +33,73 @@ const RETRIED_REFS: &str = "refs/queue-retried";
 const TIMEOUT_REFS: &str = "refs/queue-timeouts";
 /// The workflow whose runs are queue runs.
 const QUEUE_WORKFLOW: &str = "queue.yml";
-/// Where the queue records, for a batch it built, the merged batch commit:
-/// `<BATCHES_REFS>/<batch_ref>` pointing at that commit (written where the batch
-/// is built, beside the `in batch` statuses). Deleting a batch ref needs this
-/// positive proof that the batch is ours; missing ownership never deletes.
-pub const BATCHES_REFS: &str = "refs/queue-batches";
+
+/// Proof that the batch named by a [`ci::BatchSnapshot`] is dead and may be
+/// deleted: the queue's own record still names the commit its head names,
+/// and no run on the batch ref is still going unverified. Only
+/// [`ProvenDead::from_snapshot`] can make one; the one deletion function
+/// takes this and nothing else.
+#[derive(Debug, Clone)]
+pub struct ProvenDead {
+    batch_ref: String,
+    commit: String,
+}
+
+impl ProvenDead {
+    /// Make the proof from one snapshot, or say why it refuses: anything
+    /// missing, unreadable, empty where something is expected, not ours,
+    /// moved, or still alive refuses the deletion.
+    pub fn from_snapshot(
+        snap: &ci::BatchSnapshot,
+        workflows: &[String],
+    ) -> Result<Self, &'static str> {
+        let Some(recorded) = snap.recorded() else {
+            return Err("no record that the queue built it");
+        };
+        if recorded.is_empty() {
+            return Err("the record names no commit");
+        }
+        let Some(head) = snap.head.as_deref() else {
+            return Err("the batch head is not listed");
+        };
+        if head != recorded {
+            return Err("the batch head moved off the recorded commit");
+        }
+        let Some(runs) = snap.runs.as_ref() else {
+            return Err("the runs of the batch cannot be read");
+        };
+        for run in runs
+            .iter()
+            .filter(|r| r.git_ref == snap.batch_ref && !ci::is_finished(&r.status))
+        {
+            // A still-going run that is not a verified batch check (the
+            // queue's own workflow, another workflow, another commit, a
+            // short ref, a tag of the same name, an unrelated push) was
+            // never this batch's to cancel, and deleting under it would
+            // lose it without a cancel.
+            if run.workflow == QUEUE_WORKFLOW
+                || (!workflows.is_empty() && !workflows.contains(&run.workflow))
+                || run.event != "workflow_dispatch"
+                || run.commit != recorded
+                || run.payload_ref().as_deref()
+                    != Some(format!("refs/heads/{}", snap.batch_ref).as_str())
+            {
+                return Err("a still-going run on the batch ref is not a verified batch check");
+            }
+            // The jobs of every still-going run must be PRESENT in the
+            // snapshot: an error, a missing answer or an empty listing
+            // proves nothing about the checks that were to be cancelled.
+            match snap.jobs.get(&run.id) {
+                Some(Some(jobs)) if !jobs.is_empty() => {}
+                _ => return Err("the jobs of a still-going run cannot be read"),
+            }
+        }
+        Ok(Self {
+            batch_ref: snap.batch_ref.clone(),
+            commit: recorded.to_owned(),
+        })
+    }
+}
 
 /// The queue run which made the batch ref `queue-batch/<run id>-<seq>`; `None` for a ref of another
 /// shape. The digits are the whole name either side of the dash: a numeric branch name alone, a seq
@@ -226,6 +288,7 @@ impl Config {
             ci_wait: Duration::from_secs(self.ci_wait),
             poll: Duration::from_secs(self.poll),
             token: Some(Token::new(self.token.clone())),
+            recorded: None,
             wait_all: false,
         }
     }
@@ -492,6 +555,67 @@ impl<'a> QueueRun<'a> {
         }
     }
 
+    /// Read the one snapshot of `batch_ref` on the forge: its own record,
+    /// its head's present commit (from `heads`), every run on the recorded
+    /// commit, and the jobs of every still-going run on the batch ref.
+    fn batch_snapshot(
+        &self,
+        batch_ref: &str,
+        heads: &BTreeMap<String, String>,
+        recorded: Option<String>,
+    ) -> ci::BatchSnapshot {
+        let runs = recorded
+            .as_deref()
+            .and_then(|sha| ci::runs_on(&*self.api, &self.repo, sha));
+        let mut jobs: std::collections::BTreeMap<u64, Option<Vec<cidf::Job>>> = Default::default();
+        if let Some(runs) = &runs {
+            for r in runs
+                .iter()
+                .filter(|r| r.git_ref == batch_ref && !ci::is_finished(&r.status))
+            {
+                jobs.insert(r.id, self.api.run_jobs(&self.repo, r.id).ok().flatten());
+            }
+        }
+        ci::BatchSnapshot {
+            batch_ref: batch_ref.to_owned(),
+            recorded,
+            head: heads.get(batch_ref).cloned(),
+            runs,
+            jobs,
+        }
+    }
+
+    /// The only place in the program that deletes a batch ref: the head
+    /// `queue-batch/<...>` and its record `refs/queue-batches/<...>`. It
+    /// takes a [`ProvenDead`] — proof made once, from one snapshot, by its
+    /// only constructor — and deletes leased on exactly those commits, the
+    /// record only after the head is gone. Returns whether the head went.
+    /// Delete the batch this very run just built and checked, again only
+    /// through [`ProvenDead`]: the snapshot is read now, over the commit
+    /// this run recorded for it, so a batch whose checks are still going
+    /// unverified or unreadable keeps its ref here too.
+    fn delete_own_batch(&self, batch_ref: &str, sha: &str) {
+        let heads = BTreeMap::from([(batch_ref.to_owned(), sha.to_owned())]);
+        let snap = self.batch_snapshot(batch_ref, &heads, Some(sha.to_owned()));
+        if let Ok(dead) = ProvenDead::from_snapshot(&snap, &self.cfg.ci_list()) {
+            let _ = self.delete_batch_ref(&dead);
+        }
+    }
+
+    fn delete_batch_ref(&self, dead: &ProvenDead) -> bool {
+        let head = format!(":refs/heads/{}", dead.batch_ref);
+        let lease = format!(
+            "--force-with-lease=refs/heads/{}:{}",
+            dead.batch_ref, dead.commit
+        );
+        if self.gitq_quiet(&["push", "-q", &lease, "origin", &head]) != 0 {
+            return false;
+        }
+        let record = format!(":{BATCHES_REFS}/{}", dead.batch_ref);
+        let _ = self.gitq_quiet(&["push", "-q", "origin", &record]);
+        true
+    }
+
     /// `prune_stale_batches`: delete `refs/heads/queue-batch/*` whose commit is older than
     /// `QUEUE_BATCH_MAX_AGE` and whose verdict on the batch ref is not `running`; keep the active ones.
     pub fn prune_stale_batches(&self) {
@@ -517,22 +641,12 @@ impl<'a> QueueRun<'a> {
             }
             // `%(refname:short)` of a remote-tracking ref is `origin/queue-batch/...`; the batch ref drops it.
             let batch_ref = short.strip_prefix("origin/").unwrap_or(short).to_owned();
-            // An unreadable listing is no proof the batch ended (verdict `none`
-            // over it): prune only on a read verdict.
-            match ci::runs_on(&*self.api, &self.repo, sha) {
-                Some(runs) => {
-                    let scoped: Vec<cidf::Run> = ci::runs_of(&runs, &batch_ref, &[])
-                        .into_iter()
-                        .cloned()
-                        .collect();
-                    if ci::verdict(&scoped, &self.cfg.ci_list()) == CiVerdict::Running {
-                        continue;
-                    }
-                }
-                None => continue,
-            }
-            let del = format!(":refs/heads/{batch_ref}");
-            if self.gitq_quiet(&["push", "-q", "origin", &del]) == 0 {
+            let heads = BTreeMap::from([(batch_ref.clone(), sha.to_owned())]);
+            let snap = self.batch_snapshot(&batch_ref, &heads, self.recorded_batch(&batch_ref));
+            let Ok(dead) = ProvenDead::from_snapshot(&snap, &self.cfg.ci_list()) else {
+                continue;
+            };
+            if self.delete_batch_ref(&dead) {
                 self.say_notice(&cidn::Notice::PrunedStaleBatch {
                     batch_ref,
                     committed: iso_of(ts),
@@ -573,97 +687,39 @@ impl<'a> QueueRun<'a> {
             if !gone {
                 continue;
             }
-            // ONE snapshot of this commit's runs (and their jobs) decides everything
-            // below: the cancels, the still-going check and the jobs read all come
-            // from it. A later re-read could fail or answer empty over an earlier
-            // success and still permit the deletion — so no part is asked twice,
-            // and any missing part keeps the ref.
-            let Some(runs) = ci::runs_on(&*self.api, &self.repo, sha) else {
-                continue;
-            };
-            let mut jobs: std::collections::HashMap<u64, Option<Vec<cidf::Job>>> =
-                Default::default();
-            for r in runs
-                .iter()
-                .filter(|r| r.git_ref == *batch_ref && !ci::is_finished(&r.status))
-            {
-                jobs.insert(r.id, self.api.run_jobs(&self.repo, r.id).ok().flatten());
-            }
-            let said = ci::cancel_runs_workflows(
-                &*self.api,
-                &self.repo,
-                sha,
-                batch_ref,
-                &self.cfg.ci_list(),
-                Some(&runs),
-            );
+            // ONE snapshot decides the cancels and the deletion alike: the
+            // record ref, the head's present commit, every run on the
+            // recorded commit and the jobs of its still-going runs, read
+            // once. A later re-read could fail or answer empty over an
+            // earlier success and still permit the deletion — so no part is
+            // asked twice, and any missing part keeps the ref. When the
+            // cancellation was refused or could not be proven, nothing is
+            // deleted.
+            let snap = self.batch_snapshot(batch_ref, &heads, self.recorded_batch(batch_ref));
+            let said = ci::cancel_snapshot_runs(&*self.api, &self.repo, &snap, &self.cfg.ci_list());
             if !said.is_empty() {
                 println!(
                     "queue: queue run {owner} is gone and left the checks of {batch_ref} going"
                 );
             }
-            let failed = said
-                .iter()
-                .any(|n| matches!(n, cidn::Notice::CancelRunFailed { .. }));
             for notice in said {
                 self.say_notice(&notice);
             }
-            // A still-going run on the ref which is not a verified batch check (the queue's
-            // own workflow, another commit, a short ref, a tag of the same name, an unrelated
-            // push) keeps the ref: it was never this batch's to cancel, and deleting under it
-            // would lose it without a cancel. Read from the snapshot above.
-            let unverified_left = runs.iter().any(|r| {
-                r.git_ref == *batch_ref
-                    && !ci::is_finished(&r.status)
-                    && (r.workflow == QUEUE_WORKFLOW
-                        || !self.cfg.ci_list().contains(&r.workflow)
-                        || r.event != "workflow_dispatch"
-                        || r.payload_ref().as_deref()
-                            != Some(format!("refs/heads/{batch_ref}").as_str()))
-            });
-            // The jobs of every still-going run on the ref must be PRESENT in the
-            // snapshot: an error, a missing answer or an empty listing proves
-            // nothing about the checks that were to be cancelled.
-            let jobs_unreadable = runs
-                .iter()
-                .filter(|r| r.git_ref == *batch_ref && !ci::is_finished(&r.status))
-                .any(|r| {
-                    jobs.get(&r.id)
-                        .and_then(Option::as_ref)
-                        .is_none_or(|j| j.is_empty())
-                });
-            // Deletion needs positive proof the batch is ours: the record written
-            // where the batch was built still names this commit. Missing ownership
-            // (no record, moved, unreadable) keeps the foreign ref — the cancels
-            // above already stopped at the same missing proof.
-            if !ci::ours_batch(&|_| self.recorded_batch(batch_ref), sha, batch_ref) {
-                println!(
-                    "queue: the batch ref {batch_ref} at {sha} carries no record that the queue built it, so it stays"
-                );
-                continue;
+            match ProvenDead::from_snapshot(&snap, &self.cfg.ci_list()) {
+                Ok(dead) => {
+                    let _ = self.delete_batch_ref(&dead);
+                }
+                Err(why) => {
+                    if snap.recorded().is_none() || snap.recorded() != Some(sha.as_str()) {
+                        println!(
+                            "queue: the batch ref {batch_ref} at {sha} carries no record that the queue built it, so it stays"
+                        );
+                    } else {
+                        let _ = why;
+                    }
+                    continue;
+                }
             }
-            if failed || unverified_left || jobs_unreadable {
-                // A cancel the forge refused is kept for another try: the ref stays, so the
-                // next round cancels again instead of losing the runs under a deleted ref.
-                continue;
-            }
-            // The dead batch's ref goes too, only while it still is the sha that was checked:
-            // a fast-forward batch made again has the same commit, and the lander would read
-            // the runs of the dead ref.
-            let lease = format!("--force-with-lease=refs/heads/{batch_ref}:{sha}");
-            let _ = self.gitq_quiet(&[
-                "push",
-                "-q",
-                &lease,
-                "origin",
-                &format!(":refs/heads/{batch_ref}"),
-            ]);
-            let _ = self.gitq_quiet(&[
-                "push",
-                "-q",
-                "origin",
-                &format!(":{BATCHES_REFS}/{batch_ref}"),
-            ]);
         }
     }
 
@@ -949,24 +1005,18 @@ impl<'a> QueueRun<'a> {
                         workflow: w.clone(),
                         batch_ref: batch_ref.clone(),
                     });
-                    let _ = self.gitq_quiet(&[
-                        "push",
-                        "-q",
-                        "origin",
-                        &format!(":refs/heads/{batch_ref}"),
-                    ]);
-                    let _ = self.gitq_quiet(&[
-                        "push",
-                        "-q",
-                        "origin",
-                        &format!(":{BATCHES_REFS}/{batch_ref}"),
-                    ]);
+                    let heads = BTreeMap::from([(batch_ref.clone(), sha.clone())]);
+                    let snap = self.batch_snapshot(&batch_ref, &heads, Some(sha.clone()));
+                    if let Ok(dead) = ProvenDead::from_snapshot(&snap, &self.cfg.ci_list()) {
+                        let _ = self.delete_batch_ref(&dead);
+                    }
                     self.state.fault = true;
                     return false;
                 }
             }
             let mut ci_cfg = self.cfg.ci_config();
             ci_cfg.wait_all = kept.len() == 1;
+            ci_cfg.recorded = Some(sha.clone());
             let sink: &dyn cidn::Sink = self.sink;
             let mut say = |n: cidn::Notice| {
                 let _ = cidn::announce(sink, &n, None);
@@ -1009,7 +1059,11 @@ impl<'a> QueueRun<'a> {
             // else does it. Never earlier: `settle_faults` reads a cancelled run without a failed job as a
             // verdict, and the text would name the jobs the queue cancelled itself.
             if outcome == WaitOutcome::Red && !runner_fault {
-                for notice in ci::cancel_runs(&*self.api, &self.repo, &sha, &batch_ref) {
+                let heads = BTreeMap::from([(batch_ref.clone(), sha.clone())]);
+                let snap = self.batch_snapshot(&batch_ref, &heads, Some(sha.clone()));
+                for notice in
+                    ci::cancel_snapshot_runs(&*self.api, &self.repo, &snap, &self.cfg.ci_list())
+                {
                     self.say_notice(&notice);
                 }
             }
@@ -1030,13 +1084,10 @@ impl<'a> QueueRun<'a> {
             }
         }
 
-        let delete_batch = format!(":refs/heads/{batch_ref}", batch_ref = batch_ref);
-        let delete_record = format!(":{BATCHES_REFS}/{batch_ref}");
         if outcome == WaitOutcome::Green {
             self.clear_time_marks(&kept);
             let lrc = land(&self.cfg.land_cmd, &sha);
-            let _ = self.gitq_quiet(&["push", "-q", "origin", &delete_batch]);
-            let _ = self.gitq_quiet(&["push", "-q", "origin", &delete_record]);
+            self.delete_own_batch(&batch_ref, &sha);
             if lrc == 0 {
                 self.say_notice(&cidn::Notice::BatchLanded {
                     sha: sha.clone(),
@@ -1054,8 +1105,7 @@ impl<'a> QueueRun<'a> {
             return false;
         }
 
-        let _ = self.gitq_quiet(&["push", "-q", "origin", &delete_batch]);
-        let _ = self.gitq_quiet(&["push", "-q", "origin", &delete_record]);
+        self.delete_own_batch(&batch_ref, &sha);
         if runner_fault {
             // The re-run bound is spent: judged nothing, so the entry is set aside and the
             // line goes on rather than holding up what waits behind it.

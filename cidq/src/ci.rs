@@ -88,6 +88,11 @@ pub struct CiConfig {
     pub poll: Duration,
     /// The credential a hand-built [`rerun_job`] step carries; `None` sends no header.
     pub token: Option<cidf::Token>,
+    /// The queue's own record of the batch being waited on
+    /// (`refs/queue-batches/<batch_ref>` → its commit), read by the caller
+    /// from the same snapshot that decides the batch's deletion. `None`
+    /// (the default) cancels nothing: ownership is never guessed.
+    pub recorded: Option<String>,
 }
 
 impl CiConfig {
@@ -96,6 +101,7 @@ impl CiConfig {
         Self {
             workflows: workflows.to_vec(),
             token: None,
+            recorded: None,
             wait_all: false,
             ci_wait: Duration::from_secs(3600),
             poll: Duration::from_secs(15),
@@ -819,33 +825,35 @@ pub fn runs_of_api(
     })
 }
 
-/// The record the queue itself wrote for a batch: the `in batch <batch_ref>` `queue` status
-/// on the batch commit, set when the batch was made ([`cidn::Notice::InBatch`]). `None` when
-/// it cannot be read (missing evidence is never proof) or no such record stands there.
-fn ours(api: &dyn Api, repo: &RepoId, sha: &str, batch_ref: &str) -> bool {
-    let Ok(statuses) = api.statuses(repo, sha) else {
-        return false;
-    };
-    let want = format!("in batch {batch_ref}");
-    statuses
-        .iter()
-        .any(|s| s.context == cidn::CONTEXT && s.description == want)
+/// The one snapshot of a batch on the forge: its own record
+/// (`refs/queue-batches/<batch_ref>` → the merged batch commit, written
+/// where the batch is built), the present commit of its head ref, every run
+/// on that commit, and the jobs of every still-going run on the batch ref.
+/// One reading decides cancelling and deleting alike; no part is asked
+/// twice over two readings, and a missing, unreadable, empty-where-expected,
+/// moved or still-alive part is no proof — each is `None` here and refusal
+/// in the constructor that takes this snapshot.
+#[derive(Debug, Clone)]
+pub struct BatchSnapshot {
+    pub batch_ref: String,
+    /// The tip the queue's record ref names now; `None`: absent or unreadable.
+    pub recorded: Option<String>,
+    /// The commit the batch head ref names now, from the heads listing;
+    /// `None`: the ref is not listed there (gone, or the listing failed).
+    pub head: Option<String>,
+    /// `None`: the runs listing of the recorded commit could not be read.
+    pub runs: Option<Vec<Run>>,
+    /// The jobs of each still-going run on the batch ref, keyed by run id;
+    /// `None` value: that listing could not be read.
+    pub jobs: std::collections::BTreeMap<u64, Option<Vec<Job>>>,
 }
 
-/// Positive proof that `batch_ref` at `sha` is a batch the queue built: the ref the queue
-/// itself recorded for the batch (`refs/queue-batches/<batch_ref>` → the merged batch
-/// commit, written where the batch is built) still names exactly `sha`. Anything else —
-/// a missing, moved or unreadable record — is not proof: missing ownership never permits
-/// a deletion. `recorded` reads the record ref's tip through `git` (`ls-remote` shape:
-/// the sha, or `None` when it cannot be read).
-pub fn ours_batch(recorded: &dyn Fn(&str) -> Option<String>, sha: &str, batch_ref: &str) -> bool {
-    let name = format!("refs/queue-batches/{batch_ref}");
-    recorded(&name).as_deref() == Some(sha)
-}
-
-/// Whether the branch `batch_ref` still heads on the forge at exactly `sha`.
-fn branch_at(api: &dyn Api, repo: &RepoId, sha: &str, batch_ref: &str) -> bool {
-    matches!(api.branch_head(repo, batch_ref), Ok(Some(head)) if head == sha)
+impl BatchSnapshot {
+    /// The recorded commit the snapshot was taken over: the batch commit the
+    /// queue built. `None` when the record is missing or unreadable.
+    pub fn recorded(&self) -> Option<&str> {
+        self.recorded.as_deref()
+    }
 }
 
 /// Whether `run` is verified as a run the queue dispatched for `batch_ref` on `sha`:
@@ -863,65 +871,43 @@ fn full_ref(batch_ref: &str) -> String {
     format!("refs/heads/{batch_ref}")
 }
 
-/// Cancel the batch's remaining runs on `sha`: every run of `batch_ref` that still goes (not success, failure,
-/// error, cancelled or skipped) and is verified as that batch's run: the queue dispatched that workflow
-/// (`workflow_dispatch` on the full batch ref, never the queue's own `queue.yml` or a gating list which
-/// names it), the run's commit is `sha`, the branch still heads at `sha`, and the record the queue itself
-/// wrote (`in batch <batch_ref>`) stands on that commit. A refused cancel is only said, as its
-/// [`cidn::Notice`]. With no batch ref nothing is cancelled. Returns the notices said.
-pub fn cancel_runs(api: &dyn Api, repo: &RepoId, sha: &str, batch_ref: &str) -> Vec<cidn::Notice> {
-    cancel_runs_workflows(api, repo, sha, batch_ref, &[], None)
-}
-
-/// [`cancel_runs`] narrowed to runs of one of `workflows` (empty: every workflow but `queue.yml`). The
-/// queue's own workflow is never a batch check to cancel, listed or not.
-#[allow(clippy::too_many_arguments)]
-pub fn cancel_runs_workflows(
+/// Cancel the still-going verified batch checks of one [`BatchSnapshot`]:
+/// every run of its batch ref that still goes (not success, failure, error,
+/// cancelled or skipped) and is verified as that batch's run, narrowed to
+/// `workflows` (empty: every workflow but `queue.yml`; the queue's own
+/// workflow is never cancelled, listed or not). Ownership comes from the
+/// snapshot alone — the record ref and the head it names — so a cancelled
+/// or refused cancellation and the deletion decided from the same snapshot
+/// never disagree. A refused cancel is only said, as its [`cidn::Notice`].
+pub fn cancel_snapshot_runs(
     api: &dyn Api,
     repo: &RepoId,
-    sha: &str,
-    batch_ref: &str,
+    snap: &BatchSnapshot,
     workflows: &[String],
-    snapshot: Option<&[Run]>,
 ) -> Vec<cidn::Notice> {
-    if batch_ref.is_empty() {
-        return Vec::new();
-    }
     let mut said = Vec::new();
-    // `snapshot` is the caller's one listing of this commit: deciding twice over
-    // two listings read what no single moment proves. `None` asks once here.
-    let listed;
-    let runs: &[Run] = match snapshot {
-        Some(r) => r,
-        None => match runs_on(api, repo, sha) {
-            Some(r) => {
-                listed = r;
-                &listed
-            }
-            None => return said,
-        },
+    let (Some(sha), Some(runs)) = (snap.recorded(), snap.runs.as_ref()) else {
+        return said;
     };
-    // Cancelling needs positive proof twice over: the branch still heads at `sha`
-    // and the queue's own record stands there — missing ownership stops the
-    // cancelling AND (through the caller's same gate) the deletion.
-    if !branch_at(api, repo, sha, batch_ref) || !ours(api, repo, sha, batch_ref) {
+    if snap.batch_ref.is_empty() || snap.head.as_deref() != Some(sha) {
         return said;
     }
-    for run in runs_of(runs, batch_ref, workflows) {
+    let sha = sha.to_owned();
+    for run in runs_of(runs, &snap.batch_ref, workflows) {
         if is_finished(&run.status) {
             continue;
         }
-        if run.workflow == "queue.yml" || !verified_dispatched(run, sha, batch_ref) {
+        if run.workflow == "queue.yml" || !verified_dispatched(run, &sha, &snap.batch_ref) {
             continue;
         }
         match api.cancel_run(repo, run.id) {
             Ok(true) => said.push(cidn::Notice::CancelledRun {
                 run_id: run.id,
-                batch_ref: batch_ref.to_owned(),
+                batch_ref: snap.batch_ref.clone(),
             }),
             _ => said.push(cidn::Notice::CancelRunFailed {
                 run_id: run.id,
-                batch_ref: batch_ref.to_owned(),
+                batch_ref: snap.batch_ref.clone(),
             }),
         }
     }
@@ -1033,8 +1019,20 @@ pub fn wait_ci(
             say(cidn::Notice::GatingJobFailed {
                 sha: sha.to_owned(),
             });
-            for notice in cancel_runs(api, repo, sha, batch_ref) {
-                say(notice);
+            // Cancelling rides on the queue's own record of this batch, the
+            // same one the deletion below is leased on; with none recorded
+            // nothing is cancelled.
+            if cfg.recorded.as_deref() == Some(sha) && !batch_ref.is_empty() {
+                let snap = BatchSnapshot {
+                    batch_ref: batch_ref.to_owned(),
+                    recorded: cfg.recorded.clone(),
+                    head: Some(sha.to_owned()),
+                    runs: Some(runs.clone()),
+                    jobs: Default::default(),
+                };
+                for notice in cancel_snapshot_runs(api, repo, &snap, &cfg.workflows) {
+                    say(notice);
+                }
             }
             return WaitOutcome::Red;
         }

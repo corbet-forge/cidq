@@ -1525,6 +1525,19 @@ fn prune_stale_batches_deletes_only_old_inactive() {
             &format!("{old1}:refs/heads/queue-batch/222-1"),
         ],
     );
+    // Both carry the queue's record; the prune now needs it (a stale batch
+    // with none is kept, see a_stale_foreign_batch_without_the_queues_record_is_kept).
+    for r in ["111-1", "222-1"] {
+        git_in(
+            &f.work,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{old1}:refs/queue-batches/queue-batch/{r}"),
+            ],
+        );
+    }
     let lander = f.lander("ok");
     let mut script = Script::default();
     // 222-1 still running on old1; 111-1 has no run (verdict none, prunable).
@@ -2602,10 +2615,13 @@ fn a_dead_batch_without_the_queues_record_keeps_its_ref() {
                 f.origin_refs()
             );
         } else {
+            // The old reading cancelled from the commit status alone; the
+            // snapshot decides both, so with no record nothing is cancelled
+            // and nothing is deleted.
             assert_eq!(
                 forge.with(|s| s.cancelled.clone()),
-                vec![11],
-                "{mode}: the verified checks were cancelled, only the deletion stopped"
+                Vec::<u64>::new(),
+                "{mode}: cancelling and deleting come from the one snapshot"
             );
         }
     }
@@ -2978,4 +2994,277 @@ fn a_ref_pushed_again_while_its_batch_is_red_is_not_rejected_with_its_new_tip() 
         .statuses()
         .iter()
         .any(|(sha, state, _)| *sha == now && state == "failure"));
+}
+
+/// The stale-batch prune deletes only a batch the queue recorded as its own
+/// and whose snapshot shows no still-going run: a foreign stale ref with no
+/// record stays, however old it is.
+#[test]
+fn a_stale_foreign_batch_without_the_queues_record_is_kept() {
+    let f = Fixture::new();
+    git_in(&f.work, &["checkout", "-q", "-B", "old1", "main"]);
+    write(&f.work.join("old1.txt"), "x\n");
+    git_in(&f.work, &["add", "-A"]);
+    git_in_env(
+        &f.work,
+        &["commit", "-q", "-m", "old1"],
+        &[
+            ("GIT_AUTHOR_DATE", "2024-01-01T00:00:00 +0000"),
+            ("GIT_COMMITTER_DATE", "2024-01-01T00:00:00 +0000"),
+        ],
+    );
+    let old1 = git_in(&f.work, &["rev-parse", "HEAD"]);
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    for r in ["111-1", "222-1"] {
+        git_in(
+            &f.work,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{old1}:refs/heads/queue-batch/{r}"),
+            ],
+        );
+    }
+    // Only 222-1 carries the queue's record; 111-1 is a foreign ref of the
+    // same shape and age, with no run on it.
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{old1}:refs/queue-batches/queue-batch/222-1"),
+        ],
+    );
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &lander);
+    cfg.batch_max_age = 100;
+    let (q, _forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
+    q.prune_stale_batches();
+    assert!(
+        f.origin_ref("refs/heads/queue-batch/111-1").is_some(),
+        "a stale batch with no record of the queue's is kept: {:?}",
+        f.origin_refs()
+    );
+    assert!(
+        f.origin_ref("refs/heads/queue-batch/222-1").is_none(),
+        "the recorded stale batch is pruned: {:?}",
+        f.origin_refs()
+    );
+    assert!(
+        f.origin_ref("refs/queue-batches/queue-batch/222-1")
+            .is_none(),
+        "its record goes with it: {:?}",
+        f.origin_refs()
+    );
+}
+
+/// The one deletion function is the only place in `src/` that pushes the
+/// ref-deletion form for a batch head or its record.
+#[test]
+fn no_other_code_deletes_a_batch_ref() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut offenders: Vec<String> = Vec::new();
+    fn walk(dir: &Path, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let text = std::fs::read_to_string(&p).unwrap();
+                for (i, line) in text.lines().enumerate() {
+                    // The bare push-delete form, as `":refs/heads/{batch_ref}"`
+                    // or `":{BATCHES_REFS}/..."`, outside the one function.
+                    let deletes_batch = line.contains("\":refs/heads/{batch_ref}")
+                        || line.contains("\":refs/heads/queue-batch")
+                        || line.contains("\":{BATCHES_REFS}/");
+                    if deletes_batch && !line.trim_start().starts_with("//") {
+                        out.push(format!("{}:{}: {}", p.display(), i + 1, line.trim()));
+                    }
+                }
+            }
+        }
+    }
+    walk(&src, &mut offenders);
+    // The deletion function itself names both refs; everything it says is
+    // allowed. Filter its lines out by their owning file + the function name.
+    let run_rs = src.join("run.rs");
+    let text = std::fs::read_to_string(&run_rs).unwrap();
+    let fn_start = text.find("fn delete_batch_ref").unwrap_or(usize::MAX);
+    let kept: Vec<String> = offenders
+        .into_iter()
+        .filter(|o| {
+            if !o.starts_with(&run_rs.to_string_lossy().to_string()) {
+                return true;
+            }
+            // Inside delete_batch_ref: allowed. Outside it: an offender.
+            let line_no: usize = o
+                .split(':')
+                .nth(1)
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or(0);
+            let upto = text
+                .lines()
+                .take(line_no)
+                .map(|l| l.len() + 1)
+                .sum::<usize>();
+            !(fn_start < upto && upto < fn_start + 4000)
+        })
+        .collect();
+    assert!(
+        kept.is_empty(),
+        "batch-ref deletions outside delete_batch_ref:\n{}",
+        kept.join("\n")
+    );
+}
+
+/// The constructor refuses every reason a snapshot can fail to prove the
+/// batch dead: missing or empty record, head missing or moved, runs
+/// unreadable, a still-going unverified run, jobs unreadable or empty.
+#[test]
+fn the_proof_refuses_every_missing_part_of_the_snapshot() {
+    use cidq::run::ProvenDead;
+    let sha = "a".repeat(40);
+    let other = "b".repeat(40);
+    let batch = "queue-batch/100-1";
+    let run = |id: u64, workflow: &str, status: &str, event: &str, commit: &str, payload: &str| {
+        cidf::Run {
+            id,
+            workflow: workflow.to_owned(),
+            status: cidf::RunStatus::from_word(status),
+            git_ref: batch.to_owned(),
+            commit: commit.to_owned(),
+            event: event.to_owned(),
+            number: 0,
+            title: String::new(),
+            web_url: String::new(),
+            created: String::new(),
+            updated: String::new(),
+            event_payload: format!(r#"{{"ref":"{payload}"}}"#),
+        }
+    };
+    let job = cidf::Job {
+        id: 1,
+        run: 11,
+        name: "ci".to_owned(),
+        status: cidf::RunStatus::from_word("running"),
+        attempt: None,
+    };
+    let base = || cidq::ci::BatchSnapshot {
+        batch_ref: batch.to_owned(),
+        recorded: Some(sha.clone()),
+        head: Some(sha.clone()),
+        runs: Some(vec![run(
+            11,
+            "ci.yml",
+            "running",
+            "workflow_dispatch",
+            &sha,
+            &format!("refs/heads/{batch}"),
+        )]),
+        jobs: BTreeMap::from([(11, Some(vec![job.clone()]))]),
+    };
+    let wf: Vec<String> = vec!["ci.yml".to_owned()];
+    assert!(
+        ProvenDead::from_snapshot(&base(), &wf).is_ok(),
+        "the full snapshot proves it"
+    );
+    let mut cases: Vec<(&str, cidq::ci::BatchSnapshot)> = Vec::new();
+    let mut s = base();
+    s.recorded = None;
+    cases.push(("record missing", s));
+    let mut s = base();
+    s.recorded = Some(String::new());
+    cases.push(("record empty", s));
+    let mut s = base();
+    s.head = None;
+    cases.push(("head missing", s));
+    let mut s = base();
+    s.head = Some(other.clone());
+    cases.push(("head moved", s));
+    let mut s = base();
+    s.runs = None;
+    cases.push(("runs unreadable", s));
+    let mut s = base();
+    s.recorded = Some(other.clone());
+    cases.push(("record moved off head", s));
+    let mut s = base();
+    s.jobs = BTreeMap::new();
+    cases.push(("jobs missing", s));
+    let mut s = base();
+    s.jobs = BTreeMap::from([(11, None)]);
+    cases.push(("jobs unreadable", s));
+    let mut s = base();
+    s.jobs = BTreeMap::from([(11, Some(Vec::new()))]);
+    cases.push(("jobs empty", s));
+    let mut s = base();
+    s.runs = Some(vec![run(
+        11,
+        "queue.yml",
+        "running",
+        "workflow_dispatch",
+        &sha,
+        &format!("refs/heads/{batch}"),
+    )]);
+    cases.push(("queue.yml still going", s));
+    let mut s = base();
+    s.runs = Some(vec![run(
+        11,
+        "other.yml",
+        "running",
+        "workflow_dispatch",
+        &sha,
+        &format!("refs/heads/{batch}"),
+    )]);
+    cases.push(("unlisted workflow still going", s));
+    let mut s = base();
+    s.runs = Some(vec![run(
+        11,
+        "ci.yml",
+        "running",
+        "push",
+        &sha,
+        &format!("refs/heads/{batch}"),
+    )]);
+    cases.push(("push event still going", s));
+    let mut s = base();
+    s.runs = Some(vec![run(
+        11,
+        "ci.yml",
+        "running",
+        "workflow_dispatch",
+        &other,
+        &format!("refs/heads/{batch}"),
+    )]);
+    cases.push(("other commit still going", s));
+    let mut s = base();
+    s.runs = Some(vec![run(
+        11,
+        "ci.yml",
+        "running",
+        "workflow_dispatch",
+        &sha,
+        "refs/tags/queue-batch/100-1",
+    )]);
+    cases.push(("tag payload still going", s));
+    for (why, snap) in cases {
+        assert!(
+            ProvenDead::from_snapshot(&snap, &wf).is_err(),
+            "{why} must refuse"
+        );
+    }
+    // No still-going run at all: dead on the record and the head alone.
+    let mut s = base();
+    s.runs = Some(vec![run(
+        11,
+        "ci.yml",
+        "success",
+        "workflow_dispatch",
+        &sha,
+        &format!("refs/heads/{batch}"),
+    )]);
+    assert!(ProvenDead::from_snapshot(&s, &wf).is_ok());
 }
