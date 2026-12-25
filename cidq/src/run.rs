@@ -28,6 +28,12 @@ use std::time::Duration;
 /// pause between tries.
 const DISPATCH_TRIES: u32 = 3;
 const DISPATCH_PAUSE: Duration = Duration::from_secs(5);
+/// The pause between the tries of a read; none in the unit tests, which use the real client.
+const READ_PAUSE: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    DISPATCH_PAUSE
+};
 /// Where it is marked that the red of a tree was run again: `<RETRIED_REFS>/<tree>`, pointing at the red batch.
 const RETRIED_REFS: &str = "refs/queue-retried";
 /// `<TIMEOUT_REFS>/<tip>/<n>`: the checks of a batch of `n` entries with this tip ran into their time limit and
@@ -666,6 +672,34 @@ impl<'a> QueueRun<'a> {
         let scoped = ci::runs_of(&runs, batch_ref, &self.cfg.ci_list());
         let owned: Vec<cidf::Run> = scoped.into_iter().cloned().collect();
         ci::verdict(&owned, &self.cfg.ci_list())
+    }
+
+    /// Whether main's own checks on `base` are red. `None`: they cannot be read, one of them still goes, or one
+    /// which main's push starts is not there yet, so nothing says whose fault a red batch on `base` is.
+    fn main_is_red(&self, base: &str) -> Option<bool> {
+        let list = self.cfg.ci_list();
+        let runs = ci::runs_of_api(&*self.api, &self.repo, base, "main", &list)?;
+        if ci::verdict(&runs, &list) == CiVerdict::Failure {
+            return Some(true);
+        }
+        // A push made with a workflow's own token starts nothing, whatever a file declares: what the queue landed
+        // itself was checked before, as this tree.
+        let landed_green = || {
+            let (_, tree) = self
+                .git
+                .capture(&["rev-parse", &format!("{base}^{{tree}}")]);
+            self.verdict_ref(tree.trim())
+                .is_some_and(|sha| self.verdict_of(&sha, "") == CiVerdict::Success)
+        };
+        let ended = |workflow: &String| {
+            let mut of = runs.iter().filter(|r| r.workflow == *workflow).peekable();
+            match of.peek() {
+                Some(_) => of.all(|r| ci::is_finished(&r.status)),
+                // What main's push does not start, main never shows: it is not waited for.
+                None => !crate::workflow::main_starts(&self.git, base, workflow) || landed_green(),
+            }
+        };
+        list.iter().all(ended).then_some(false)
     }
 
     /// Delete the reason refs ([`crate::batch::REASONS`]) of entries which are gone: a reason
@@ -1307,13 +1341,19 @@ impl<'a> QueueRun<'a> {
             out.fault = true;
             return out;
         }
+        self.again_on_the_new_main(kept)
+    }
+
+    /// Main moved while these refs were checked: build them again on what it is now, within the bound of
+    /// [`Self::rebuild`].
+    fn again_on_the_new_main(&mut self, kept: &[String]) -> RoundOutcome {
         if self.state.rebuilds >= DISPATCH_TRIES {
             self.say_line(&format!(
                 "queue: main moved {} times in one round; {} waits for the next",
                 self.state.rebuilds + 1,
                 kept.join(" ")
             ));
-            return out;
+            return RoundOutcome::default();
         }
         self.state.rebuilds += 1;
         self.process(kept)
@@ -1705,38 +1745,49 @@ impl<'a> QueueRun<'a> {
             out.fold(self.dropped(&kept));
             return out;
         }
-        if logs == ci::RedLogs::Judged {
-            self.clear_time_marks(&kept);
-            for entry in &kept {
-                if let Some(sha) = self.batch.queue_sha(entry) {
-                    self.state.lost.remove(&sha);
-                }
+        // A log which cannot be read, also at the second try, says nothing about the sources, main red or not.
+        if logs == ci::RedLogs::Unreadable {
+            out.fold(self.no_verdict(&kept));
+            return out;
+        }
+        self.clear_time_marks(&kept);
+        for entry in &kept {
+            if let Some(sha) = self.batch.queue_sha(entry) {
+                self.state.lost.remove(&sha);
             }
         }
-        let Some(main_tip) = self.main_tip() else {
+        let Some(now) = self.main_tip() else {
             self.state.fault = true;
             out.fault = true;
             return out;
         };
-        if self.verdict_of(&main_tip, "main") == CiVerdict::Failure {
-            let short: String = main_tip.chars().take(7).collect();
-            self.say_notice(&cidn::Notice::MainRed {
-                short,
-                entries: kept.clone(),
-            });
-            self.state.main_red = true;
-            // A log which cannot be read says nothing about the sources: set
-            // aside (halving a batch first) and go on, as after the repeat below.
-            if logs != ci::RedLogs::Judged {
-                out.fold(self.no_verdict(&kept));
-                return out;
-            }
-            out.fault = true;
+        // The red may be that of the main the batch was built on, which is not main any more.
+        if now != base {
+            self.say_notice(&cidn::Notice::MainMoved);
+            out.fold(self.again_on_the_new_main(&kept));
             return out;
         }
-        if logs == ci::RedLogs::Unreadable {
-            out.fold(self.no_verdict(&kept));
-            return out;
+        let short: String = base.chars().take(7).collect();
+        match self.main_is_red(&base) {
+            Some(false) => {}
+            Some(true) => {
+                self.say_notice(&cidn::Notice::MainRed {
+                    short,
+                    entries: kept.clone(),
+                });
+                self.state.main_red = true;
+                out.fault = true;
+                return out;
+            }
+            None => {
+                self.say_line(&format!(
+                    "queue: whether main itself is red ({short}) cannot be read or is still being checked: {} stays queued",
+                    kept.join(" ")
+                ));
+                self.state.fault = true;
+                out.fault = true;
+                return out;
+            }
         }
         if kept.len() == 1 {
             let workflows = self.state.last_red.clone();
@@ -2326,12 +2377,14 @@ type ForgeClient = (Box<dyn Api>, Arc<dyn cidf::http::Http>, RepoId);
 fn client_of(cfg: &Config) -> Result<ForgeClient, String> {
     let forge = Forge::new(Kind::Forgejo, &cfg.forge).map_err(|e| e.to_string())?;
     let repo = RepoId::parse(&cfg.repo).map_err(|e| e.to_string())?;
-    let http: Arc<dyn cidf::http::Http> = Arc::new(Client::with(Settings {
+    let client = Client::with(Settings {
         user_agent: concat!("cidq/", env!("CARGO_PKG_VERSION")).to_owned(),
         timeout: Duration::from_secs(60),
         redirects: Redirects::None,
         ..Settings::default()
-    }));
+    });
+    let http: Arc<dyn cidf::http::Http> =
+        Arc::new(crate::http::RetryReads::new(client, READ_PAUSE));
     let api = connect(forge, http.clone(), Some(Token::new(cfg.token.clone())));
     Ok((api, http, repo))
 }
@@ -2353,6 +2406,38 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         move |name| m.get(name).cloned()
+    }
+
+    /// The client of a run asks again when the forge fails a read on its side.
+    #[test]
+    fn the_client_of_a_run_repeats_a_failed_read() {
+        use std::io::{BufRead, BufReader, Write};
+        let forge = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", forge.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for status in ["503 Service Unavailable", "404 Not Found"] {
+                let (stream, _) = forge.accept().unwrap();
+                let mut lines = BufReader::new(&stream).lines();
+                while lines.next().is_some_and(|l| !l.unwrap().is_empty()) {}
+                write!(
+                    &stream,
+                    "HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        let vars = env(&[
+            ("QUEUE_FORGE", &address),
+            ("QUEUE_REPO", "o/r"),
+            ("QUEUE_TOKEN", "t"),
+            ("QUEUE_LAND_CMD", "true"),
+            ("QUEUE_GIT_NAME", "t"),
+            ("QUEUE_GIT_EMAIL", "t@invalid"),
+        ]);
+        let (api, _, repo) = client_of(&Config::from_env(&vars).unwrap()).unwrap();
+        // The second answer is the one that counts: no such run, and no error.
+        assert!(matches!(api.run(&repo, 5), Ok(None)));
+        server.join().unwrap();
     }
 
     #[test]

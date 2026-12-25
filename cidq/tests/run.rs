@@ -4831,3 +4831,199 @@ fn a_lost_entry_is_forgotten_when_it_is_judged_or_main_moves() {
         );
     }
 }
+
+// ---------- a good entry is not rejected, one entry does not hold the others, a chain of runs ends ----------
+
+/// Answers every batch by the entries in it, whatever its number is: `says` gets their names and gives `green`,
+/// `waiting`, `cancelled`, or the log of its one red job. It is called when the batch is made, so it may also do what
+/// happens while the batch is checked.
+fn answer_by_entries(
+    sink: &TestSink,
+    forge: &ScriptedForge,
+    mut says: impl FnMut(&str) -> &'static str + Send + 'static,
+) {
+    let inner = forge.inner.clone();
+    *sink.on_line.lock().unwrap() = Some(Box::new(move |line: &str| {
+        let Some((name, rest)) = line
+            .strip_prefix("queue: batch ")
+            .and_then(|l| l.split_once(": "))
+        else {
+            return;
+        };
+        let entries = rest.split_once(" -> ").unwrap().0;
+        let said = says(entries);
+        let mut script = inner.lock().unwrap();
+        let id = 1000 + 10 * script.runs.len() as u64;
+        let (run, job) = match said {
+            "green" => ("success", None),
+            "waiting" => ("waiting", None),
+            "cancelled" => ("cancelled", Some("cancelled")),
+            _ => ("failure", Some("failure")),
+        };
+        script.runs.push(run_json(id, "ci.yml", run, name, ""));
+        if let Some(job) = job {
+            script
+                .jobs
+                .insert(id, vec![job_json(id + 1, id, "verify", job)]);
+            script.logs.insert(id + 1, said.to_owned());
+        }
+    }));
+}
+
+/// The batches made, each as the names of its entries.
+fn batches(sink: &TestSink) -> Vec<String> {
+    sink.lines()
+        .iter()
+        .filter_map(|l| l.strip_prefix("queue: batch ")?.split_once(": "))
+        .map(|(_, rest)| rest.split_once(" -> ").unwrap().0.to_owned())
+        .collect()
+}
+
+fn queued(f: &Fixture, name: &str) -> bool {
+    f.origin_ref(&format!("refs/heads/queue/{name}")).is_some()
+}
+
+fn rejected(f: &Fixture, name: &str) -> bool {
+    f.origin_ref(&format!("refs/heads/queue-rejected/{name}"))
+        .is_some()
+}
+
+fn landed(f: &Fixture, name: &str) -> bool {
+    !queued(f, name) && !rejected(f, name)
+}
+
+/// The batch stands on a red main and is red for its reason; while it is checked, main is repaired.
+#[test]
+fn a_red_inherited_from_the_old_main_is_checked_again_on_the_new_one() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    let old = git_in(&f.work, &["rev-parse", "main"]);
+    git_in(&f.work, &["checkout", "-q", "-B", "fix", "main"]);
+    write(&f.work.join("fix.txt"), "fix\n");
+    git_in(&f.work, &["add", "-A"]);
+    git_in(&f.work, &["commit", "-q", "-m", "fix main"]);
+    let new = git_in(&f.work, &["rev-parse", "HEAD"]);
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    let mut script = Script::default();
+    script.runs = vec![
+        run_json(8, "ci.yml", "failure", "main", &old),
+        run_json(9, "ci.yml", "success", "main", &new),
+    ];
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+    let work = f.work.clone();
+    let mut first = true;
+    answer_by_entries(&sink, &forge, move |_| {
+        if !std::mem::take(&mut first) {
+            return "green";
+        }
+        let spec = format!("{new}:refs/heads/main");
+        git_in(&work, &["push", "-q", "origin", &spec]);
+        REAL_FAIL
+    });
+    // In the same round: the red is not even held against the old main.
+    assert!(drain_round(&mut q, &["a".to_owned()]), "{}", sink.joined());
+    assert!(landed(&f, "a"), "{}", sink.joined());
+    assert_eq!(batches(&sink), ["a", "a"]);
+    assert!(!sink.joined().contains("main itself is red"));
+}
+
+/// While nothing says whether main itself is red, a red entry is neither rejected nor told as done.
+#[test]
+fn a_main_which_gives_no_answer_keeps_the_entry_and_fails_the_round() {
+    for running in [true, false] {
+        let f = Fixture::new();
+        f.add_queue("a", "a.txt", 1);
+        let main = git_in(&f.work, &["rev-parse", "main"]);
+        let mut script = Script::default();
+        if running {
+            script
+                .runs
+                .push(run_json(8, "ci.yml", "running", "main", &main));
+        } else {
+            script.runs_unreadable_sha = Some(main);
+        }
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+        answer_by_entries(&sink, &forge, |_| REAL_FAIL);
+        assert!(!drain_round(&mut q, &["a".to_owned()]), "running {running}");
+        assert!(queued(&f, "a"), "running {running}: {}", sink.joined());
+        assert!(!rejected(&f, "a"), "running {running}: {}", sink.joined());
+    }
+}
+
+/// Main has ended green, or is not checked at all: the red is the entry's own.
+#[test]
+fn a_red_on_a_main_which_is_not_red_is_the_entrys_own() {
+    for status in [Some("success"), None] {
+        let f = Fixture::new();
+        f.add_queue("a", "a.txt", 1);
+        let main = git_in(&f.work, &["rev-parse", "main"]);
+        let mut script = Script::default();
+        if let Some(status) = status {
+            script
+                .runs
+                .push(run_json(8, "ci.yml", status, "main", &main));
+        }
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+        answer_by_entries(&sink, &forge, |_| REAL_FAIL);
+        assert!(drain_round(&mut q, &["a".to_owned()]));
+        assert!(rejected(&f, "a"), "{status:?}: {}", sink.joined());
+    }
+}
+
+/// Two gating workflows, one green on main, the other without a run there. Where main's push starts it, its run is only
+/// not listed yet, and the red entry waits; where it does not, main never shows one, and the entry is judged.
+#[test]
+fn a_gating_workflow_without_a_run_on_main_is_waited_for_only_when_main_starts_it() {
+    for (on, message, by_queue, waits) in [
+        ("push", "workflow", false, true),
+        ("workflow_dispatch", "workflow", false, false),
+        ("push", "workflow [skip ci]", false, false),
+        // The queue checked and landed it, with a token whose pushes start nothing.
+        ("push", "workflow", true, false),
+    ] {
+        let f = Fixture::new();
+        write(
+            &f.work.join(".forgejo/workflows/more.yml"),
+            &format!("on: [{on}]\n"),
+        );
+        git_in(&f.work, &["add", "-A"]);
+        git_in(&f.work, &["commit", "-q", "-m", message]);
+        git_in(&f.work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+        f.add_queue("a", "a.txt", 1);
+        let main = git_in(&f.work, &["rev-parse", "main"]);
+        let mut on_main = vec![run_json(8, "ci.yml", "success", "main", &main)];
+        if by_queue {
+            let tree = git_in(&f.work, &["rev-parse", "main^{tree}"]);
+            let spec = format!("main:refs/verdicts/{tree}");
+            git_in(&f.work, &["push", "-q", "origin", &spec]);
+            let green = |id, file| run_json(id, file, "success", "queue-batch/1-1", &main);
+            on_main.extend([green(6, "ci.yml"), green(7, "more.yml")]);
+        }
+        let mut script = Script::default();
+        script.run_seq.insert(main.clone(), vec![on_main]);
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let mut cfg = cfg_for(&f, &f.lander("ok"));
+        cfg.ci_workflows = "ci.yml more.yml".to_owned();
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg);
+        answer_by_entries(&sink, &forge, |_| REAL_FAIL);
+        assert_eq!(
+            drain_round(&mut q, &["a".to_owned()]),
+            !waits,
+            "{on} {message} {by_queue}"
+        );
+        assert_eq!(
+            queued(&f, "a"),
+            waits,
+            "{on} {message} {by_queue}: {}",
+            sink.joined()
+        );
+        assert_eq!(rejected(&f, "a"), !waits, "{on} {message} {by_queue}");
+    }
+}

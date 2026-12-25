@@ -120,7 +120,15 @@ failure. The same holds when the lock cannot be taken although no working run ho
 round fails (nothing is built or rebuilt on an old picture). A dispatch carries no commit, so one whose answer is
 lost is sent again: at most three follow-up runs can start instead of one. After "main moved" a batch is rebuilt on a
 fresh read, at most three times in a round (then it waits for the next round); if main did not move, the round
-fails. An entry whose tip only lost connections goes behind the others for the rest of
+fails. The same rebuild is made for a red batch when main moved while it was checked: its red may be that of the old
+main. Otherwise the red is held against the main the batch was built on: while that main's own checks still go,
+cannot be read, or have no run yet, nobody is rejected, the entries stay queued and the round fails. A gating workflow without a run on
+main is waited for only when its file on that main declares that a push to main starts it (`on: push`, with branch
+patterns which take in main, without a filter on tags or paths, and no `[skip ci]` in the commit's message), and
+the queue did not find that main green itself before it landed it (a push made with a workflow's own token starts
+nothing). Any other may never have a run there, so its absence says nothing, and a main no check is declared for
+counts as not red. A read of the forge answered with a
+`5xx` is tried three times. An entry whose tip only lost connections goes behind the others for the rest of
 the run, so that it does not hide them from a small batch. Before a run gives up it releases the lock and reads the
 queue again, as on an empty queue. Which entries lost connections is kept in memory only: a run started by a
 hand-over begins with the oldest again, which matters only with `QUEUE_MAX_BATCH=1`. A job which did not run is run
