@@ -178,6 +178,8 @@ struct Script {
     statuses_unreadable: bool,
     /// The next branch listing answered changes this run's status (the run moves between two calls).
     move_run: Option<(u64, String, String)>,
+    /// The move that the next listing finds done.
+    moved: Option<(u64, String)>,
     /// Every branch status asked for, in order.
     branch_statuses: Vec<String>,
 }
@@ -314,14 +316,16 @@ impl cidf::http::Http for ScriptedHttp {
                     } else {
                         state.branch_statuses.push(String::new());
                     }
-                    if let Some((id, from, to)) = state.move_run.clone() {
-                        let asked = q.get("status").map(String::as_str).unwrap_or("");
-                        if asked == from {
-                            set_run_status(&mut state.runs, id, &to);
-                            set_run_status(&mut state.running, id, &to);
-                            set_run_status(&mut state.waiting, id, &to);
-                            state.move_run = None;
-                        }
+                    // The run moves after the answer to `from` went out: the next question finds it moved.
+                    if let Some((id, to)) = state.moved.take() {
+                        set_run_status(&mut state.runs, id, &to);
+                        set_run_status(&mut state.running, id, &to);
+                        set_run_status(&mut state.waiting, id, &to);
+                    }
+                    let asked = q.get("status").cloned().unwrap_or_default();
+                    if let Some((id, _, to)) = state.move_run.take_if(|(_, from, _)| *from == asked)
+                    {
+                        state.moved = Some((id, to));
                     }
                 }
                 let (list, total) = if let Some(status) = q.get("status") {
@@ -2258,16 +2262,16 @@ fn a_replaced_record_is_refused_in_the_wait_with_the_one_line() {
     );
 }
 
-/// A run that moves from Blocked to Waiting between the two branch
-/// questions is seen once, by the later one; the questions come in
-/// Blocked, Waiting, Running order, and an unknown state still counts.
+/// Every unfinished state is asked for by itself, in the order a run moves through them, and never the whole list. A
+/// run that moves between two questions is in both answers and counts once.
 #[test]
-fn a_run_moving_blocked_to_waiting_is_seen_once_in_order() {
+fn the_unfinished_runs_of_a_branch_are_asked_for_state_by_state() {
     let mut script = Script::default();
     script.runs = vec![
         hr(7, "ci.yml", "blocked", "queue-batch/9-1"),
-        hr(8, "ci.yml", "unexpected-state", "queue-batch/9-1"),
+        hr(8, "ci.yml", "unknown", "queue-batch/9-1"),
         hr(9, "ci.yml", "running", "hold/demo/x"),
+        hr(10, "ci.yml", "success", "queue-batch/9-1"),
     ];
     script.move_run = Some((7, "blocked".to_owned(), "waiting".to_owned()));
     let forge = Scripted::new(script);
@@ -2275,24 +2279,8 @@ fn a_run_moving_blocked_to_waiting_is_seen_once_in_order() {
     let runs = runs_on_branch(&*api, &repo(), "queue-batch/9-1").expect("the listing reads");
     assert_eq!(
         forge.with(|s| s.branch_statuses.clone()),
-        vec![
-            "blocked".to_owned(),
-            "waiting".to_owned(),
-            "running".to_owned(),
-            String::new()
-        ],
-        "asked Blocked, Waiting, Running, then the unfiltered tail"
+        ["unknown", "blocked", "waiting", "running"]
     );
-    let mut ids: Vec<u64> = runs.iter().map(|r| r.id).collect();
-    ids.sort_unstable();
-    assert_eq!(
-        ids,
-        vec![7, 8],
-        "the moved run once, the unknown state kept"
-    );
-    assert_eq!(
-        runs.iter().filter(|r| r.id == 7).count(),
-        1,
-        "no duplicate for the run that moved"
-    );
+    let ids: Vec<u64> = runs.iter().map(|r| r.id).collect();
+    assert_eq!(ids, [8, 7]);
 }

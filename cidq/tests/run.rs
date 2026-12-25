@@ -260,14 +260,6 @@ struct Script {
     runs_listing_calls: BTreeMap<String, u32>,
     /// The branch-wide runs listing (asked by an unfinished status) answers 500.
     branch_unreadable: bool,
-    /// Every branch status asked for, in order (empty string for an unfiltered tail).
-    branch_statuses: Vec<String>,
-    /// The n-th branch listing was asked (for the foreign-batch guard).
-    branch_calls: u32,
-    /// Branch listings asked for while `mark` held (the foreign-batch guard).
-    branch_calls_marked: u32,
-    /// While true, branch listings are counted in `branch_calls_marked`.
-    mark_branch: bool,
 }
 
 struct ScriptedForge {
@@ -419,19 +411,6 @@ impl cidf::http::Http for ForgeHttp {
                 Ok(answer(request, 200, json!(items)))
             }
             (false, ["runs"]) => {
-                if !q.contains_key("head_sha") {
-                    state.branch_calls += 1;
-                    // The snapshot reads four pages (blocked, waiting,
-                    // running, unfiltered); the paged orphan pass asks
-                    // running/waiting with a limit, and is not counted.
-                    let snap_shaped = !q.contains_key("limit");
-                    if state.mark_branch && snap_shaped {
-                        state.branch_calls_marked += 1;
-                    }
-                    state
-                        .branch_statuses
-                        .push(q.get("status").cloned().unwrap_or_default());
-                }
                 if let Some(sha) = q.get("head_sha").cloned() {
                     let call = {
                         let c = state.runs_listing_calls.entry(sha.clone()).or_insert(0);
@@ -4111,10 +4090,11 @@ fn a_record_rewritten_by_another_run_of_the_same_branch_cancels_and_deletes_noth
 }
 
 /// A foreign own batch is refused by the guard alone: head and record
-/// agree (both moved), so only `published` refuses — and no runs are
-/// asked for and no foreign record is fetched to decide it.
+/// agree (both moved), so only `published` refuses, and it does so
+/// before the foreign record is fetched. The record is made in the
+/// origin itself: the work checkout has it only if it was fetched.
 #[test]
-fn a_foreign_own_batch_asks_for_no_runs() {
+fn a_foreign_record_of_the_own_batch_is_not_even_fetched() {
     let f = Fixture::new();
     let tip_a = f.add_queue("a", "a.txt", 1);
     let tip_b = f.add_queue("b", "b.txt", 2);
@@ -4151,54 +4131,40 @@ fn a_foreign_own_batch_asks_for_no_runs() {
         vec![("queue".to_owned(), format!("in batch {}", bref(1)))],
     );
     let sink = TestSink::default();
-    let work = f.work.clone();
-    let rewrites = Arc::new(Mutex::new(0u32));
-    let rewrites2 = rewrites.clone();
-    let forge_slot: Arc<Mutex<Option<Arc<Mutex<Script>>>>> = Arc::new(Mutex::new(None));
-    let forge_slot2 = forge_slot.clone();
+    let origin = f.origin.clone();
+    let foreign = Arc::new(Mutex::new(String::new()));
+    let foreign2 = foreign.clone();
     let mut done = false;
     *sink.on_line.lock().unwrap() = Some(Box::new(move |line: &str| {
         if !done && line.contains("red without waiting") {
             done = true;
-            if let Some(inner) = forge_slot2.lock().unwrap().as_ref() {
-                inner.lock().unwrap().mark_branch = true;
-            }
             let rewritten = git_in(
-                &work,
+                &origin,
                 &[
                     "-c",
                     "user.name=queue-record",
                     "-c",
                     "user.email=queue-record@invalid",
                     "commit-tree",
-                    &git_in(&work, &["rev-parse", &format!("{tip_b}^{{tree}}")]),
+                    &git_in(&origin, &["rev-parse", &format!("{tip_b}^{{tree}}")]),
                     "-m",
                     &format!("{tip_b}\nbranch: {}\nentries:", bref(1)),
                 ],
             );
-            git_in(
-                &work,
-                &[
-                    "push",
-                    "-q",
-                    "-f",
-                    "origin",
-                    &format!("{rewritten}:refs/queue-batches/{}", bref(1)),
-                    &format!("{tip_b}:refs/heads/{}", bref(1)),
-                ],
-            );
-            *rewrites2.lock().unwrap() += 1;
+            for (name, sha) in [("queue-batches", &rewritten), ("heads", &tip_b)] {
+                let name = format!("refs/{name}/{}", bref(1));
+                git_in(&origin, &["update-ref", &name, sha]);
+            }
+            *foreign2.lock().unwrap() = rewritten;
         }
     }));
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    *forge_slot.lock().unwrap() = Some(forge.inner.clone());
     assert!(
         drain_round(&mut q, &["a".to_owned(), "b".to_owned()]),
         "{}",
         sink.joined()
     );
-    assert_eq!(*rewrites.lock().unwrap(), 1, "the rewrite happened");
     assert!(
         forge.with(|s| s.cancelled.is_empty()),
         "nothing cancelled: {:?}",
@@ -4210,16 +4176,14 @@ fn a_foreign_own_batch_asks_for_no_runs() {
         "{}",
         sink.joined()
     );
-    // From the rewrite on, every guarded snapshot read (the wait's, the
-    // post-red one, the delete's) is refused before any branch listing.
-    // The general clean-up's own listed pass and the bisects' deletes
-    // list theirs before the mark, so only the marked count is asked.
-    assert_eq!(
-        forge.with(|s| s.branch_calls_marked),
-        0,
-        "no branch listing was asked for after the rewrite: {:?}",
-        forge.with(|s| s.branch_statuses.clone())
-    );
+    let foreign = foreign.lock().unwrap().clone();
+    assert!(!foreign.is_empty(), "the record was rewritten");
+    let known = Command::new("git")
+        .args(["cat-file", "-e", &foreign])
+        .current_dir(&f.work)
+        .status()
+        .unwrap();
+    assert!(!known.success(), "the foreign record was fetched");
     assert!(
         !sink.joined().contains("cancelled run 8"),
         "no cancel was said: {}",

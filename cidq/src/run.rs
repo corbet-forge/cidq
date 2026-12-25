@@ -875,16 +875,14 @@ impl<'a> QueueRun<'a> {
     /// cancelled (only runs matching the record) and the batch stays
     /// for the next pass. A head without a record stays, with the
     /// operator's leased delete whenever the head is known. `own` is
-    /// the triple this run published for its own batch,
-    /// (batch ref, record commit, sha); the batch is judged by
-    /// neither cancelling nor deleting unless the record read still
-    /// carries exactly that commit and that sha.
+    /// the snapshot of this run's own batch, which `delete_own_batch`
+    /// has proved to be the one this run published.
     fn cleanup_batch(
         &self,
         batch_ref: &str,
         head: Option<String>,
         record_commit: Option<String>,
-        own: Option<(&ci::BatchSnapshot, &str, &str)>,
+        own: Option<&ci::BatchSnapshot>,
     ) {
         // (a) The queue run that owns it is known finished; not this run.
         // This run's own batch needs no owner question: this run has
@@ -908,15 +906,9 @@ impl<'a> QueueRun<'a> {
             );
             return;
         };
-        // This run's own batch arrives with the snapshot `delete_own_batch`
-        // already guarded: only the record this run published proves
-        // ownership, and that was proved before any fetch of a foreign
-        // record or listing of runs. A record that moved, or that names
-        // another sha, is another batch's record now: cancel nothing,
-        // delete nothing, and say so in one line.
         let supplied;
         let snap = match own {
-            Some((snap, _, _)) => snap,
+            Some(snap) => snap,
             None => {
                 supplied = self.snapshot(batch_ref, Some((head.clone(), Some(record_commit))));
                 &supplied
@@ -937,12 +929,6 @@ impl<'a> QueueRun<'a> {
                 head.as_deref(),
             );
             return;
-        }
-        if let Some((_, published_commit, published_sha)) = own {
-            if !snap.published(published_commit, published_sha) {
-                self.say_not_published(batch_ref);
-                return;
-            }
         }
         // (c) The head is the recorded commit, or the head is absent.
         if head.as_deref().is_some_and(|h| h != record.sha) {
@@ -1072,7 +1058,7 @@ impl<'a> QueueRun<'a> {
             batch_ref,
             snap.head().map(str::to_owned),
             snap.record().map(|r| r.commit.clone()),
-            Some((&snap, published_commit, published_sha)),
+            Some(&snap),
         );
     }
 

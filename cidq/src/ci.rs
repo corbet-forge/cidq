@@ -849,19 +849,19 @@ pub fn runs_on(api: &dyn Api, repo: &RepoId, sha: &str) -> Option<Vec<Run>> {
     api.all_runs(repo, &filter).ok()
 }
 
-/// The unfinished runs on `batch_ref`, whatever commit they are on: the
-/// one question a clean-up asks ("is anything still going on this
-/// branch?"). `RunFilter` has no branch field, so each unfinished
-/// status is asked for one by one — never a long list, so the 1000-run
-/// bound of `all_runs` is not reached for a branch's going runs — and
-/// the answers are narrowed by the branch the forge prints for the
-/// run. `None` when any listing cannot be read: a cut-off answer keeps
-/// the batch, as before.
+/// The unfinished runs on `batch_ref`, whatever commit they are on: the one question a clean-up asks. `RunFilter` has
+/// no branch field and a repository has far more finished runs than `all_runs` reads, so each unfinished state is
+/// asked for by itself, in the order a run moves through them: one that moves on between two questions is seen by
+/// the later one. `None` when a listing cannot be read; the batch then stays.
 pub fn runs_on_branch(api: &dyn Api, repo: &RepoId, batch_ref: &str) -> Option<Vec<Run>> {
     let mut runs = Vec::new();
     let mut seen: HashSet<u64> = HashSet::new();
-    // Blocked, then Waiting, then Running: a run only moves forward in that order, so one that moves between two calls is seen by the later one. An unknown state counts as still going.
-    for status in [RunStatus::Blocked, RunStatus::Waiting, RunStatus::Running] {
+    for status in [
+        RunStatus::Other("unknown".to_owned()),
+        RunStatus::Blocked,
+        RunStatus::Waiting,
+        RunStatus::Running,
+    ] {
         let filter = RunFilter {
             status: Some(status),
             ..RunFilter::default()
@@ -872,11 +872,6 @@ pub fn runs_on_branch(api: &dyn Api, repo: &RepoId, batch_ref: &str) -> Option<V
                 .filter(|r| r.git_ref == batch_ref && seen.insert(r.id)),
         );
     }
-    // One unfiltered listing for any state the three questions do not name: a run the forge names otherwise is still going, so nothing is deleted for it.
-    let page = api.all_runs(repo, &RunFilter::default()).ok()?;
-    runs.extend(page.into_iter().filter(|r| {
-        r.git_ref == batch_ref && matches!(r.status, RunStatus::Other(_)) && seen.insert(r.id)
-    }));
     Some(runs)
 }
 
@@ -1137,7 +1132,7 @@ pub fn cancel_published(
     if expected.is_some_and(|b| snap.batch_ref != b)
         || !snap.published(published_commit, published_sha)
     {
-        say_line(&not_published_line(&snap.batch_ref));
+        say_line(&not_published_line(expected.unwrap_or(&snap.batch_ref)));
         return;
     }
     for notice in cancel_snapshot_runs(api, repo, snap, workflows) {
