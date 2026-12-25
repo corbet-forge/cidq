@@ -3861,7 +3861,7 @@ fn a_head_moved_after_the_snapshot_survives_the_delete() {
     let moved_to = other.clone();
     let mut done = false;
     *sink.on_line.lock().unwrap() = Some(Box::new(move |line: &str| {
-        if !done && line.contains("cleaned up the batch refs of queue-batch/100-1") {
+        if !done && line.contains("cleaning up the batch refs of queue-batch/100-1") {
             done = true;
             git_in(
                 &work,
@@ -3941,7 +3941,7 @@ fn a_record_moved_after_the_snapshot_survives_the_delete() {
     let moved2 = moved.clone();
     let mut done = false;
     *sink.on_line.lock().unwrap() = Some(Box::new(move |line: &str| {
-        if !done && line.contains("cleaned up the batch refs of queue-batch/100-1") {
+        if !done && line.contains("cleaning up the batch refs of queue-batch/100-1") {
             done = true;
             git_in(
                 &work,

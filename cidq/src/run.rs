@@ -886,7 +886,7 @@ impl<'a> QueueRun<'a> {
     ) {
         // (a) The queue run that owns it is known finished; not this run.
         // This run's own batch needs no owner question: this run has
-        // finished waiting on it, and the guard below proves the record.
+        // finished waiting on it, and its caller has proved the record.
         if own.is_none() {
             if let Some(why) = self.owner_finished(batch_ref) {
                 self.say_batch_stays(batch_ref, why, head.as_deref());
@@ -987,13 +987,10 @@ impl<'a> QueueRun<'a> {
             }
             return;
         }
-        // The batch is judged cleaned up; the line is said before the
-        // leased deletes, so what happens in between them is the
-        // deletes' own business (a ref moved since the listing fails
-        // its lease below and stays). Delete head, then record, each
-        // leased on the commit just read; a delete that fails is
-        // printed and leaves the rest.
-        self.say_line(&format!("queue: cleaned up the batch refs of {batch_ref}"));
+        // Delete head, then record, each leased on the commit just read
+        // (a ref moved since the listing fails its lease and stays); a
+        // delete that fails is printed and leaves the rest.
+        self.say_line(&format!("queue: cleaning up the batch refs of {batch_ref}"));
         if let Some(head_sha) = &head {
             if !self.delete_ref(&format!("refs/heads/{batch_ref}"), head_sha) {
                 self.say_line(&format!(

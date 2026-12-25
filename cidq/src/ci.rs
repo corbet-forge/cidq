@@ -1080,7 +1080,7 @@ pub fn cancel_snapshot_runs(
         return said;
     };
     // A legacy record names no branch, so it verifies no run here;
-    // the branch rule in `run` keeps it from deleting either, for now.
+    // `run` deletes its refs once it is a day old and nothing runs.
     if snap.legacy() {
         return said;
     }
