@@ -2247,12 +2247,35 @@ fn the_checks_of_a_batch_whose_queue_run_is_gone_are_cancelled_and_no_others() {
     script
         .jobs
         .insert(11, vec![job_json(111, 11, "ci", "running")]);
+    // The queue's ownership records for the dead run's batches (written where
+    // they were built); 200-1's run still goes, 300-1's and by-hand never had one.
+    for r in ["100-1", "100-2"] {
+        git_in(
+            &f.work,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{tip}:refs/queue-batches/queue-batch/{r}"),
+            ],
+        );
+    }
     script
         .runs
         .push(run_json(15, "ci.yml", "success", &bref(1), &tip));
     script.run_by_id.insert(
         100,
         run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
+    );
+    // The queue's ownership record for the dead batch (written where it was built).
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{tip}:refs/queue-batches/queue-batch/100-1"),
+        ],
     );
     script
         .run_by_id
@@ -2312,6 +2335,16 @@ fn a_refused_cancel_keeps_the_dead_batch_for_another_try() {
         100,
         run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
     );
+    // The queue's ownership record for the dead batch (written where it was built).
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{tip}:refs/queue-batches/queue-batch/100-1"),
+        ],
+    );
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
@@ -2369,7 +2402,7 @@ fn an_unreadable_listing_keeps_the_dead_batch_ref() {
         }
         let sink = TestSink::default();
         let clock = FakeClock::new();
-        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+        let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
         let _ = q.process(&["a".to_owned()]);
         assert!(
             f.origin_refs()
@@ -2486,6 +2519,96 @@ fn an_unreadable_listing_keeps_a_stale_batch_from_pruning() {
         "an unreadable listing is no proof the batch ended: {:?}",
         f.origin_refs()
     );
+}
+
+/// Missing ownership stops the DELETION of a foreign batch ref even where its
+/// checks could be cancelled: a dead batch with no record that the queue built
+/// it keeps its ref. With the record (written where the batch was built) the
+/// ref goes. The record names the merged batch commit, so a moved record is
+/// no proof either.
+#[test]
+fn a_dead_batch_without_the_queues_record_keeps_its_ref() {
+    for mode in ["no-record", "recorded", "moved-record"] {
+        let f = Fixture::new();
+        let tip = f.add_queue("a", "a.txt", 1);
+        let other = f.add_queue("b", "b.txt", 2);
+        let lander = f.lander("ok");
+        git_in(
+            &f.work,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{tip}:refs/heads/queue-batch/100-1"),
+            ],
+        );
+        if mode == "recorded" {
+            git_in(
+                &f.work,
+                &[
+                    "push",
+                    "-q",
+                    "origin",
+                    &format!("{tip}:refs/queue-batches/queue-batch/100-1"),
+                ],
+            );
+        } else if mode == "moved-record" {
+            git_in(
+                &f.work,
+                &[
+                    "push",
+                    "-q",
+                    "origin",
+                    &format!("{other}:refs/queue-batches/queue-batch/100-1"),
+                ],
+            );
+        }
+        let mut script = Script::default();
+        script.runs = vec![
+            dispatched_json(11, "ci.yml", "running", "queue-batch/100-1", &tip),
+            run_json(15, "ci.yml", "success", &bref(1), &tip),
+        ];
+        script
+            .jobs
+            .insert(11, vec![job_json(111, 11, "ci", "running")]);
+        script
+            .branch_heads
+            .insert("queue-batch/100-1".to_owned(), tip.clone());
+        script.by_sha_statuses.insert(
+            tip.clone(),
+            vec![("queue".to_owned(), "in batch queue-batch/100-1".to_owned())],
+        );
+        script.run_by_id.insert(
+            100,
+            run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
+        );
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+        let _ = q.process(&["a".to_owned()]);
+        let expect_gone = mode == "recorded";
+        assert_eq!(
+            f.origin_ref("refs/heads/queue-batch/100-1").is_none(),
+            expect_gone,
+            "{mode}: {:?}",
+            f.origin_refs()
+        );
+        if expect_gone {
+            assert_eq!(forge.with(|s| s.cancelled.clone()), vec![11]);
+            assert!(
+                f.origin_ref("refs/queue-batches/queue-batch/100-1")
+                    .is_none(),
+                "the record goes with the batch: {:?}",
+                f.origin_refs()
+            );
+        } else {
+            assert_eq!(
+                forge.with(|s| s.cancelled.clone()),
+                vec![11],
+                "{mode}: the verified checks were cancelled, only the deletion stopped"
+            );
+        }
+    }
 }
 
 #[test]

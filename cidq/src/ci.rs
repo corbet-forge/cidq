@@ -832,6 +832,17 @@ fn ours(api: &dyn Api, repo: &RepoId, sha: &str, batch_ref: &str) -> bool {
         .any(|s| s.context == cidn::CONTEXT && s.description == want)
 }
 
+/// Positive proof that `batch_ref` at `sha` is a batch the queue built: the ref the queue
+/// itself recorded for the batch (`refs/queue-batches/<batch_ref>` → the merged batch
+/// commit, written where the batch is built) still names exactly `sha`. Anything else —
+/// a missing, moved or unreadable record — is not proof: missing ownership never permits
+/// a deletion. `recorded` reads the record ref's tip through `git` (`ls-remote` shape:
+/// the sha, or `None` when it cannot be read).
+pub fn ours_batch(recorded: &dyn Fn(&str) -> Option<String>, sha: &str, batch_ref: &str) -> bool {
+    let name = format!("refs/queue-batches/{batch_ref}");
+    recorded(&name).as_deref() == Some(sha)
+}
+
 /// Whether the branch `batch_ref` still heads on the forge at exactly `sha`.
 fn branch_at(api: &dyn Api, repo: &RepoId, sha: &str, batch_ref: &str) -> bool {
     matches!(api.branch_head(repo, batch_ref), Ok(Some(head)) if head == sha)
@@ -890,6 +901,9 @@ pub fn cancel_runs_workflows(
             None => return said,
         },
     };
+    // Cancelling needs positive proof twice over: the branch still heads at `sha`
+    // and the queue's own record stands there — missing ownership stops the
+    // cancelling AND (through the caller's same gate) the deletion.
     if !branch_at(api, repo, sha, batch_ref) || !ours(api, repo, sha, batch_ref) {
         return said;
     }

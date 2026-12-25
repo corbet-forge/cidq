@@ -33,6 +33,11 @@ const RETRIED_REFS: &str = "refs/queue-retried";
 const TIMEOUT_REFS: &str = "refs/queue-timeouts";
 /// The workflow whose runs are queue runs.
 const QUEUE_WORKFLOW: &str = "queue.yml";
+/// Where the queue records, for a batch it built, the merged batch commit:
+/// `<BATCHES_REFS>/<batch_ref>` pointing at that commit (written where the batch
+/// is built, beside the `in batch` statuses). Deleting a batch ref needs this
+/// positive proof that the batch is ours; missing ownership never deletes.
+pub const BATCHES_REFS: &str = "refs/queue-batches";
 
 /// The queue run which made the batch ref `queue-batch/<run id>-<seq>`; `None` for a ref of another
 /// shape. The digits are the whole name either side of the dash: a numeric branch name alone, a seq
@@ -627,6 +632,16 @@ impl<'a> QueueRun<'a> {
                         .and_then(Option::as_ref)
                         .is_none_or(|j| j.is_empty())
                 });
+            // Deletion needs positive proof the batch is ours: the record written
+            // where the batch was built still names this commit. Missing ownership
+            // (no record, moved, unreadable) keeps the foreign ref — the cancels
+            // above already stopped at the same missing proof.
+            if !ci::ours_batch(&|_| self.recorded_batch(batch_ref), sha, batch_ref) {
+                println!(
+                    "queue: the batch ref {batch_ref} at {sha} carries no record that the queue built it, so it stays"
+                );
+                continue;
+            }
             if failed || unverified_left || jobs_unreadable {
                 // A cancel the forge refused is kept for another try: the ref stays, so the
                 // next round cancels again instead of losing the runs under a deleted ref.
@@ -643,7 +658,30 @@ impl<'a> QueueRun<'a> {
                 "origin",
                 &format!(":refs/heads/{batch_ref}"),
             ]);
+            let _ = self.gitq_quiet(&[
+                "push",
+                "-q",
+                "origin",
+                &format!(":{BATCHES_REFS}/{batch_ref}"),
+            ]);
         }
+    }
+
+    /// The tip the forge's record ref for `batch_ref` names, read now (`None`:
+    /// unreadable or absent — never proof of ownership).
+    fn recorded_batch(&self, batch_ref: &str) -> Option<String> {
+        let name = format!("{BATCHES_REFS}/{batch_ref}");
+        let (code, out) = self.gitq_capture(&["ls-remote", "origin", &name]);
+        if code != 0 {
+            return None;
+        }
+        out.lines().find_map(|l| {
+            let mut f = l.split_whitespace();
+            match (f.next(), f.next()) {
+                (Some(sha), Some(r)) if r == name => Some(sha.to_owned()),
+                _ => None,
+            }
+        })
     }
 
     fn heads(&self) -> Option<BTreeMap<String, String>> {
@@ -879,6 +917,12 @@ impl<'a> QueueRun<'a> {
                 );
             }
         }
+        // The batch's own ownership record, written where the batch commits are
+        // recorded: the merged batch commit under the batch ref's record name.
+        // A later run proves a batch is ours (for cancelling and deleting it)
+        // only from this ref; a batch built before it existed carries none.
+        let record_spec = format!("{sha}:{BATCHES_REFS}/{batch_ref}");
+        let _ = self.gitq_run(&["push", "-q", "origin", &record_spec]);
         let (_, tree_out) = self.git.capture(&["rev-parse", &format!("{sha}^{{tree}}")]);
         let tree = tree_out.trim().to_owned();
         let vref = self.verdict_ref(&tree);
@@ -910,6 +954,12 @@ impl<'a> QueueRun<'a> {
                         "-q",
                         "origin",
                         &format!(":refs/heads/{batch_ref}"),
+                    ]);
+                    let _ = self.gitq_quiet(&[
+                        "push",
+                        "-q",
+                        "origin",
+                        &format!(":{BATCHES_REFS}/{batch_ref}"),
                     ]);
                     self.state.fault = true;
                     return false;
@@ -981,10 +1031,12 @@ impl<'a> QueueRun<'a> {
         }
 
         let delete_batch = format!(":refs/heads/{batch_ref}", batch_ref = batch_ref);
+        let delete_record = format!(":{BATCHES_REFS}/{batch_ref}");
         if outcome == WaitOutcome::Green {
             self.clear_time_marks(&kept);
             let lrc = land(&self.cfg.land_cmd, &sha);
             let _ = self.gitq_quiet(&["push", "-q", "origin", &delete_batch]);
+            let _ = self.gitq_quiet(&["push", "-q", "origin", &delete_record]);
             if lrc == 0 {
                 self.say_notice(&cidn::Notice::BatchLanded {
                     sha: sha.clone(),
@@ -1003,6 +1055,7 @@ impl<'a> QueueRun<'a> {
         }
 
         let _ = self.gitq_quiet(&["push", "-q", "origin", &delete_batch]);
+        let _ = self.gitq_quiet(&["push", "-q", "origin", &delete_record]);
         if runner_fault {
             // The re-run bound is spent: judged nothing, so the entry is set aside and the
             // line goes on rather than holding up what waits behind it.
