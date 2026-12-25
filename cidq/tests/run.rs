@@ -5352,3 +5352,48 @@ fn giving_up_tells_every_entry_which_waits() {
         );
     }
 }
+
+/// The runner of the holder died and the forge still calls the run running: once the time limit written in the queue's
+/// workflow on main is over, a run which finds the lock held does not end in success, and does not take it over.
+#[test]
+fn a_dead_holder_is_no_success_after_the_time_limit_of_the_workflow() {
+    for (dir, minutes, code) in [
+        (".forgejo", 5, cidq::lock::STRANDED),
+        (".forgejo", 20, cidq::lock::BUSY),
+        (".gitea", 20, cidq::lock::BUSY),
+        (".github", 20, cidq::lock::BUSY),
+        (".elsewhere", 20, cidq::lock::STRANDED),
+    ] {
+        let f = Fixture::new();
+        f.add_queue("a", "a.txt", 1);
+        let workflow = f.work.join(dir).join("workflows/queue.yml");
+        std::fs::create_dir_all(workflow.parent().unwrap()).unwrap();
+        write(
+            &workflow,
+            &format!("jobs:\n  queue:\n    timeout-minutes: {minutes}\n    steps: []\n"),
+        );
+        git_in(&f.work, &["add", "-A"]);
+        git_in(&f.work, &["commit", "-q", "-m", "queue workflow"]);
+        git_in(&f.work, &["push", "-q", "origin", "HEAD:main"]);
+        git_in(&f.work, &["fetch", "-q", "origin"]);
+        let clock = FakeClock::new();
+        let since = format!("{} +0000", clock.epoch_secs() - 10 * 60);
+        let tree = git_in(&f.work, &["rev-parse", "main^{tree}"]);
+        let held = git_in_env(
+            &f.work,
+            &["commit-tree", &tree, "-m", "9999"],
+            &[("GIT_COMMITTER_DATE", &since)],
+        );
+        let spec = format!("{held}:refs/meta/queue-lock");
+        git_in(&f.work, &["push", "-q", "origin", &spec]);
+        let mut script = Script::default();
+        script.run_by_id.insert(
+            9999,
+            run_json(9999, "queue.yml", "running", "main", &"a".repeat(40)),
+        );
+        let sink = TestSink::default();
+        let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+        assert_eq!(drain(&mut q, &f, None), code, "{dir} {minutes}");
+        assert_eq!(f.origin_ref("refs/meta/queue-lock"), Some(held));
+    }
+}

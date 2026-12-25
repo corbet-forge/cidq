@@ -14,7 +14,7 @@
 //!
 //! Codes of [`queue_drain`]: [`BUSY`] (1) when another run which is seen working holds the lock at the first try
 //! (`cidq run` ends in success on it); [`STRANDED`] (2) when nothing says that anybody takes care of the queue: the
-//! queue cannot be read, a holder's state cannot be read, the forge does not take the lock, or a follow-up run which
+//! queue cannot be read, a holder's state cannot be read or it is overdue, the lock is not taken or not released, or a follow-up run which
 //! was due did not start; 0 otherwise —
 //! including when another working run took over after a release, on `the queue is empty`, on a give-up and on a
 //! hand-over.
@@ -71,6 +71,13 @@ pub trait Run {
     fn now(&mut self) -> i64 {
         env_now(&|name| std::env::var(name).ok())
     }
+    /// How long the workflow lets a queue run work, in seconds. `None`: that cannot be read, so nothing says that a
+    /// holder is alive. The default knows no limit.
+    fn time_limit(&mut self) -> Option<i64> {
+        Some(i64::MAX)
+    }
+    /// Wait a moment before something the forge failed is tried again. The default does not wait.
+    fn pause(&mut self) {}
     /// Say one line of the queue's log (the caller adds the `queue: ` prefix).
     fn say(&mut self, text: &str);
 }
@@ -80,6 +87,9 @@ pub trait Run {
 pub enum Holder {
     /// The forge says it works: the queue is taken care of.
     Active,
+    /// The forge says it works, but it has held the lock for longer than its workflow lets it work: its runner is
+    /// gone, or the forge is wrong. The lock stays, and nobody is known to take care of the queue.
+    Overdue,
     /// It has ended: the lock is stale.
     Ended,
     /// Nothing can be said (also: the forge answers 404, as it does for a run this login cannot see). The lock
@@ -189,11 +199,11 @@ impl Gitq {
         let _ = self.run(&["push", "-q", "origin", &refspec]);
     }
 
-    /// Delete the shared lock, only while it still is `sha`.
-    fn push_delete_shared(&self, sha: &str) {
+    /// Delete the shared lock, only while it still is `sha`. Whether the forge took it.
+    fn push_delete_shared(&self, sha: &str) -> bool {
         let lease = format!("--force-with-lease={SHARED_REF}:{sha}");
         let dst = format!(":{SHARED_REF}");
-        let _ = self.run(&["push", "-q", &lease, "origin", &dst]);
+        self.run(&["push", "-q", &lease, "origin", &dst]) == 0
     }
 
     /// Read the shared lock now on the origin as one enum: [`SharedLock::Free`]
@@ -239,7 +249,7 @@ impl Gitq {
                 why: "the holder commit cannot be fetched".to_owned(),
             });
         }
-        let (code, msg) = self.capture(&["log", "-1", "--format=%B", &sha]);
+        let (code, out) = self.capture(&["log", "-1", "--format=%ct%n%B", &sha]);
         if code != 0 {
             return SharedLock::Unreadable(UnreadableLock {
                 refname: SHARED_REF.to_owned(),
@@ -247,7 +257,9 @@ impl Gitq {
                 why: "the holder commit cannot be read".to_owned(),
             });
         }
-        let holder = msg.lines().next().unwrap_or("").trim().to_owned();
+        let mut lines = out.lines();
+        let since = lines.next().and_then(|l| l.trim().parse().ok());
+        let holder = lines.next().unwrap_or("").trim().to_owned();
         if holder.is_empty() {
             return SharedLock::Unreadable(UnreadableLock {
                 refname: SHARED_REF.to_owned(),
@@ -258,6 +270,7 @@ impl Gitq {
         SharedLock::Held {
             commit: sha,
             holder,
+            since,
         }
     }
 
@@ -313,8 +326,13 @@ pub struct UnreadableLock {
 pub enum SharedLock {
     /// No shared lock ref stands on the origin.
     Free,
-    /// The lock's commit was read; `holder` is its message's first line.
-    Held { commit: String, holder: String },
+    /// The lock's commit was read; `holder` is its message's first line, `since` when it was made: seconds since
+    /// the epoch.
+    Held {
+        commit: String,
+        holder: String,
+        since: Option<i64>,
+    },
     /// The lock stands but could not be read whole.
     Unreadable(UnreadableLock),
 }
@@ -362,6 +380,25 @@ pub fn acquire_race<R: Run>(run: &mut R, git: &Gitq, me: &str, between: &dyn Fn(
     acquire_with(run, git, me, &try_lock_refs, between) == Acquire::Taken
 }
 
+/// What is known of the run which has held the shared lock `since` then.
+fn holder_since<R: Run>(run: &mut R, holder: &str, since: Option<i64>) -> Holder {
+    let state = run.holder(holder);
+    if state != Holder::Active {
+        return state;
+    }
+    let (Some(since), Some(limit)) = (since, run.time_limit()) else {
+        run.say(&format!(
+            "how long run {holder} may hold the lock cannot be read from the workflow of the queue on main"
+        ));
+        return Holder::Unknown;
+    };
+    if run.now() - since > limit {
+        Holder::Overdue
+    } else {
+        Holder::Active
+    }
+}
+
 fn acquire_with<R: Run>(
     run: &mut R,
     git: &Gitq,
@@ -395,11 +432,15 @@ fn acquire_with<R: Run>(
     }
     match git.shared_lock() {
         SharedLock::Free => {}
-        SharedLock::Held { commit, holder } => {
+        SharedLock::Held {
+            commit,
+            holder,
+            since,
+        } => {
             if holder == me {
                 return Acquire::Taken;
             }
-            let state = run.holder(&holder);
+            let state = holder_since(run, &holder, since);
             if state != Holder::Ended {
                 run.say_unreadable_holder(&UnreadableLock {
                     refname: SHARED_REF.to_owned(),
@@ -417,6 +458,7 @@ fn acquire_with<R: Run>(
                 SharedLock::Held {
                     commit: now_commit,
                     holder: now_holder,
+                    since,
                 } => {
                     if now_holder == me {
                         return Acquire::Taken;
@@ -433,7 +475,7 @@ fn acquire_with<R: Run>(
                             format!(
                                 "the lock moved while the stale lock of run {holder} was deleted"
                             ),
-                            refused(run.holder(&now_holder)),
+                            refused(holder_since(run, &now_holder, since)),
                         )
                     };
                     run.say_unreadable_holder(&UnreadableLock {
@@ -471,8 +513,12 @@ fn acquire_with<R: Run>(
     }
     match git.shared_lock() {
         SharedLock::Held { holder, .. } if holder == me => Acquire::Taken,
-        SharedLock::Held { commit, holder } => {
-            let state = run.holder(&holder);
+        SharedLock::Held {
+            commit,
+            holder,
+            since,
+        } => {
+            let state = holder_since(run, &holder, since);
             // a holder which nothing is known of: name the command which frees its lock
             if state != Holder::Active {
                 run.say_unreadable_holder(&UnreadableLock {
@@ -491,6 +537,9 @@ fn acquire_with<R: Run>(
 fn held_why(run_id: &str, holder: Holder) -> String {
     match holder {
         Holder::Active => format!("the lock is held by run {run_id}, which is still active"),
+        Holder::Overdue => format!(
+            "the lock is held by run {run_id}, which the forge still calls running after the time limit of its workflow"
+        ),
         Holder::Ended => format!("the lock is held by run {run_id}, which has ended"),
         Holder::Unknown => {
             format!("the forge does not say that run {run_id}, which holds the lock, has ended")
@@ -502,20 +551,44 @@ fn held_why(run_id: &str, holder: Holder) -> String {
 fn refused(holder: Holder) -> Acquire {
     match holder {
         Holder::Active => Acquire::Busy,
-        Holder::Ended | Holder::Unknown => Acquire::Unproven,
+        Holder::Overdue | Holder::Ended | Holder::Unknown => Acquire::Unproven,
     }
 }
 
-/// Release the lock of `run_id`. Swallows every error and says nothing (`2>/dev/null || true` in the shell).
-/// The shared ref goes only while it still names `run_id`; a per-id ref of the old shape goes too.
-pub fn lock_release(git: &Gitq, run_id: &str) {
-    if let SharedLock::Held { commit, holder } = git.shared_lock() {
-        if holder == run_id {
-            git.push_delete_shared(&commit);
+/// Release the lock of `run_id`: one try, which says nothing (`2>/dev/null || true` in the shell). `true`: the
+/// shared lock is not held by `run_id` any more. The shared ref goes only while it still names `run_id`; a per-id
+/// ref of the old shape goes too.
+pub fn lock_release(git: &Gitq, run_id: &str) -> bool {
+    let released = match git.shared_lock() {
+        SharedLock::Held { commit, holder, .. } if holder == run_id => {
+            git.push_delete_shared(&commit)
         }
-    }
+        SharedLock::Held { .. } | SharedLock::Free => true,
+        SharedLock::Unreadable(_) => false,
+    };
     let refspec = format!(":refs/queue-lock/{run_id}");
     let _ = git.run_quiet(&["push", "-q", "origin", &refspec]);
+    released
+}
+
+/// How often the release of the lock is tried.
+const RELEASE_TRIES: u32 = 3;
+
+/// [`lock_release`], tried again when the forge does not take it. `false`: the lock stays, so the run ends in
+/// failure, since a run which starts now may find this one still shown as working and end at once.
+fn release<R: Run>(run: &mut R, git: &Gitq, run_id: &str) -> bool {
+    for attempt in 1..=RELEASE_TRIES {
+        if attempt > 1 {
+            run.pause();
+        }
+        if lock_release(git, run_id) {
+            return true;
+        }
+    }
+    run.say(&format!(
+        "the lock {SHARED_REF} could not be released: the first run after this one has ended removes it"
+    ));
+    false
 }
 
 fn stranded<R: Run>(run: &mut R) -> i32 {
@@ -523,9 +596,10 @@ fn stranded<R: Run>(run: &mut R) -> i32 {
     STRANDED
 }
 
-/// The code of a drain which ends with refs waiting: whether the run that was to follow did start.
-fn followed(started: bool) -> i32 {
-    if started {
+/// The code of a drain which did its work: whether the lock is released and the run that was to follow, if any,
+/// did start.
+fn ended(well: bool) -> i32 {
+    if well {
         0
     } else {
         STRANDED
@@ -536,8 +610,8 @@ fn followed(started: bool) -> i32 {
 enum Look {
     /// The lock is taken again: the picture changed while it was still held.
     Again,
-    /// The queue reads as `same` says it did: these refs.
-    Same(Vec<String>),
+    /// The queue reads as `same` says it did: these refs, and whether the lock is released.
+    Same(Vec<String>, bool),
     /// The drain ends with this code.
     Done(i32),
 }
@@ -552,7 +626,7 @@ fn release_and_look<R: Run>(
     run_id: &str,
     same: &dyn Fn(&mut R, &[String]) -> bool,
 ) -> Look {
-    lock_release(git, run_id);
+    let released = release(run, git, run_id);
     let refs = run.waiting();
     if run.blind() {
         return Look::Done(stranded(run));
@@ -562,7 +636,7 @@ fn release_and_look<R: Run>(
         return Look::Done(stranded(run));
     }
     if same {
-        return Look::Same(refs);
+        return Look::Same(refs, released);
     }
     match acquire_with(run, git, run_id, &try_lock_refs, &|| {}) {
         Acquire::Taken => Look::Again,
@@ -593,7 +667,10 @@ pub fn queue_drain<R: Run>(run: &mut R, git: &Gitq, run_id: &str, hold_max: Opti
     let start = run.now();
     match acquire_with(run, git, run_id, &try_lock_refs, &|| {}) {
         Acquire::Taken => {}
-        Acquire::Busy => return BUSY,
+        Acquire::Busy => {
+            run.say("the holder of the lock is taken for alive because the forge calls it running; `cidq waiting` shows whether the queue moves");
+            return BUSY;
+        }
         Acquire::Unproven => return stranded(run),
     }
     run.cleanup();
@@ -604,53 +681,53 @@ pub fn queue_drain<R: Run>(run: &mut R, git: &Gitq, run_id: &str, hold_max: Opti
         let refs = run.waiting();
         if refs.is_empty() {
             if run.blind() {
-                lock_release(git, run_id);
+                release(run, git, run_id);
                 return stranded(run);
             }
             match release_and_look(run, git, run_id, &|_, refs| refs.is_empty()) {
                 Look::Again => continue,
-                Look::Same(_) => {
+                Look::Same(_, released) => {
                     run.say("the queue is empty");
-                    return 0;
+                    return ended(released);
                 }
                 Look::Done(code) => return code,
             }
         }
         let sig = picture(run, &refs);
         if run.blind() {
-            lock_release(git, run_id);
+            release(run, git, run_id);
             return stranded(run);
         }
         if failed.contains(&sig) {
             match release_and_look(run, git, run_id, &|run, refs| picture(run, refs) == sig) {
                 Look::Again => continue,
-                Look::Same(refs) => {
-                    return followed(run.gave_up(&refs));
+                Look::Same(refs, released) => {
+                    return ended(run.gave_up(&refs) && released);
                 }
                 Look::Done(code) => return code,
             }
         }
         rounds += 1;
         if rounds > 50 {
-            lock_release(git, run_id);
+            let released = release(run, git, run_id);
             run.say("50 rounds in one run: handing the waiting refs to a fresh run");
-            return followed(run.handover(&refs));
+            return ended(run.handover(&refs) && released);
         }
         if let Some(budget) = hold_max.filter(|b| *b > 0 && rounds > 1) {
             let held = run.now() - start;
             if held >= budget {
-                lock_release(git, run_id);
+                let released = release(run, git, run_id);
                 run.say(&format!(
                     "this run has held the queue for {held} s (budget {budget} s): handing {} waiting ref(s) to a fresh run",
                     refs.len()
                 ));
-                return followed(run.handover(&refs));
+                return ended(run.handover(&refs) && released);
             }
         }
         let ok = run.process(&refs);
         // The round needed a fresh read of the forge and did not get one.
         if run.blind() {
-            lock_release(git, run_id);
+            release(run, git, run_id);
             return stranded(run);
         }
         if ok {

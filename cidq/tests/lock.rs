@@ -216,6 +216,8 @@ fn an_empty_shared_holder_keeps_its_commit_and_names_the_lease() {
     );
     let now = git_in(&f.origin, &["rev-parse", "refs/meta/queue-lock"]);
     assert_eq!(now, blank, "the unreadable lock stays");
+    // Whose lock it is cannot be said, so nobody can say that it is released.
+    assert!(!lock_release(&f.gitq(), "40"));
 }
 
 /// A holder that crashed (its run ended in `failure`) is replaced; a holder that
@@ -280,6 +282,8 @@ fn sort_key(s: &str) -> i128 {
 
 // ---- the shell test's stubs, as one Run double ----
 
+type OnSay = Box<dyn FnMut(&str)>;
+
 struct Stub {
     /// every read of the queue failed
     blind: bool,
@@ -312,6 +316,9 @@ struct Stub {
     clock_in_cleanup: i64,
     /// Whether the run which is to follow starts.
     follow_up_starts: bool,
+    time_limit: Option<i64>,
+    /// Called with each line: a test acts in the middle of a run.
+    on_say: Option<OnSay>,
 }
 
 impl Stub {
@@ -337,6 +344,8 @@ impl Stub {
             clock_on_call: None,
             clock_in_cleanup: 0,
             follow_up_starts: true,
+            time_limit: Some(i64::MAX),
+            on_say: None,
         }
     }
 
@@ -413,6 +422,10 @@ impl Run for Stub {
         self.follow_up_starts
     }
 
+    fn time_limit(&mut self) -> Option<i64> {
+        self.time_limit
+    }
+
     fn active(&mut self, run_id: &str) -> bool {
         self.active.iter().any(|a| a == run_id)
     }
@@ -423,6 +436,9 @@ impl Run for Stub {
 
     fn say(&mut self, text: &str) {
         self.said.push(text.to_owned());
+        if let Some(act) = &mut self.on_say {
+            act(text);
+        }
     }
 
     fn say_unreadable_holder(&mut self, unreadable: &UnreadableLock) {
@@ -880,5 +896,102 @@ fn a_follow_up_run_which_did_not_start_is_code_two() {
         assert_eq!(run.gave_up.is_some(), budget.is_none());
         assert_eq!(run.handed.is_some(), budget.is_some());
         assert_eq!(f.holders(), "");
+    }
+}
+
+impl Fixture {
+    fn hold(&self, id: &str, since: i64) {
+        hold_from(&self.work, id, since);
+    }
+
+    /// The forge refuses the delete of the shared lock this many times.
+    fn refuse_release(&self, times: u32) {
+        let hook = self.origin.join("hooks/pre-receive");
+        let count = self.origin.join("refused");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\nwhile read -r _ new name; do case $name:$new in refs/meta/queue-lock:0000*) \
+                 n=$(cat '{0}' 2>/dev/null || echo 0); [ \"$n\" -ge {times} ] || {{ echo $((n + 1)) > '{0}'; exit 1; }} ;; esac; done\n",
+                count.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+    }
+}
+
+/// The shared lock of the run `id`, taken at `since`, whoever holds it.
+fn hold_from(work: &Path, id: &str, since: i64) {
+    let tree = git_in(work, &["rev-parse", "HEAD^{tree}"]);
+    let date = format!("{since} +0000");
+    let commit = git_in_env(
+        work,
+        &["commit-tree", &tree, "-m", id],
+        &[("GIT_COMMITTER_DATE", &date)],
+    );
+    let spec = format!("+{commit}:refs/meta/queue-lock");
+    git_in(work, &["push", "-q", "origin", &spec]);
+}
+
+/// A holder the forge calls running is believed for as long as its workflow lets it work, not at all when that cannot
+/// be read, and its lock is never taken over.
+#[test]
+fn a_holder_older_than_its_time_limit_is_no_success() {
+    for (held_for, limit, code) in [(3600, Some(3600), 1), (3601, Some(3600), 2), (1, None, 2)] {
+        let f = Fixture::new();
+        f.hold("98", 1_700_000_000);
+        let mut run = Stub::new(&["98", "99"], &["a"]);
+        run.now = 1_700_000_000 + held_for;
+        run.time_limit = limit;
+        assert_eq!(queue_drain(&mut run, &f.gitq(), "99", None), code);
+        assert_eq!(run.calls, 0);
+        assert_eq!(f.holders(), "98 ");
+        let names_the_look = run.said.iter().any(|l| l.contains("`cidq waiting`"));
+        assert_eq!(names_the_look, code == 1, "{:?}", run.said);
+    }
+}
+
+/// Another run takes the lock over from a dead one between the two looks: it is judged by when it took the lock itself.
+#[test]
+fn a_new_holder_is_not_judged_by_the_age_of_the_old_one() {
+    let f = Fixture::new();
+    f.hold("97", 1_700_000_000);
+    let (work, now) = (f.work.clone(), 1_700_000_000 + 7200);
+    let mut run = Stub::new(&["98", "99"], &["a"]);
+    run.now = now;
+    run.time_limit = Some(3600);
+    run.on_say = Some(Box::new(move |line| {
+        if line.contains("removing the stale lock of run 97") {
+            hold_from(&work, "98", now - 60);
+        }
+    }));
+    assert_eq!(queue_drain(&mut run, &f.gitq(), "99", None), 1);
+    assert_eq!(f.holders(), "98 ");
+}
+
+/// The release is tried again; the run ends in failure only when the lock stays. All the ways to end: an empty queue,
+/// a give-up and a hand-over.
+#[test]
+fn a_release_the_forge_does_not_take_is_tried_again() {
+    for (refused, code) in [(1, 0), (100, 2)] {
+        for (fails, budget) in [(false, None), (true, None), (false, Some(5))] {
+            let f = Fixture::new();
+            f.refuse_release(refused);
+            let mut run = Stub::new(&["97"], &["a", "b"]);
+            run.process_fails = fails;
+            run.remove_per_call = Some(1);
+            run.clock_per_process = 10;
+            assert_eq!(
+                queue_drain(&mut run, &f.gitq(), "97", budget),
+                code,
+                "{refused} {fails} {budget:?}"
+            );
+            assert_eq!(f.holders().is_empty(), code == 0);
+            // The refs are handed on in any case.
+            assert_eq!(run.gave_up.is_some(), fails);
+            assert_eq!(run.handed.is_some(), budget.is_some());
+        }
     }
 }

@@ -2316,6 +2316,15 @@ impl LockRun for QueueRun<'_> {
         self.run_holder(run_id)
     }
 
+    fn time_limit(&mut self) -> Option<i64> {
+        crate::workflow::read(&self.git, "origin/main", QUEUE_WORKFLOW)
+            .map(|text| workflow_minutes(&text) * 60)
+    }
+
+    fn pause(&mut self) {
+        self.clock.sleep(DISPATCH_PAUSE);
+    }
+
     fn stranded(&mut self) {
         // One follow-up run, as after a failure on the same picture: nothing else would look at the queue
         // again before the next push.
@@ -2409,6 +2418,34 @@ impl LockRun for QueueRun<'_> {
         // The drain's own lines carry no `queue: ` yet (see lock.rs); say them as the shell's `say` does.
         println!("queue: {text}");
     }
+}
+
+/// How long the forge lets a job work which names no `timeout-minutes`, as documented: `ENDLESS_TASK_TIMEOUT` of the
+/// server and `timeout` of the runner are both three hours.
+const DEFAULT_MINUTES: i64 = 180;
+
+/// How many minutes a workflow lets its jobs work: the greatest `timeout-minutes` of a job. That of a step, which stands
+/// deeper than the `steps:` of its job, is not one.
+fn workflow_minutes(text: &str) -> i64 {
+    let of = |key: &str| -> Vec<(usize, String)> {
+        text.lines()
+            .filter_map(|l| {
+                let rest = l.trim_start();
+                let value = rest.strip_prefix(key)?.split('#').next()?.trim();
+                Some((l.len() - rest.len(), value.to_owned()))
+            })
+            .collect()
+    };
+    let jobs: Vec<usize> = of("steps:").into_iter().map(|(indent, _)| indent).collect();
+    let mut limits: Vec<i64> = of("timeout-minutes:")
+        .into_iter()
+        .filter(|(indent, _)| jobs.contains(indent))
+        .filter_map(|(_, value)| value.parse().ok())
+        .collect();
+    if limits.len() < jobs.len() || limits.is_empty() {
+        limits.push(DEFAULT_MINUTES);
+    }
+    limits.into_iter().max().unwrap_or(DEFAULT_MINUTES)
 }
 
 /// `$QUEUE_LAND_CMD <sha>` through `sh -c '<cmd> "$1"' -- <sha>`, exit code as the shell reports it. The lander finds
@@ -2609,6 +2646,26 @@ mod tests {
         // The second answer is the one that counts: no such run, and no error.
         assert!(matches!(api.run(&repo, 5), Ok(None)));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn the_time_limit_of_a_workflow_is_that_of_its_jobs() {
+        let job = |limit: &str| {
+            format!("jobs:\n  queue:\n    runs-on: linux\n{limit}    steps:\n      - run: x\n        timeout-minutes: 5\n")
+        };
+        assert_eq!(
+            workflow_minutes(&job("    timeout-minutes: 90 # enough\n")),
+            90
+        );
+        assert_eq!(workflow_minutes(&job("")), DEFAULT_MINUTES);
+        assert_eq!(
+            workflow_minutes(&job("    timeout-minutes: ${{ vars.X }}\n")),
+            DEFAULT_MINUTES
+        );
+        assert_eq!(workflow_minutes(""), DEFAULT_MINUTES);
+        // Two jobs, one of them without a limit of its own.
+        let two = format!("{}  b:\n    steps: []\n", job("    timeout-minutes: 20\n"));
+        assert_eq!(workflow_minutes(&two), DEFAULT_MINUTES);
     }
 
     #[test]

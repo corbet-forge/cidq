@@ -108,7 +108,9 @@ fn main() {
             let taken = cidq::lock::acquire_race(&mut driver, &git, id, &|| {});
             println!("{}", if taken { "taken" } else { "busy" });
         }
-        "release" => lock_release(&git, id),
+        "release" => {
+            lock_release(&git, id);
+        }
         "drain-push-during" => {
             driver.pushed_during = true;
             let code = queue_drain(&mut driver, &git, id, None);
