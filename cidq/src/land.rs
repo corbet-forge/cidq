@@ -367,6 +367,7 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
             && git.run_quiet(&[
                 "fetch",
                 "-q",
+                "--no-tags",
                 &env.ssh_url,
                 &format!("+refs/verdicts/{tree}:refs/verdicts/cur"),
             ]) == 0
