@@ -573,7 +573,15 @@ impl<'a> QueueRun<'a> {
                 None => true,
             };
             let unverified_left = still_there;
-            if failed || unverified_left {
+            // Either listing unreadable keeps the ref: the runs listing was asked again
+            // above, and the jobs of a still-going run on the ref must be readable, or
+            // nothing proves the checks that were to be cancelled have ended.
+            let jobs_unreadable = ci::runs_on(&*self.api, &self.repo, sha).is_some_and(|runs| {
+                runs.iter()
+                    .filter(|r| r.git_ref == *batch_ref && !ci::is_finished(&r.status))
+                    .any(|r| self.api.run_jobs(&self.repo, r.id).is_err())
+            });
+            if failed || unverified_left || jobs_unreadable {
                 // A cancel the forge refused is kept for another try: the ref stays, so the
                 // next round cancels again instead of losing the runs under a deleted ref.
                 continue;

@@ -2207,6 +2207,59 @@ fn a_refused_cancel_keeps_the_dead_batch_for_another_try() {
     );
 }
 
+/// When either listing (runs of the batch commit, jobs of a run on it) cannot be read, the
+/// dead batch's ref stays: what cannot be read proves neither that its checks ended nor
+/// that they were verifiedly cancelled.
+#[test]
+fn an_unreadable_listing_keeps_the_dead_batch_ref() {
+    for unreadable in ["runs", "jobs"] {
+        let f = Fixture::new();
+        let tip = f.add_queue("a", "a.txt", 1);
+        let lander = f.lander("ok");
+        git_in(
+            &f.work,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{tip}:refs/heads/queue-batch/100-1"),
+            ],
+        );
+        let mut script = Script::default();
+        script.runs = vec![
+            dispatched_json(11, "ci.yml", "running", "queue-batch/100-1", &tip),
+            run_json(15, "ci.yml", "success", &bref(1), &tip),
+        ];
+        script
+            .branch_heads
+            .insert("queue-batch/100-1".to_owned(), tip.clone());
+        script.by_sha_statuses.insert(
+            tip.clone(),
+            vec![("queue".to_owned(), "in batch queue-batch/100-1".to_owned())],
+        );
+        script.run_by_id.insert(
+            100,
+            run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
+        );
+        if unreadable == "runs" {
+            script.runs_unreadable_sha = Some(tip.clone());
+        } else {
+            script.jobs_unreadable = vec![11];
+        }
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+        let _ = q.process(&["a".to_owned()]);
+        assert!(
+            f.origin_refs()
+                .iter()
+                .any(|r| r.contains("queue-batch/100-1")),
+            "{unreadable}: an unreadable listing keeps the dead batch's ref: {:?}",
+            f.origin_refs()
+        );
+    }
+}
+
 #[test]
 fn a_stop_from_outside_is_set_aside_and_leaves_no_mark() {
     let killed = "2026-12-24T17:00:00Z ccid: check verify failed: the command [\"x\"] failed: signal: 9 (SIGKILL)\n";
