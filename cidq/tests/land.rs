@@ -1304,7 +1304,7 @@ fn verifysig_gets_mains_rules_and_its_refusal_lands_nothing() {
     ruled.landed(&tip);
     let log = std::fs::read_to_string(ruled.fx.root.join("verifysig.log")).unwrap();
     assert!(
-        log.contains(&format!("present --repo --rules main..{tip}")),
+        log.contains(&format!("present --repo --rules {}..{tip}", ruled.main)),
         "{log}"
     );
     assert!(
@@ -1459,6 +1459,57 @@ fn nothing_lands_when_the_signers_keys_cannot_be_read() {
         *ruled.keys.lock().unwrap() = (status, body.to_owned());
         ruled.refused(&tip, words);
     }
+}
+
+/// Main moves to a stricter descendant between the lander's own look and its push: the push is
+/// leased on the main that was checked, so nothing lands under the old rules. The batch descends
+/// from the stricter main, so only the lease, not the fast-forward, can refuse the push.
+#[test]
+fn a_main_that_moves_after_the_look_is_not_landed_under_the_old_rules() {
+    let ruled = Ruled::new(LIST);
+    // A stricter rules file on main's descendant, signed like the batch on top of it. What the
+    // lander checks against is the main before it; what the forge holds when it pushes is this one.
+    git_in(&ruled.work, &["checkout", "-q", "--detach", &ruled.main]);
+    std::fs::write(ruled.work.join("rules.toml"), "refuse\n").unwrap();
+    let strict = ruled.signed(&Ruled::commit_in(&ruled.work, &["rules.toml"], "strict"));
+    let tip = ruled.signed(&ruled.change(&["code"], "by hand"));
+    git_in(
+        &ruled.work,
+        &[
+            "push",
+            "-q",
+            &ruled.fx.url(),
+            &format!("{tip}:refs/heads/{BATCH}"),
+            "--force",
+        ],
+    );
+    // While the lander reads the signer's keys (just before its look), main moves to the stricter
+    // descendant: the look still passes on the checked main, the push must not land.
+    let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let origin = ruled.fx.origin.clone();
+    let for_signers = strict.clone();
+    let public = std::fs::read_to_string(ruled.key.with_extension("pub")).unwrap();
+    let signers = RawForge::start(move |_| {
+        if !moved.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let _ = std::process::Command::new("git")
+                .args([
+                    &format!("--git-dir={}", origin.display()),
+                    "update-ref",
+                    "refs/heads/main",
+                    &for_signers,
+                ])
+                .status();
+        }
+        http("200 OK", "", &public)
+    });
+    let forge = start(&ruled.fx, &[(&tip, ok_run(&tip))]);
+    let url = format!("{}/signer.keys", signers.url());
+    let mut extra = RULES.to_vec();
+    extra.push(("PATH", &ruled.path));
+    extra.push(("QUEUE_LAND_SIGNER_KEYS_URL", &url));
+    let out = land(&ruled.fx, &forge, &tip, &extra);
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert_eq!(ruled.fx.main_tip(), strict);
 }
 
 #[test]

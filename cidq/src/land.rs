@@ -316,6 +316,13 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
         println!("{}", notice::land_already_part(sha));
         return Ok(0);
     }
+    // The main sha everything below is judged against: the lease on the push and the base of the
+    // rules check name exactly this commit.
+    let (rc, main_out) = git.capture(&["rev-parse", "refs/heads/main"]);
+    if rc != 0 {
+        return Err(rc);
+    }
+    let checked_main = main_out.trim().to_owned();
     let wanted = verdict::workflows(&env.ci_workflows);
     // The batch refs whose tip is the sha (one, unless a batch was rebuilt on the same commit), named as the runs name them.
     let (_, listing) = git.capture(&[
@@ -381,7 +388,7 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
         );
         return Ok(1);
     }
-    if !git.succeeds(&["merge-base", "--is-ancestor", "refs/heads/main", sha]) {
+    if !git.succeeds(&["merge-base", "--is-ancestor", &checked_main, sha]) {
         eprintln!("{}", notice::land_main_moved(sha));
         return Ok(3);
     }
@@ -389,7 +396,7 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
         let looked = landcheck::signers(&client(), &rules.signer_keys_url, work)
             .map_err(landcheck::Refused::Cannot)
             .and_then(|keys| {
-                landcheck::check(&git, &scratch, work, "refs/heads/main", sha, rules, &keys)
+                landcheck::check(&git, &scratch, work, &checked_main, sha, rules, &keys)
             });
         match looked {
             Ok(count) => println!("{}", notice::land_rules_hold(count)),
@@ -405,9 +412,13 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
             }
         }
     }
+    // The push is leased on exactly the main that was checked: a main which moved in between, to a
+    // descendant of what was checked included, refuses here and lands nothing under other rules.
+    let lease = format!("--force-with-lease=refs/heads/main:{checked_main}");
     if git.run(&[
         "push",
         "-q",
+        &lease,
         &env.ssh_url,
         &format!("{sha}:refs/heads/main"),
     ]) != 0
