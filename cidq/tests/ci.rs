@@ -14,13 +14,14 @@
 
 use cidf::http::{Method, Request, Response};
 use cidf::testing::FakeForgejo;
-use cidf::{connect, Api, Forge, Kind, RepoId, Token};
+use cidf::{Api, Forge, Kind, RepoId, Token};
 use cidq::ci::{
     cancel_orphans, cancel_snapshot_runs, did_not_run_log, failed_job, fault_jobs,
     not_published_line, own_red, own_red_api, red_jobs, red_transient, runs_on_branch,
     settle_faults, stalled_red, transient_log, verdict, wait_ci, BatchRecord, BatchSnapshot,
     CiConfig, Clock, RedLogs, SettleOutcome, SystemClock, WaitOutcome,
 };
+use cidq::http::connect;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -378,6 +379,14 @@ impl cidf::http::Http for ScriptedHttp {
                         .iter()
                         .filter(|r| r["commit_sha"].as_str() == Some(sha.as_str()))
                         .cloned()
+                        .map(|mut r| {
+                            // the queue starts what it judges, and the forge says that in the second field
+                            if r["event"].is_null() {
+                                r["event"] = json!("");
+                                r["trigger_event"] = json!("workflow_dispatch");
+                            }
+                            r
+                        })
                         .collect();
                     let total = all.len();
                     let page: usize = q.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
@@ -485,7 +494,7 @@ fn hr(id: u64, workflow: &str, status: &str, prettyref: &str) -> Value {
 fn dispatched(id: u64, workflow: &str, prettyref: &str) -> Value {
     json!({
         "id": id, "workflow_id": workflow, "status": "running", "prettyref": prettyref,
-        "commit_sha": SHA, "event": "workflow_dispatch",
+        "commit_sha": SHA, "event": "", "trigger_event": "workflow_dispatch",
         "event_payload": json!({"ref": format!("refs/heads/{prettyref}")}).to_string(),
     })
 }
@@ -1958,7 +1967,7 @@ fn case_1_through_fake_forgejo_drives_the_real_api() {
     let fake = Arc::new(FakeForgejo::new());
     fake.run(
         REPO,
-        json!({"id": 7, "workflow_id": "ci.yml", "status": "blocked", "commit_sha": SHA}),
+        json!({"id": 7, "workflow_id": "ci.yml", "status": "blocked", "commit_sha": SHA, "event": "push"}),
     );
     fake.job(
         REPO,
@@ -2290,9 +2299,13 @@ fn the_unfinished_runs_of_a_branch_are_asked_for_state_by_state() {
 /// list of the recorded commit still shows it. A finished run there is no reason to stay.
 #[test]
 fn a_run_no_state_listing_showed_is_found_by_the_recorded_commit() {
+    // Whatever started it: it needs the branch all the same.
+    let mut planned = hr(8, "ci.yml", "some-new-state", "queue-batch/9-1");
+    planned["event"] = json!("schedule");
     let script = Script {
         runs: vec![
             hr(7, "ci.yml", "some-new-state", "queue-batch/9-1"),
+            planned,
             hr(10, "ci.yml", "success", "queue-batch/9-1"),
         ],
         ..Script::default()
@@ -2301,7 +2314,7 @@ fn a_run_no_state_listing_showed_is_found_by_the_recorded_commit() {
     let api = forge.api();
     let runs = runs_on_branch(&*api, &repo(), "queue-batch/9-1", SHA).expect("the listing reads");
     let ids: Vec<u64> = runs.iter().map(|r| r.id).collect();
-    assert_eq!(ids, [7]);
+    assert_eq!(ids, [7, 8]);
 }
 
 /// An unfinished run that names no branch may be this batch's: that is no answer, not an empty one.

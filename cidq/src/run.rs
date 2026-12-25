@@ -14,10 +14,11 @@
 use crate::batch::{Batch, BatchConfig, BATCHES_REFS};
 use crate::ci::{self, CiVerdict, Clock, SettleOutcome, SystemClock, WaitOutcome};
 use crate::gitproc::Git;
+use crate::http::connect;
 use crate::lock::{Gitq, Holder, Run as LockRun};
 use crate::verdict;
 use cidf::http::{Client, Redirects, Settings};
-use cidf::{connect, Api, Forge, Kind, NewDispatch, RepoId, RunStatus, Token};
+use cidf::{Api, Forge, Kind, NewDispatch, RepoId, RunStatus, Token};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::process::Command;

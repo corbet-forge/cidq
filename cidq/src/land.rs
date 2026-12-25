@@ -19,7 +19,7 @@ use crate::landcheck;
 use crate::notice;
 use crate::verdict;
 use cidf::http::{Client, Redirects, Settings};
-use cidf::{connect, Api, Forge, Kind, RepoId, RunFilter, Token};
+use cidf::{Api, Forge, Kind, RepoId, RunFilter, Token};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -227,7 +227,8 @@ fn green(
     match api.all_runs(repo, &filter) {
         Ok(mut runs) => {
             // The forge filters by commit; a run it lists for another commit is not this commit's verdict, whatever it says.
-            runs.retain(|r| r.commit == sha);
+            // Nor is a run of an event which does not count.
+            runs.retain(|r| r.commit == sha && verdict::counts(r));
             if verdict::green(&runs, wanted, refs) {
                 GREEN
             } else {
@@ -255,7 +256,7 @@ fn client() -> Client {
 fn api_of(env: &LandEnv) -> Result<(Box<dyn Api>, RepoId), String> {
     let forge = Forge::new(Kind::Forgejo, &env.forge).map_err(|e| e.to_string())?;
     let repo = RepoId::parse(&env.repo).map_err(|e| e.to_string())?;
-    let api = connect(
+    let api = crate::http::connect(
         forge,
         Arc::new(client()),
         Some(Token::new(env.read_token.clone())),

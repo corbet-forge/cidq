@@ -846,7 +846,11 @@ pub fn is_orphan(run: &Run) -> bool {
     if run.workflow == "queue.yml" {
         return false;
     }
-    if run.event.starts_with("pull_request") {
+    if run
+        .event
+        .split(' ')
+        .any(|name| name.starts_with("pull_request"))
+    {
         return false;
     }
     if run
@@ -875,8 +879,16 @@ fn is_full_sha(sha: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Every run of the repository on `sha` (the shell's `runs_of SHA`), newest first as the forge lists them.
+/// The runs of the repository on `sha` which may say something about it ([`crate::verdict::counts`]), newest first as
+/// the forge lists them.
 pub fn runs_on(api: &dyn Api, repo: &RepoId, sha: &str) -> Option<Vec<Run>> {
+    let mut runs = every_run_on(api, repo, sha)?;
+    runs.retain(crate::verdict::counts);
+    Some(runs)
+}
+
+/// Every run on `sha`, whatever started it.
+fn every_run_on(api: &dyn Api, repo: &RepoId, sha: &str) -> Option<Vec<Run>> {
     let filter = RunFilter {
         commit: Some(sha.to_owned()),
         ..RunFilter::default()
@@ -918,7 +930,7 @@ pub fn runs_on_branch(
         }
         found.extend(listed);
     }
-    found.extend(runs_on(api, repo, sha)?);
+    found.extend(every_run_on(api, repo, sha)?);
     let unfinished = found.into_iter().filter(|r| !is_finished(&r.status));
     let mut runs = Vec::new();
     for run in unfinished {
@@ -1786,8 +1798,10 @@ mod tests {
         queue_yml.workflow = "queue.yml".to_owned();
         assert!(!is_orphan(&queue_yml));
         let mut pull = orphan("hold/demo/gone");
-        pull.event = "pull_request".to_owned();
-        assert!(!is_orphan(&pull));
+        for event in ["pull_request", "push pull_request_target"] {
+            pull.event = event.to_owned();
+            assert!(!is_orphan(&pull), "{event}");
+        }
         let mut tag = orphan("v1");
         tag.event_payload = "{\"ref\":\"refs/tags/v1\"}".to_owned();
         assert!(!is_orphan(&tag));

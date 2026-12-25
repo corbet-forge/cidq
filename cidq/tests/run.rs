@@ -13,8 +13,9 @@ mod common;
 
 use cidf::http::{Method, Request, Response};
 use cidf::testing::FakeForgejo;
-use cidf::{connect, Api, Forge, Kind, RepoId, Token};
+use cidf::{Api, Forge, Kind, RepoId, Token};
 use cidq::ci::{Clock, SystemClock};
+use cidq::http::connect;
 use cidq::run::{land, Config, QueueRun};
 use common::exec_file;
 use serde_json::{json, Value};
@@ -316,14 +317,17 @@ fn not_found(req: &Request, what: &str) -> Response {
 }
 
 fn run_json(id: u64, workflow: &str, status: &str, prettyref: &str, sha: &str) -> Value {
-    json!({"id": id, "workflow_id": workflow, "status": status, "prettyref": prettyref, "commit_sha": sha, "event": "push"})
+    json!({
+        "id": id, "workflow_id": workflow, "status": status, "prettyref": prettyref,
+        "commit_sha": sha, "event": "push", "trigger_event": "push",
+    })
 }
 
 /// One run as the queue's own dispatch leaves it: dispatched event, the full batch ref in the payload.
 fn dispatched_json(id: u64, workflow: &str, status: &str, prettyref: &str, sha: &str) -> Value {
     json!({
         "id": id, "workflow_id": workflow, "status": status, "prettyref": prettyref,
-        "commit_sha": sha, "event": "workflow_dispatch",
+        "commit_sha": sha, "event": "", "trigger_event": "workflow_dispatch",
         "event_payload": json!({"ref": format!("refs/heads/{prettyref}")}).to_string(),
     })
 }
@@ -5640,4 +5644,50 @@ fn a_file_left_by_a_failed_generator_rejects_nobody() {
     assert!(landed(&f, "c"), "{}", sink.joined());
     assert_ne!(git_in(&f.origin, &["show", "main:gen.txt"]), "half");
     assert!(f.work.join("tool").exists());
+}
+
+/// The tree of the entry was green before, in runs of a pull request alone: that says nothing. The entry is checked in its
+/// batch, and lands only when that is green.
+#[test]
+fn a_tree_which_only_a_pull_request_found_green_is_checked_again() {
+    for (event, trigger) in [
+        ("pull_request", "pull_request"),
+        ("push", "pull_request_target"),
+        ("", ""),
+    ] {
+        for green in [false, true] {
+            let f = Fixture::new();
+            let tip = f.add_queue("a", "a.txt", 1);
+            let tree = git_in(&f.work, &["rev-parse", &format!("{tip}^{{tree}}")]);
+            git_in(
+                &f.origin,
+                &["update-ref", &format!("refs/verdicts/{tree}"), &tip],
+            );
+            let mut run = run_json(7, "ci.yml", "success", "main", &tip);
+            run["event"] = json!(event);
+            run["trigger_event"] = json!(trigger);
+            let mut script = Script::default();
+            script.runs.push(run);
+            let main = git_in(&f.work, &["rev-parse", "main"]);
+            script
+                .runs
+                .push(run_json(8, "ci.yml", "success", "main", &main));
+            let sink = TestSink::default();
+            let clock = FakeClock::new();
+            let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+            answer_by_entries(
+                &sink,
+                &forge,
+                move |_| if green { "green" } else { REAL_FAIL },
+            );
+            drain(&mut q, &f, None);
+            assert_eq!(forge.with(|s| s.dispatches[0].0.clone()), "ci.yml");
+            assert_eq!(
+                landed(&f, "a"),
+                green,
+                "{event} {trigger}: {}",
+                sink.joined()
+            );
+        }
+    }
 }

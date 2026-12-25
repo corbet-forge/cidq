@@ -1704,3 +1704,38 @@ fn a_landing_whose_answer_is_lost_is_one_only_while_main_holds_it() {
         }
     }
 }
+
+/// What started a run decides whether it counts, and the forge says it in two fields.
+#[test]
+fn only_runs_of_an_event_which_counts_make_a_commit_or_its_tree_green() {
+    for (event, trigger, lands) in [
+        ("", "workflow_dispatch", true),
+        ("push", "push", true),
+        ("push", "", true),
+        ("", "", false),
+        ("pull_request", "pull_request", false),
+        ("push", "pull_request_target", false),
+        ("pull_request", "workflow_dispatch", false),
+        ("push", "schedule", false),
+    ] {
+        let named = |git_ref: &str, sha: &str| {
+            let mut run = run_json(1, "ci.yml", "success", git_ref, sha);
+            run["event"] = json!(event);
+            run["trigger_event"] = json!(trigger);
+            vec![run]
+        };
+        for by_tree in [false, true] {
+            let fx = Fixture::new();
+            let batch = "queue-batch/10511701-1";
+            let forge = if by_tree {
+                start(&fx, &[(&fx.b2, vec![]), (&fx.v2, named("main", &fx.v2))])
+            } else {
+                start(&fx, &[(&fx.b2, named(batch, &fx.b2)), (&fx.v2, vec![])])
+            };
+            let out = land(&fx, &forge, &fx.b2, &[]);
+            let what = format!("{event:?} {trigger:?} by tree {by_tree}: {}", out.stderr);
+            assert_eq!(out.code, Some(i32::from(!lands)), "{what}");
+            assert_eq!(fx.main_tip() == fx.b2, lands, "{what}");
+        }
+    }
+}

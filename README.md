@@ -29,7 +29,10 @@ Fast-forward the main branch to a green queue batch. It checks, itself, and in t
 2. every workflow of `QUEUE_CI_WORKFLOWS` has runs of that batch ref on exactly this commit, and all are a success, read from the
    forge's Actions interface now. Runs of other refs on the same commit are not the batch's: a fast-forward batch's commit is the
    worker's own and carries the runs of the worker's hold ref. Or the same TREE was green before: `refs/verdicts/<tree>` names a
-   commit with that tree whose runs are green;
+   commit with that tree whose runs are green. The ref alone never counts: the runs are read. And of all these only the runs
+   count whose event is `push` or `workflow_dispatch`; the forge names it in two fields, and every one which is not empty has to
+   say so. A run of a pull request (`pull_request`, `pull_request_target`) may have run another commit, or a workflow its author
+   wrote. It is no verdict here, nor for `cidq run`, and neither is one of a schedule or of any other event;
 3. the main branch is an ancestor of the commit (a fast-forward, never a force), and it is the very commit the batch was
    built on: `cidq run` puts each batch's record (`refs/queue-batches/<batch ref>`) on that commit. Where main went back since,
    the batch would bring back what was taken out. A batch without such a record is held to the fast-forward alone.

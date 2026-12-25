@@ -10,6 +10,17 @@ pub fn workflows(setting: &str) -> Vec<String> {
         .collect()
 }
 
+/// The events whose runs say whether a commit is green. A run of any other event may have run another commit than the one
+/// it is listed under, with a workflow somebody else wrote (`pull_request`, `pull_request_target`), so an event which
+/// is not named here does not count.
+pub const EVENTS: [&str; 2] = ["push", "workflow_dispatch"];
+
+/// Whether `run` may say that its commit is green: each name the forge gives for what started it (see
+/// [`crate::http::connect`]) is one of [`EVENTS`]. No name is none of them.
+pub fn counts(run: &Run) -> bool {
+    run.event.split(' ').all(|name| EVENTS.contains(&name))
+}
+
 /// Whether every workflow in `wanted` has at least one run among `runs` and every such run is a success. A run of a
 /// workflow that is not wanted does not count. When `refs` is given, only the runs on one of those refs count: a
 /// fast-forward batch's commit is the worker's own and carries the runs of the worker's hold ref, which are not the
@@ -48,6 +59,26 @@ mod tests {
 
     fn want(setting: &str) -> Vec<String> {
         workflows(setting)
+    }
+
+    #[test]
+    fn a_run_counts_when_every_name_the_forge_gives_for_its_start_counts() {
+        for (event, does) in [
+            ("push", true),
+            ("workflow_dispatch", true),
+            ("push workflow_dispatch", true),
+            ("", false),
+            (" ", false),
+            ("pull_request", false),
+            ("push pull_request", false),
+            ("pull_request_target workflow_dispatch", false),
+            ("schedule", false),
+            ("an_event_nobody_knows", false),
+        ] {
+            let mut r = run("ci.yml", RunStatus::Success, "main");
+            r.event = event.to_owned();
+            assert_eq!(counts(&r), does, "{event:?}");
+        }
     }
 
     #[test]
