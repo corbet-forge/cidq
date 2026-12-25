@@ -4,7 +4,7 @@
 //! `landed_cleanup` and signed-path refusal in `regen_after_merge`. Every test names its outcome:
 //! the kept refs, the lines and statuses said, and which refs exist on the origin afterwards.
 
-use cidq::batch::{Batch, BatchConfig};
+use cidq::batch::{Batch, BatchConfig, REASON_NO_VERDICT};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -1026,7 +1026,10 @@ fn reject_refused_by_the_forge_keeps_the_queue_ref() {
     );
     let sink = TestSink::default();
     let mut b = f.batch(&sink, signed_cfg());
-    assert!(b.reject("plain1", &cidn::Reason::Conflict));
+    assert!(
+        !b.reject("plain1", &cidn::Reason::Conflict),
+        "a refused rename reports failure, it is no progress"
+    );
     assert!(
         f.origin_ref("refs/heads/queue/plain1").is_some(),
         "queue ref must stay"
@@ -1044,6 +1047,29 @@ fn reject_refused_by_the_forge_keeps_the_queue_ref() {
         st[0].2,
         "not rejected, the forge refused the rename to queue-rejected, the ref stays queued: conflicts with main or an earlier queue entry: rebase onto main and push again"
     );
+}
+
+/// The same refusal for a set-aside: the entry stays queued and the answer is failure.
+#[test]
+fn set_aside_refused_by_the_forge_reports_failure() {
+    let f = signed_fixture();
+    exec_file(
+        &f.origin.join("hooks/pre-receive"),
+        "#!/bin/sh\nwhile read -r _old _new ref; do case \"$ref\" in *queue-rejected*) exit 1;; esac; done\nexit 0\n",
+    );
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    assert!(!b.set_aside(
+        "plain1",
+        REASON_NO_VERDICT,
+        cidf::StatusState::Error,
+        "no verdict",
+    ));
+    assert!(f.origin_ref("refs/heads/queue/plain1").is_some());
+    assert!(f.origin_ref("refs/heads/queue-rejected/plain1").is_none());
+    assert!(sink
+        .joined()
+        .contains("could not reject queue/plain1: the forge refused the rename"));
 }
 
 #[test]
@@ -1282,7 +1308,10 @@ fn a_ref_pushed_again_since_the_fetch_is_not_renamed_away() {
     let sink = TestSink::default();
     let mut b = f.batch(&sink, signed_cfg());
     let new = pushed_since_the_fetch(&f);
-    assert!(b.reject("plain1", &cidn::Reason::Conflict));
+    assert!(
+        !b.reject("plain1", &cidn::Reason::Conflict),
+        "the lease refuses the rename, and that is failure, no progress"
+    );
     assert_eq!(f.origin_ref("refs/heads/queue/plain1"), Some(new));
     assert!(f.origin_ref("refs/heads/queue-rejected/plain1").is_none());
 }

@@ -225,8 +225,9 @@ impl<'a> Batch<'a> {
     }
 
     /// `reject REF REASON`: rename `queue/<ref>` to `queue-rejected/<ref>` in one atomic push, so a
-    /// rejected ref is never left with neither name. On refusal the entry stays queued and both the log
-    /// line and the status say so. A vanished ref is nothing to reject (still `true`): the run goes on.
+    /// rejected ref is never left with neither name. On refusal the entry stays queued, both the log
+    /// line and the status say so, and the answer is `false`: the caller must not report progress.
+    /// A vanished ref is nothing to reject (still `true`): the run goes on.
     ///
     /// The reason is written first, as the ref `refs/queue-reasons/<tip>/<word>` ([`reason_word`]), so
     /// that whoever sees the rejection finds it. Without it `qbatch --settle` counts the rejection
@@ -245,7 +246,9 @@ impl<'a> Batch<'a> {
                 },
                 Some(&sha),
             );
-        } else {
+            return true;
+        }
+        {
             let _ = cidn::announce(
                 self.sink,
                 &cidn::Notice::RejectRefusedLog {
@@ -262,18 +265,25 @@ impl<'a> Batch<'a> {
                 Some(&sha),
             );
         }
-        true
+        false
     }
 
     /// Take the entry out of the queue for a reason [`cidn::Reason`] has no words for: `word` names it in [`REASONS`],
-    /// `why` is what the run says and what the commit's status in `state` carries.
-    pub fn set_aside(&mut self, entry: &str, word: &str, state: cidf::StatusState, why: &str) {
+    /// `why` is what the run says and what the commit's status in `state` carries. `false` when the forge
+    /// refused the rename (the entry stays queued); `true` when it is set aside or already gone.
+    pub fn set_aside(
+        &mut self,
+        entry: &str,
+        word: &str,
+        state: cidf::StatusState,
+        why: &str,
+    ) -> bool {
         let Some(sha) = self.queue_sha(entry) else {
-            return;
+            return true;
         };
         if !self.rename_rejected(entry, &sha, word) {
             self.sink.say(&format!("queue: could not reject queue/{entry}: the forge refused the rename to queue-rejected, so it stays queued ({why})"));
-            return;
+            return false;
         }
         self.sink
             .say(&format!("queue: REJECTED queue/{entry}: {why}"));
@@ -286,6 +296,7 @@ impl<'a> Batch<'a> {
             self.sink
                 .say(&format!("queue: could not set the status of {sha}"));
         }
+        true
     }
 
     /// The reason ref first, then `queue/<entry>` becomes `queue-rejected/<entry>` in one update.

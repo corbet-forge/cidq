@@ -979,8 +979,13 @@ impl<'a> QueueRun<'a> {
         }
         if kept.len() == 1 {
             let workflows = self.state.last_red.clone();
-            self.batch
-                .reject(&kept[0], &cidn::Reason::Red { workflows });
+            if !self
+                .batch
+                .reject(&kept[0], &cidn::Reason::Red { workflows })
+            {
+                self.state.fault = true;
+                return false;
+            }
             return true;
         }
         self.say_notice(&cidn::Notice::Bisecting { count: kept.len() });
@@ -1005,12 +1010,15 @@ impl<'a> QueueRun<'a> {
             self.state.halving = before;
             return a && b;
         }
-        self.batch.set_aside(
+        if !self.batch.set_aside(
             &kept[0],
             crate::batch::REASON_NO_VERDICT,
             cidf::StatusState::Error,
             "no verdict, the change was not judged: nothing can be read about its failed checks, twice, alone; push it again",
-        );
+        ) {
+            self.state.fault = true;
+            return false;
+        }
         true
     }
 
@@ -1054,12 +1062,16 @@ impl<'a> QueueRun<'a> {
                         "holds a commit which may not land: {}; push it again without",
                         reasons.last().map(String::as_str).unwrap_or_default()
                     );
-                    self.batch.set_aside(
+                    if !self.batch.set_aside(
                         &entry,
                         crate::batch::REASON_SIGNATURE,
                         cidf::StatusState::Failure,
                         &why,
-                    );
+                    ) {
+                        // The rename was refused: the entry stays queued and the round fails,
+                        // it does not report the rest as left behind it.
+                        return None;
+                    }
                 }
                 Err(crate::landcheck::Refused::Cannot(why)) => {
                     println!(
@@ -1148,12 +1160,16 @@ impl<'a> QueueRun<'a> {
                 let why = format!(
                     "did not finish in {limit} twice, alone; it judged nothing and is out of the queue"
                 );
-                self.batch.set_aside(
+                if !self.batch.set_aside(
                     entry,
                     crate::batch::REASON_TIME_LIMIT,
                     cidf::StatusState::Error,
                     &why,
-                );
+                ) {
+                    // The rename was refused: keep the retry mark and report failure.
+                    self.state.fault = true;
+                    return false;
+                }
                 self.drop_time_mark(tip, 1);
                 return true;
             }
