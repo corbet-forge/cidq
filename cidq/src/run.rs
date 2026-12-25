@@ -380,10 +380,25 @@ impl SnapshotReader {
     /// when a clean-up pass already listed them, else one `ls-remote` of
     /// both now. A record naming another branch is dropped by the
     /// assembly in `ci`: no record of this batch, no runs read.
+    ///
+    /// With `guard` (this run's own published record commit and sha) the
+    /// guard is asked first, from the one `ls-remote` alone: a record
+    /// ref standing elsewhere, or unreadable, gives a snapshot with no
+    /// record and no runs — no foreign record commit is fetched and no
+    /// runs are listed.
     fn read(
         &self,
         batch_ref: &str,
         listed: Option<(Option<String>, Option<String>)>,
+    ) -> ci::BatchSnapshot {
+        self.read_guarded(batch_ref, listed, None)
+    }
+
+    fn read_guarded(
+        &self,
+        batch_ref: &str,
+        listed: Option<(Option<String>, Option<String>)>,
+        guard: Option<(&str, &str)>,
     ) -> ci::BatchSnapshot {
         let (head, record_commit) = match listed {
             Some(pair) => pair,
@@ -411,11 +426,35 @@ impl SnapshotReader {
                 pair
             }
         };
+        // The guard first, from what is already held: a record ref that
+        // does not stand at the published commit is not this run's
+        // batch — no foreign commit is fetched and no runs are listed.
+        let refused = match guard {
+            Some((published, _)) => record_commit.as_deref() != Some(published),
+            None => false,
+        };
+        if refused {
+            return ci::BatchSnapshot::assembled_guarded(
+                &*self.api,
+                &self.repo,
+                batch_ref.to_owned(),
+                None,
+                head,
+                guard,
+            );
+        }
         let record = record_commit.and_then(|c| {
             let _ = self.qgit.run_quiet(&["fetch", "-q", "origin", &c]);
             recorded_of(&self.git, &c)
         });
-        ci::BatchSnapshot::assembled(&*self.api, &self.repo, batch_ref.to_owned(), record, head)
+        ci::BatchSnapshot::assembled_guarded(
+            &*self.api,
+            &self.repo,
+            batch_ref.to_owned(),
+            record,
+            head,
+            guard,
+        )
     }
 }
 
@@ -671,6 +710,27 @@ impl<'a> QueueRun<'a> {
         self.reader.read(batch_ref, listed)
     }
 
+    /// [`Self::snapshot`] under this run's own-batch guard.
+    fn snapshot_guarded(
+        &self,
+        batch_ref: &str,
+        published_commit: &str,
+        published_sha: &str,
+    ) -> ci::BatchSnapshot {
+        if published_commit.is_empty() {
+            return ci::BatchSnapshot::assembled_guarded(
+                &*self.api,
+                &self.repo,
+                batch_ref.to_owned(),
+                None,
+                None,
+                Some((published_commit, published_sha)),
+            );
+        }
+        self.reader
+            .read_guarded(batch_ref, None, Some((published_commit, published_sha)))
+    }
+
     /// The record for a batch this run just built, message first line the
     /// merged batch commit, second the batch branch it belongs to, third
     /// `entries: <entry> <tip> ...` for the entries it was built from,
@@ -758,9 +818,7 @@ impl<'a> QueueRun<'a> {
     /// not the one this run published: nothing is cancelled, nothing
     /// is deleted.
     fn say_not_published(&self, batch_ref: &str) {
-        self.say_line(&format!(
-            "queue: the batch ref {batch_ref} stays: its record is not the one this run published, so nothing is cancelled or deleted"
-        ));
+        self.say_line(&ci::not_published_line(batch_ref));
     }
 
     /// The owner question of a clean-up pass: the queue run that made
@@ -785,14 +843,10 @@ impl<'a> QueueRun<'a> {
 
     /// Clean up the batches left behind, for every batch name found in
     /// heads or records. Only while this run holds the queue lock: the
-    /// caller is the holder loop (or this run's own batch, finished).
-    /// One `ls-remote` reads heads and records together; when it fails,
-    /// say so and do nothing at all, however valid what it printed
-    /// already looks. The general pass is crate-private; a numbered
-    /// (`Some`) pass is this run's own batch only, and the record must
-    /// still carry the record commit and the sha this run published
-    /// for it (see `delete_own_batch`).
-    pub(crate) fn cleanup_batches(&self, only: Option<(String, String, String)>) {
+    /// caller is the holder loop. One `ls-remote` reads heads and records
+    /// together; when it fails, say so and do nothing at all, however
+    /// valid what it printed already looks.
+    pub(crate) fn cleanup_batches(&self) {
         let gitq = self.gitq_git();
         let (code, out) = self.listing.read(&gitq);
         if code != 0 {
@@ -811,17 +865,8 @@ impl<'a> QueueRun<'a> {
                 listed.entry(batch_ref.to_owned()).or_default().1 = Some(sha.to_owned());
             }
         }
-        if let Some((name, _, _)) = &only {
-            listed.retain(|k, _| k == name);
-        }
         for (batch_ref, (head, record_commit)) in listed {
-            self.cleanup_batch(
-                &batch_ref,
-                head,
-                record_commit,
-                only.as_ref()
-                    .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())),
-            );
+            self.cleanup_batch(&batch_ref, head, record_commit, None);
         }
     }
 
@@ -839,7 +884,7 @@ impl<'a> QueueRun<'a> {
         batch_ref: &str,
         head: Option<String>,
         record_commit: Option<String>,
-        own: Option<(&str, &str, &str)>,
+        own: Option<(&ci::BatchSnapshot, &str, &str)>,
     ) {
         // (a) The queue run that owns it is known finished; not this run.
         // This run's own batch needs no owner question: this run has
@@ -863,7 +908,20 @@ impl<'a> QueueRun<'a> {
             );
             return;
         };
-        let snap = self.snapshot(batch_ref, Some((head.clone(), Some(record_commit))));
+        // This run's own batch arrives with the snapshot `delete_own_batch`
+        // already guarded: only the record this run published proves
+        // ownership, and that was proved before any fetch of a foreign
+        // record or listing of runs. A record that moved, or that names
+        // another sha, is another batch's record now: cancel nothing,
+        // delete nothing, and say so in one line.
+        let supplied;
+        let snap = match own {
+            Some((snap, _, _)) => snap,
+            None => {
+                supplied = self.snapshot(batch_ref, Some((head.clone(), Some(record_commit))));
+                &supplied
+            }
+        };
         let Some(record) = snap.record() else {
             self.say_batch_stays(
                 batch_ref,
@@ -880,10 +938,6 @@ impl<'a> QueueRun<'a> {
             );
             return;
         }
-        // This run's own batch: only the record this run published
-        // proves ownership. A record that moved, or that names another
-        // sha, is another batch's record now: cancel nothing, delete
-        // nothing, and say so in one line.
         if let Some((_, published_commit, published_sha)) = own {
             if !snap.published(published_commit, published_sha) {
                 self.say_not_published(batch_ref);
@@ -930,7 +984,7 @@ impl<'a> QueueRun<'a> {
                 return;
             }
         } else if !going.is_empty() {
-            let said = ci::cancel_snapshot_runs(&*self.api, &self.repo, &snap, &self.cfg.ci_list());
+            let said = ci::cancel_snapshot_runs(&*self.api, &self.repo, snap, &self.cfg.ci_list());
             for notice in &said {
                 self.say_notice(notice);
             }
@@ -1003,20 +1057,23 @@ impl<'a> QueueRun<'a> {
     /// the same clean-up for its own name: the record commit and the
     /// sha this run published prove ownership, so a record rewritten
     /// since (another commit, another sha) cancels and deletes
-    /// nothing. The guard comes first, before any fetch or listing of
-    /// the clean-up: a record that is missing or not the published one
-    /// gives the one line and nothing else happens.
+    /// nothing. The guard comes first, from what this run already holds
+    /// or from one `ls-remote`: a record that is missing or not the
+    /// published one gives the one line, with no foreign record fetched
+    /// and no runs listed, and nothing else happens. A batch that still
+    /// passes is cleaned from the snapshot just read.
     fn delete_own_batch(&self, batch_ref: &str, published_commit: &str, published_sha: &str) {
-        let snap = self.snapshot(batch_ref, None);
+        let snap = self.snapshot_guarded(batch_ref, published_commit, published_sha);
         if !snap.published(published_commit, published_sha) {
             self.say_not_published(batch_ref);
             return;
         }
-        self.cleanup_batches(Some((
-            batch_ref.to_owned(),
-            published_commit.to_owned(),
-            published_sha.to_owned(),
-        )));
+        self.cleanup_batch(
+            batch_ref,
+            snap.head().map(str::to_owned),
+            snap.record().map(|r| r.commit.clone()),
+            Some((&snap, published_commit, published_sha)),
+        );
     }
 
     /// `own_red` for one entry: its exact tip's newest gating run outside the batches failed. An unreadable
@@ -1328,8 +1385,11 @@ impl<'a> QueueRun<'a> {
                 let batch_ref = batch_ref.clone();
                 let published = record_commit.as_deref().unwrap_or_default().to_owned();
                 let sha2 = sha.clone();
+                let guard = (published.clone(), sha2.clone());
                 (
-                    Arc::new(move || reader.read(&batch_ref, None)),
+                    Arc::new(move || {
+                        reader.read_guarded(&batch_ref, None, Some((&guard.0, &guard.1)))
+                    }),
                     published,
                     sha2,
                 )
@@ -1338,8 +1398,16 @@ impl<'a> QueueRun<'a> {
             let mut say = |n: cidn::Notice| {
                 let _ = cidn::announce(sink, &n, None);
             };
+            let mut say_line_wait = |line: &str| sink.say(line);
             outcome = ci::wait_ci(
-                &*self.api, &self.repo, &sha, &batch_ref, &ci_cfg, self.clock, &mut say,
+                &*self.api,
+                &self.repo,
+                &sha,
+                &batch_ref,
+                &ci_cfg,
+                self.clock,
+                &mut say,
+                &mut say_line_wait,
             );
             self.state.ci_rc = outcome.code();
             if outcome == WaitOutcome::Red {
@@ -1352,6 +1420,7 @@ impl<'a> QueueRun<'a> {
                     &ci_cfg,
                     self.clock,
                     &mut say,
+                    &mut say_line_wait,
                 ) {
                     SettleOutcome::RunnerFault { last_red } => {
                         runner_fault = true;
@@ -1376,20 +1445,19 @@ impl<'a> QueueRun<'a> {
             // else does it. Never earlier: `settle_faults` reads a cancelled run without a failed job as a
             // verdict, and the text would name the jobs the queue cancelled itself.
             if outcome == WaitOutcome::Red && !runner_fault {
-                let snap = self.snapshot(&batch_ref, None);
-                // The same guard as this run's own clean-up: the record
-                // must still be the one this run published. A rewritten
-                // record cancels nothing and says so in one line.
                 let published = record_commit.as_deref().unwrap_or_default();
-                if snap.published(published, &sha) {
-                    for notice in
-                        ci::cancel_snapshot_runs(&*self.api, &self.repo, &snap, &self.cfg.ci_list())
-                    {
-                        self.say_notice(&notice);
-                    }
-                } else {
-                    self.say_not_published(&batch_ref);
-                }
+                let snap = self.snapshot_guarded(&batch_ref, published, &sha);
+                ci::cancel_published(
+                    &*self.api,
+                    &self.repo,
+                    &snap,
+                    Some(&batch_ref),
+                    published,
+                    &sha,
+                    &self.cfg.ci_list(),
+                    &mut |n| self.say_notice(&n),
+                    &mut |line| self.say_line(line),
+                );
             }
             if outcome == WaitOutcome::Green {
                 let spec = format!("{sha}:refs/verdicts/{tree}");
@@ -1851,7 +1919,7 @@ impl LockRun for QueueRun<'_> {
     }
 
     fn cleanup(&mut self) {
-        self.cleanup_batches(None);
+        self.cleanup_batches();
     }
 
     fn process(&mut self, refs: &[String]) -> bool {

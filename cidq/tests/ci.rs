@@ -16,10 +16,10 @@ use cidf::http::{Method, Request, Response};
 use cidf::testing::FakeForgejo;
 use cidf::{connect, Api, Forge, Kind, RepoId, Token};
 use cidq::ci::{
-    cancel_orphans, cancel_snapshot_runs, did_not_run_log, failed_job, fault_jobs, own_red,
-    own_red_api, red_jobs, red_transient, settle_faults, stalled_red, transient_log, verdict,
-    wait_ci, BatchRecord, BatchSnapshot, CiConfig, Clock, RedLogs, SettleOutcome, SystemClock,
-    WaitOutcome,
+    cancel_orphans, cancel_snapshot_runs, did_not_run_log, failed_job, fault_jobs,
+    not_published_line, own_red, own_red_api, red_jobs, red_transient, runs_on_branch,
+    settle_faults, stalled_red, transient_log, verdict, wait_ci, BatchRecord, BatchSnapshot,
+    CiConfig, Clock, RedLogs, SettleOutcome, SystemClock, WaitOutcome,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -82,17 +82,22 @@ impl Said {
         }
     }
 
-    fn take(&mut self) -> Vec<String> {
+    fn take(&self) -> Vec<String> {
         self.lines.lock().unwrap().drain(..).collect()
     }
 
-    fn sink(&mut self) -> impl FnMut(cidn::Notice) + '_ {
+    fn sink(&self) -> impl FnMut(cidn::Notice) + '_ {
         let lines = self.lines.clone();
         move |notice: cidn::Notice| {
             if let Some(line) = notice.line() {
                 lines.lock().unwrap().push(line);
             }
         }
+    }
+
+    fn line_sink(&self) -> impl FnMut(&str) + '_ {
+        let lines = self.lines.clone();
+        move |line: &str| lines.lock().unwrap().push(line.to_owned())
     }
 }
 
@@ -171,6 +176,18 @@ struct Script {
     statuses: Vec<(String, String)>,
     /// The statuses listing answers 500.
     statuses_unreadable: bool,
+    /// The next branch listing answered changes this run's status (the run moves between two calls).
+    move_run: Option<(u64, String, String)>,
+    /// Every branch status asked for, in order.
+    branch_statuses: Vec<String>,
+}
+
+fn set_run_status(runs: &mut [Value], id: u64, status: &str) {
+    for r in runs.iter_mut() {
+        if r["id"].as_u64() == Some(id) {
+            r["status"] = json!(status);
+        }
+    }
 }
 
 struct Scripted {
@@ -291,6 +308,22 @@ impl cidf::http::Http for ScriptedHttp {
                 Ok(answer(request, 200, json!(items)))
             }
             (false, ["runs"]) => {
+                if !q.contains_key("head_sha") {
+                    if let Some(st) = q.get("status").cloned() {
+                        state.branch_statuses.push(st);
+                    } else {
+                        state.branch_statuses.push(String::new());
+                    }
+                    if let Some((id, from, to)) = state.move_run.clone() {
+                        let asked = q.get("status").map(String::as_str).unwrap_or("");
+                        if asked == from {
+                            set_run_status(&mut state.runs, id, &to);
+                            set_run_status(&mut state.running, id, &to);
+                            set_run_status(&mut state.waiting, id, &to);
+                            state.move_run = None;
+                        }
+                    }
+                }
                 let (list, total) = if let Some(status) = q.get("status") {
                     if status == "running" && state.running_unreadable {
                         return Ok(answer(
@@ -495,7 +528,7 @@ fn case_1_the_stuck_run_of_2026_11_27_is_red_after_two_polls() {
     assert!(stalled_red(&runs, &jobs_of, "", &["ci.yml".to_owned()]));
 
     let clock = FakeClock::new();
-    let mut said = new_said();
+    let said = new_said();
     let outcome = wait_ci(
         &*api,
         &repo(),
@@ -504,6 +537,7 @@ fn case_1_the_stuck_run_of_2026_11_27_is_red_after_two_polls() {
         &config(&["ci.yml"], 4, 1),
         &clock,
         &mut said.sink(),
+        &mut said.line_sink(),
     );
     assert_eq!(outcome, WaitOutcome::Red);
     assert_eq!(outcome.code(), 1);
@@ -535,7 +569,7 @@ fn stalled_needs_two_consecutive_polls() {
     let forge = Scripted::new(script);
     let api = forge.api();
     let clock = FakeClock::new();
-    let mut said = new_said();
+    let said = new_said();
     let outcome = wait_ci(
         &*api,
         &repo(),
@@ -544,6 +578,7 @@ fn stalled_needs_two_consecutive_polls() {
         &config(&["ci.yml"], 4, 1),
         &clock,
         &mut said.sink(),
+        &mut said.line_sink(),
     );
     assert_eq!(outcome, WaitOutcome::Red);
     // Seen on the second poll: exactly one poll interval slept, never the whole wait.
@@ -612,7 +647,7 @@ fn case_2_a_failed_job_is_red_at_once_and_cancels_only_the_batch_run() {
     ));
 
     let clock = FakeClock::new();
-    let mut said = new_said();
+    let said = new_said();
     let mut cfg9 = config(&["ci.yml"], 4, 1);
     cfg9.snapshot = Some({
         // The fresh reading the wait cancels from: this test's own forge,
@@ -648,6 +683,7 @@ fn case_2_a_failed_job_is_red_at_once_and_cancels_only_the_batch_run() {
         &cfg9,
         &clock,
         &mut said.sink(),
+        &mut said.line_sink(),
     );
     assert_eq!(outcome, WaitOutcome::Red);
     assert_eq!(outcome.code(), 1);
@@ -668,7 +704,7 @@ fn case_2_a_failed_job_is_red_at_once_and_cancels_only_the_batch_run() {
         s.cancelled.clear();
         s.cancel_refused.push(7);
     });
-    let mut said2 = new_said();
+    let said2 = new_said();
     let outcome = wait_ci(
         &*api,
         &repo(),
@@ -677,6 +713,7 @@ fn case_2_a_failed_job_is_red_at_once_and_cancels_only_the_batch_run() {
         &cfg9,
         &clock,
         &mut said2.sink(),
+        &mut said2.line_sink(),
     );
     assert_eq!(outcome.code(), 1);
     assert_eq!(
@@ -694,7 +731,7 @@ fn case_2_a_failed_job_is_red_at_once_and_cancels_only_the_batch_run() {
         s.cancelled.clear();
         s.cancel_refused.clear();
     });
-    let mut said3 = new_said();
+    let said3 = new_said();
     let outcome = wait_ci(
         &*api,
         &repo(),
@@ -703,6 +740,7 @@ fn case_2_a_failed_job_is_red_at_once_and_cancels_only_the_batch_run() {
         &config(&["ci.yml"], 4, 1),
         &clock,
         &mut said3.sink(),
+        &mut said3.line_sink(),
     );
     assert_eq!(outcome.code(), 1);
     assert!(forge.with(|s| s.cancelled.clone()).is_empty());
@@ -817,7 +855,7 @@ fn case_2b_a_failed_ci_verdict_alone_never_fails_fast_and_a_running_job_times_ou
         );
     });
     let clock = FakeClock::new();
-    let mut said = new_said();
+    let said = new_said();
     let outcome = wait_ci(
         &*api,
         &repo(),
@@ -826,6 +864,7 @@ fn case_2b_a_failed_ci_verdict_alone_never_fails_fast_and_a_running_job_times_ou
         &config(&["ci.yml"], 4, 1),
         &clock,
         &mut said.sink(),
+        &mut said.line_sink(),
     );
     assert_eq!(outcome, WaitOutcome::Timeout);
     assert_eq!(outcome.code(), 2);
@@ -890,7 +929,7 @@ fn case_5_a_finished_run_is_never_asked_for_its_jobs() {
         &["ci.yml".to_owned()]
     ));
     let clock = FakeClock::new();
-    let mut said = new_said();
+    let said = new_said();
     assert_eq!(
         wait_ci(
             &*api,
@@ -899,12 +938,13 @@ fn case_5_a_finished_run_is_never_asked_for_its_jobs() {
             "",
             &config(&["ci.yml"], 4, 1),
             &clock,
-            &mut said.sink()
+            &mut said.sink(),
+            &mut said.line_sink()
         ),
         WaitOutcome::Red
     );
     forge.with(|s| s.runs = vec![run_json("success")]);
-    let mut said2 = new_said();
+    let said2 = new_said();
     assert_eq!(
         wait_ci(
             &*api,
@@ -913,7 +953,8 @@ fn case_5_a_finished_run_is_never_asked_for_its_jobs() {
             "",
             &config(&["ci.yml"], 4, 1),
             &clock,
-            &mut said2.sink()
+            &mut said2.sink(),
+            &mut said2.line_sink()
         ),
         WaitOutcome::Green
     );
@@ -1178,7 +1219,7 @@ fn case_12_only_the_batch_ref_counts_beside_the_hold_runs() {
             .collect();
     });
     let clock = FakeClock::new();
-    let mut said = new_said();
+    let said = new_said();
     assert_eq!(
         wait_ci(
             &*api,
@@ -1187,7 +1228,8 @@ fn case_12_only_the_batch_ref_counts_beside_the_hold_runs() {
             "queue-batch/12-1",
             &config(&["ci.yml"], 4, 1),
             &clock,
-            &mut said.sink()
+            &mut said.sink(),
+            &mut said.line_sink()
         ),
         WaitOutcome::Green
     );
@@ -1201,7 +1243,7 @@ fn case_12_only_the_batch_ref_counts_beside_the_hold_runs() {
             .collect();
         s.jobs.insert(34, vec![job_json(2, "nix-eval", "failure")]);
     });
-    let mut said2 = new_said();
+    let said2 = new_said();
     assert_eq!(
         wait_ci(
             &*api,
@@ -1210,7 +1252,8 @@ fn case_12_only_the_batch_ref_counts_beside_the_hold_runs() {
             "queue-batch/12-1",
             &config(&["ci.yml"], 4, 1),
             &clock,
-            &mut said2.sink()
+            &mut said2.sink(),
+            &mut said2.line_sink()
         ),
         WaitOutcome::Red
     );
@@ -1714,7 +1757,7 @@ fn case_13d_settle_faults_reruns_once_and_the_batch_goes_green() {
     let forge = Scripted::new(script);
     let api = forge.api();
     let clock = FakeClock::new();
-    let mut said = new_said();
+    let said = new_said();
     let outcome = settle_faults(
         &*api,
         &*forge.http(),
@@ -1724,6 +1767,7 @@ fn case_13d_settle_faults_reruns_once_and_the_batch_goes_green() {
         &settle_cfg(),
         &clock,
         &mut said.sink(),
+        &mut said.line_sink(),
     );
     assert_eq!(
         outcome,
@@ -1753,7 +1797,7 @@ fn case_13e_the_fault_coming_again_is_left_queued_after_one_rerun() {
     let forge = Scripted::new(script);
     let api = forge.api();
     let clock = FakeClock::new();
-    let mut said = new_said();
+    let said = new_said();
     let outcome = settle_faults(
         &*api,
         &*forge.http(),
@@ -1763,6 +1807,7 @@ fn case_13e_the_fault_coming_again_is_left_queued_after_one_rerun() {
         &settle_cfg(),
         &clock,
         &mut said.sink(),
+        &mut said.line_sink(),
     );
     assert_eq!(
         outcome,
@@ -1789,7 +1834,7 @@ fn case_13f_a_refused_rerun_leaves_the_refs_queued_never_judged() {
     let forge = Scripted::new(script);
     let api = forge.api();
     let clock = FakeClock::new();
-    let mut said = new_said();
+    let said = new_said();
     let outcome = settle_faults(
         &*api,
         &*forge.http(),
@@ -1799,6 +1844,7 @@ fn case_13f_a_refused_rerun_leaves_the_refs_queued_never_judged() {
         &settle_cfg(),
         &clock,
         &mut said.sink(),
+        &mut said.line_sink(),
     );
     match &outcome {
         SettleOutcome::RunnerFault { last_red } => {
@@ -1826,7 +1872,7 @@ fn case_13g_a_job_that_ran_is_a_verdict_beside_or_instead_of_a_fault() {
     let forge = Scripted::new(script);
     let api = forge.api();
     let clock = FakeClock::new();
-    let mut said = new_said();
+    let said = new_said();
     let outcome = settle_faults(
         &*api,
         &*forge.http(),
@@ -1836,6 +1882,7 @@ fn case_13g_a_job_that_ran_is_a_verdict_beside_or_instead_of_a_fault() {
         &settle_cfg(),
         &clock,
         &mut said.sink(),
+        &mut said.line_sink(),
     );
     assert_eq!(
         outcome,
@@ -1850,7 +1897,7 @@ fn case_13g_a_job_that_ran_is_a_verdict_beside_or_instead_of_a_fault() {
     script2.logs.insert(6, REAL_FAIL.to_owned());
     let forge2 = Scripted::new(script2);
     let api2 = forge2.api();
-    let mut said2 = new_said();
+    let said2 = new_said();
     let outcome2 = settle_faults(
         &*api2,
         &*forge2.http(),
@@ -1860,6 +1907,7 @@ fn case_13g_a_job_that_ran_is_a_verdict_beside_or_instead_of_a_fault() {
         &settle_cfg(),
         &clock,
         &mut said2.sink(),
+        &mut said2.line_sink(),
     );
     assert_eq!(
         outcome2,
@@ -1877,7 +1925,7 @@ fn case_13g_a_job_that_ran_is_a_verdict_beside_or_instead_of_a_fault() {
     ];
     let forge3 = Scripted::new(script3);
     let api3 = forge3.api();
-    let mut said3 = new_said();
+    let said3 = new_said();
     let outcome3 = settle_faults(
         &*api3,
         &*forge3.http(),
@@ -1887,6 +1935,7 @@ fn case_13g_a_job_that_ran_is_a_verdict_beside_or_instead_of_a_fault() {
         &settle_cfg(),
         &clock,
         &mut said3.sink(),
+        &mut said3.line_sink(),
     );
     assert_eq!(
         outcome3,
@@ -1924,7 +1973,7 @@ fn case_1_through_fake_forgejo_drives_the_real_api() {
     );
     let api = api_for(fake.clone());
     let clock = FakeClock::new();
-    let mut said = new_said();
+    let said = new_said();
     let outcome = wait_ci(
         &*api,
         &repo(),
@@ -1933,6 +1982,7 @@ fn case_1_through_fake_forgejo_drives_the_real_api() {
         &config(&["ci.yml"], 4, 1),
         &clock,
         &mut said.sink(),
+        &mut said.line_sink(),
     );
     assert_eq!(outcome, WaitOutcome::Red);
     assert_eq!(clock.total_slept(), Duration::ZERO);
@@ -1961,7 +2011,7 @@ fn verdict_failure_error_and_cancelled_words_are_failure() {
         let forge = Scripted::new(script);
         let api = forge.api();
         let clock = FakeClock::new();
-        let mut said = new_said();
+        let said = new_said();
         assert_eq!(
             wait_ci(
                 &*api,
@@ -1970,7 +2020,8 @@ fn verdict_failure_error_and_cancelled_words_are_failure() {
                 "",
                 &config(&["ci.yml"], 4, 1),
                 &clock,
-                &mut said.sink()
+                &mut said.sink(),
+                &mut said.line_sink()
             ),
             WaitOutcome::Red,
             "{word}"
@@ -2003,8 +2054,17 @@ fn wait_one(script: Script) -> (WaitOutcome, Vec<u64>) {
     let mut cfg = config(&["fleet.yml", "gate.yml"], 4, 1);
     cfg.wait_all = true;
     let clock = FakeClock::new();
-    let mut said = new_said();
-    let outcome = wait_ci(&*api, &repo(), SHA, "", &cfg, &clock, &mut said.sink());
+    let said = new_said();
+    let outcome = wait_ci(
+        &*api,
+        &repo(),
+        SHA,
+        "",
+        &cfg,
+        &clock,
+        &mut said.sink(),
+        &mut said.line_sink(),
+    );
     (outcome, forge.with(|s| s.cancelled.clone()))
 }
 
@@ -2127,4 +2187,112 @@ fn a_check_which_was_not_started_is_not_judged_by_an_end_line() {
         let failed = "ccid: check fmt failed: exit status: 1\n";
         assert!(cidq::ci::judged_log(&format!("{failed}{not_run}{end}")));
     }
+}
+
+/// The wait's guarded cancel refuses a replaced record with the one
+/// line, and cancels nothing.
+#[test]
+fn a_replaced_record_is_refused_in_the_wait_with_the_one_line() {
+    let mut script = Script::default();
+    script.runs = vec![
+        dispatched(7, "ci.yml", "queue-batch/9-1"),
+        hr(8, "ci.yml", "running", "queue-batch/9-1"),
+    ];
+    script.jobs.insert(
+        7,
+        vec![
+            job_json(2, "dns-vm", "failure"),
+            job_json(5, "srv-gate", "running"),
+            job_json(3, "ci-verdict", "blocked"),
+        ],
+    );
+    script.logs.insert(2, REAL_FAIL.to_owned());
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let api2 = forge.api();
+    let repo2 = repo();
+    let mut cfg9 = config(&["ci.yml"], 4, 1);
+    cfg9.snapshot = Some((
+        Arc::new(move || {
+            BatchSnapshot::read(
+                &*api2,
+                &repo2,
+                "queue-batch/9-1".to_owned(),
+                Some(BatchRecord {
+                    commit: "x".repeat(40),
+                    sha: SHA_OTHER.to_owned(),
+                    branch: "queue-batch/9-1".to_owned(),
+                    entries: Vec::new(),
+                }),
+                Some(SHA_OTHER.to_owned()),
+            )
+        }),
+        "r".repeat(40),
+        SHA.to_owned(),
+    ));
+    let clock = FakeClock::new();
+    let said = new_said();
+    let outcome = wait_ci(
+        &*api,
+        &repo(),
+        SHA,
+        "queue-batch/9-1",
+        &cfg9,
+        &clock,
+        &mut said.sink(),
+        &mut said.line_sink(),
+    );
+    assert_eq!(outcome, WaitOutcome::Red);
+    assert!(
+        forge.with(|s| s.cancelled.is_empty()),
+        "nothing is cancelled"
+    );
+    assert_eq!(
+        said.take(),
+        vec![
+            format!(
+                "queue: a gating job on {SHA} failed: red without waiting for the rest of the run"
+            ),
+            not_published_line("queue-batch/9-1"),
+        ]
+    );
+}
+
+/// A run that moves from Blocked to Waiting between the two branch
+/// questions is seen once, by the later one; the questions come in
+/// Blocked, Waiting, Running order, and an unknown state still counts.
+#[test]
+fn a_run_moving_blocked_to_waiting_is_seen_once_in_order() {
+    let mut script = Script::default();
+    script.runs = vec![
+        hr(7, "ci.yml", "blocked", "queue-batch/9-1"),
+        hr(8, "ci.yml", "unexpected-state", "queue-batch/9-1"),
+        hr(9, "ci.yml", "running", "hold/demo/x"),
+    ];
+    script.move_run = Some((7, "blocked".to_owned(), "waiting".to_owned()));
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let runs = runs_on_branch(&*api, &repo(), "queue-batch/9-1").expect("the listing reads");
+    assert_eq!(
+        forge.with(|s| s.branch_statuses.clone()),
+        vec![
+            "blocked".to_owned(),
+            "waiting".to_owned(),
+            "running".to_owned(),
+            String::new()
+        ],
+        "asked Blocked, Waiting, Running, then the unfiltered tail"
+    );
+    let mut ids: Vec<u64> = runs.iter().map(|r| r.id).collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec![7, 8],
+        "the moved run once, the unknown state kept"
+    );
+    assert_eq!(
+        runs.iter().filter(|r| r.id == 7).count(),
+        1,
+        "no duplicate for the run that moved"
+    );
 }

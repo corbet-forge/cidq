@@ -260,6 +260,14 @@ struct Script {
     runs_listing_calls: BTreeMap<String, u32>,
     /// The branch-wide runs listing (asked by an unfinished status) answers 500.
     branch_unreadable: bool,
+    /// Every branch status asked for, in order (empty string for an unfiltered tail).
+    branch_statuses: Vec<String>,
+    /// The n-th branch listing was asked (for the foreign-batch guard).
+    branch_calls: u32,
+    /// Branch listings asked for while `mark` held (the foreign-batch guard).
+    branch_calls_marked: u32,
+    /// While true, branch listings are counted in `branch_calls_marked`.
+    mark_branch: bool,
 }
 
 struct ScriptedForge {
@@ -411,6 +419,19 @@ impl cidf::http::Http for ForgeHttp {
                 Ok(answer(request, 200, json!(items)))
             }
             (false, ["runs"]) => {
+                if !q.contains_key("head_sha") {
+                    state.branch_calls += 1;
+                    // The snapshot reads four pages (blocked, waiting,
+                    // running, unfiltered); the paged orphan pass asks
+                    // running/waiting with a limit, and is not counted.
+                    let snap_shaped = !q.contains_key("limit");
+                    if state.mark_branch && snap_shaped {
+                        state.branch_calls_marked += 1;
+                    }
+                    state
+                        .branch_statuses
+                        .push(q.get("status").cloned().unwrap_or_default());
+                }
                 if let Some(sha) = q.get("head_sha").cloned() {
                     let call = {
                         let c = state.runs_listing_calls.entry(sha.clone()).or_insert(0);
@@ -4046,6 +4067,7 @@ fn a_record_rewritten_by_another_run_of_the_same_branch_cancels_and_deletes_noth
                     "-f",
                     "origin",
                     &format!("{rewritten}:refs/queue-batches/{}", bref(1)),
+                    &format!("{tip_b}:refs/heads/{}", bref(1)),
                 ],
             );
         }
@@ -4084,6 +4106,128 @@ fn a_record_rewritten_by_another_run_of_the_same_branch_cancels_and_deletes_noth
         f.origin_ref(&format!("refs/queue-batches/{}", bref(1)))
             .is_some(),
         "the rewritten record is not deleted: {:?}",
+        f.origin_refs()
+    );
+}
+
+/// A foreign own batch is refused by the guard alone: head and record
+/// agree (both moved), so only `published` refuses — and no runs are
+/// asked for and no foreign record is fetched to decide it.
+#[test]
+fn a_foreign_own_batch_asks_for_no_runs() {
+    let f = Fixture::new();
+    let tip_a = f.add_queue("a", "a.txt", 1);
+    let tip_b = f.add_queue("b", "b.txt", 2);
+    let _ = tip_a;
+    let lander = f.lander("ok");
+    let batch_sha = {
+        git_in(&f.work, &["checkout", "-q", "-B", "expect2", "main"]);
+        git_in(&f.work, &["merge", "-q", "--ff-only", &tip_a]);
+        git_in(
+            &f.work,
+            &["merge", "-q", "--no-edit", "-m", "queue: b", &tip_b],
+        );
+        let s = git_in(&f.work, &["rev-parse", "HEAD"]);
+        git_in(&f.work, &["checkout", "-q", "main"]);
+        s
+    };
+    let mut script = Script::default();
+    script.runs = vec![
+        run_json(7, "ci.yml", "running", &bref(1), &batch_sha),
+        dispatched_json(8, "ci.yml", "running", &bref(1), &batch_sha),
+        run_json(9, "ci.yml", "success", &bref(2), &batch_sha),
+        run_json(10, "ci.yml", "success", &bref(3), &batch_sha),
+    ];
+    script
+        .jobs
+        .insert(7, vec![job_json(71, 7, "build", "failure")]);
+    script.logs.insert(71, REAL_FAIL.to_owned());
+    script
+        .jobs
+        .insert(8, vec![job_json(81, 8, "build", "running")]);
+    script.branch_heads.insert(bref(1), batch_sha.clone());
+    script.by_sha_statuses.insert(
+        batch_sha.clone(),
+        vec![("queue".to_owned(), format!("in batch {}", bref(1)))],
+    );
+    let sink = TestSink::default();
+    let work = f.work.clone();
+    let rewrites = Arc::new(Mutex::new(0u32));
+    let rewrites2 = rewrites.clone();
+    let forge_slot: Arc<Mutex<Option<Arc<Mutex<Script>>>>> = Arc::new(Mutex::new(None));
+    let forge_slot2 = forge_slot.clone();
+    let mut done = false;
+    *sink.on_line.lock().unwrap() = Some(Box::new(move |line: &str| {
+        if !done && line.contains("red without waiting") {
+            done = true;
+            if let Some(inner) = forge_slot2.lock().unwrap().as_ref() {
+                inner.lock().unwrap().mark_branch = true;
+            }
+            let rewritten = git_in(
+                &work,
+                &[
+                    "-c",
+                    "user.name=queue-record",
+                    "-c",
+                    "user.email=queue-record@invalid",
+                    "commit-tree",
+                    &git_in(&work, &["rev-parse", &format!("{tip_b}^{{tree}}")]),
+                    "-m",
+                    &format!("{tip_b}\nbranch: {}\nentries:", bref(1)),
+                ],
+            );
+            git_in(
+                &work,
+                &[
+                    "push",
+                    "-q",
+                    "-f",
+                    "origin",
+                    &format!("{rewritten}:refs/queue-batches/{}", bref(1)),
+                    &format!("{tip_b}:refs/heads/{}", bref(1)),
+                ],
+            );
+            *rewrites2.lock().unwrap() += 1;
+        }
+    }));
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    *forge_slot.lock().unwrap() = Some(forge.inner.clone());
+    assert!(
+        drain_round(&mut q, &["a".to_owned(), "b".to_owned()]),
+        "{}",
+        sink.joined()
+    );
+    assert_eq!(*rewrites.lock().unwrap(), 1, "the rewrite happened");
+    assert!(
+        forge.with(|s| s.cancelled.is_empty()),
+        "nothing cancelled: {:?}",
+        forge.with(|s| s.cancelled.clone())
+    );
+    assert!(
+        sink.joined()
+            .contains("its record is not the one this run published"),
+        "{}",
+        sink.joined()
+    );
+    // From the rewrite on, every guarded snapshot read (the wait's, the
+    // post-red one, the delete's) is refused before any branch listing.
+    // The general clean-up's own listed pass and the bisects' deletes
+    // list theirs before the mark, so only the marked count is asked.
+    assert_eq!(
+        forge.with(|s| s.branch_calls_marked),
+        0,
+        "no branch listing was asked for after the rewrite: {:?}",
+        forge.with(|s| s.branch_statuses.clone())
+    );
+    assert!(
+        !sink.joined().contains("cancelled run 8"),
+        "no cancel was said: {}",
+        sink.joined()
+    );
+    assert!(
+        f.origin_ref(&format!("refs/heads/{}", bref(1))).is_some(),
+        "the head is not deleted: {:?}",
         f.origin_refs()
     );
 }

@@ -21,7 +21,7 @@
 use cidf::http::Http;
 use cidf::{Api, Job, PageRequest, RepoId, Run, RunFilter, RunStatus};
 use regex::Regex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -93,6 +93,14 @@ pub type SnapshotRead = (
     String,
     String,
 );
+
+/// The one line for a batch whose record is not the one this run
+/// published: nothing is cancelled, nothing is deleted.
+pub fn not_published_line(batch_ref: &str) -> String {
+    format!(
+        "queue: the batch ref {batch_ref} stays: its record is not the one this run published, so nothing is cancelled or deleted"
+    )
+}
 
 /// The conditions [`wait_ci`] and its helpers need beyond the forge: the wanted workflows, the budget and the poll
 /// interval. `ci_wait` and `poll` are the shell's `QUEUE_CI_WAIT` (3600) and `QUEUE_POLL` (15).
@@ -851,14 +859,24 @@ pub fn runs_on(api: &dyn Api, repo: &RepoId, sha: &str) -> Option<Vec<Run>> {
 /// the batch, as before.
 pub fn runs_on_branch(api: &dyn Api, repo: &RepoId, batch_ref: &str) -> Option<Vec<Run>> {
     let mut runs = Vec::new();
-    for status in [RunStatus::Waiting, RunStatus::Blocked, RunStatus::Running] {
+    let mut seen: HashSet<u64> = HashSet::new();
+    // Blocked, then Waiting, then Running: a run only moves forward in that order, so one that moves between two calls is seen by the later one. An unknown state counts as still going.
+    for status in [RunStatus::Blocked, RunStatus::Waiting, RunStatus::Running] {
         let filter = RunFilter {
             status: Some(status),
             ..RunFilter::default()
         };
         let page = api.all_runs(repo, &filter).ok()?;
-        runs.extend(page.into_iter().filter(|r| r.git_ref == batch_ref));
+        runs.extend(
+            page.into_iter()
+                .filter(|r| r.git_ref == batch_ref && seen.insert(r.id)),
+        );
     }
+    // One unfiltered listing for any state the three questions do not name: a run the forge names otherwise is still going, so nothing is deleted for it.
+    let page = api.all_runs(repo, &RunFilter::default()).ok()?;
+    runs.extend(page.into_iter().filter(|r| {
+        r.git_ref == batch_ref && matches!(r.status, RunStatus::Other(_)) && seen.insert(r.id)
+    }));
     Some(runs)
 }
 
@@ -936,7 +954,36 @@ impl BatchSnapshot {
         record: Option<BatchRecord>,
         head: Option<String>,
     ) -> Self {
+        Self::assembled_guarded(api, repo, batch_ref, record, head, None)
+    }
+
+    /// [`Self::assembled`] under this run's own-batch guard: when
+    /// `guard` is given and the record is not exactly the published
+    /// `(commit, sha)`, the snapshot carries no record and no runs —
+    /// the reader has already refused it before listing any run.
+    pub(crate) fn assembled_guarded(
+        api: &dyn Api,
+        repo: &RepoId,
+        batch_ref: String,
+        record: Option<BatchRecord>,
+        head: Option<String>,
+        guard: Option<(&str, &str)>,
+    ) -> Self {
         let record = record.filter(|r| r.branch == batch_ref || r.branch.is_empty());
+        let refused = match guard {
+            Some((commit, sha)) => !record
+                .as_ref()
+                .is_some_and(|r| r.commit == commit && r.sha == sha),
+            None => false,
+        };
+        if refused {
+            return Self {
+                batch_ref,
+                record: None,
+                head,
+                runs: None,
+            };
+        }
         let runs = record
             .as_ref()
             .and_then(|_| runs_on_branch(api, repo, &batch_ref));
@@ -1070,6 +1117,34 @@ pub fn cancel_snapshot_runs(
     said
 }
 
+/// The one guarded cancel for this run's own batch: `snap` must still be
+/// the batch this run published (`published_commit`/`published_sha`) and
+/// for `expected` (when given); else nothing is cancelled and the
+/// one-line notice is said through `say_line`. On success the cancel
+/// notices go through `say`.
+#[allow(clippy::too_many_arguments)]
+pub fn cancel_published(
+    api: &dyn Api,
+    repo: &RepoId,
+    snap: &BatchSnapshot,
+    expected: Option<&str>,
+    published_commit: &str,
+    published_sha: &str,
+    workflows: &[String],
+    say: &mut dyn FnMut(cidn::Notice),
+    say_line: &mut dyn FnMut(&str),
+) {
+    if expected.is_some_and(|b| snap.batch_ref != b)
+        || !snap.published(published_commit, published_sha)
+    {
+        say_line(&not_published_line(&snap.batch_ref));
+        return;
+    }
+    for notice in cancel_snapshot_runs(api, repo, snap, workflows) {
+        say(notice);
+    }
+}
+
 /// Cancel orphan runs: the still-going runs (`running`, then `waiting`, page 1, limit 50 each) whose ref was
 /// deleted or moved past the run's commit, by [`is_orphan`] and the tip `heads` names. `heads` maps a ref name
 /// to its tip sha, as `ls-remote --heads` reads it; an unreadable listing cancels nothing (the caller passes
@@ -1120,6 +1195,7 @@ pub fn cancel_orphans(
 /// a stall seen on two consecutive polls), or timeout. A failed job cancels the batch's remaining runs at once.
 /// `say` receives the [`cidn::Notice`]s, in order. An unreadable listing reads as `none`, as the shell's `verdict`
 /// falls back to `none` on a failed listing.
+#[allow(clippy::too_many_arguments)]
 pub fn wait_ci(
     api: &dyn Api,
     repo: &RepoId,
@@ -1128,6 +1204,7 @@ pub fn wait_ci(
     cfg: &CiConfig,
     clock: &dyn Clock,
     say: &mut dyn FnMut(cidn::Notice),
+    say_line: &mut dyn FnMut(&str),
 ) -> WaitOutcome {
     let start = clock.now();
     let mut stalled = 0u32;
@@ -1178,15 +1255,19 @@ pub fn wait_ci(
             // Cancelling rides on a fresh snapshot read from the forge
             // (record and head as they stand now); with none supplied
             // nothing is cancelled, and no snapshot is built by hand here.
-            // The same guard as the clean-up: only the record this run
-            // published proves ownership, else nothing is cancelled.
-            if let Some((read, commit, sha)) = &cfg.snapshot {
+            if let Some((read, commit, published_sha)) = &cfg.snapshot {
                 let snap = read();
-                if snap.batch_ref == batch_ref && snap.published(commit, sha) {
-                    for notice in cancel_snapshot_runs(api, repo, &snap, &cfg.workflows) {
-                        say(notice);
-                    }
-                }
+                cancel_published(
+                    api,
+                    repo,
+                    &snap,
+                    Some(batch_ref),
+                    commit,
+                    published_sha,
+                    &cfg.workflows,
+                    say,
+                    say_line,
+                );
             }
             return WaitOutcome::Red;
         }
@@ -1298,6 +1379,7 @@ pub fn settle_faults(
     cfg: &CiConfig,
     clock: &dyn Clock,
     say: &mut dyn FnMut(cidn::Notice),
+    say_line: &mut dyn FnMut(&str),
 ) -> SettleOutcome {
     let mut rc = WaitOutcome::Red;
     let mut reruns = 0u32;
@@ -1351,7 +1433,7 @@ pub fn settle_faults(
             }
         }
         reruns += 1;
-        rc = wait_ci(api, repo, sha, batch_ref, cfg, clock, say);
+        rc = wait_ci(api, repo, sha, batch_ref, cfg, clock, say, say_line);
         if rc != WaitOutcome::Red {
             return SettleOutcome::Verdict { rc };
         }
