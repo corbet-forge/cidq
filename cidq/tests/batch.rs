@@ -1049,6 +1049,37 @@ fn reject_refused_by_the_forge_keeps_the_queue_ref() {
     );
 }
 
+/// A rejection inside `build` that the forge refuses is handed up through the build:
+/// an empty batch is then not success but failure, and the entry stays queued.
+#[test]
+fn a_refused_rejection_inside_build_is_failure_not_success() {
+    let f = signed_fixture();
+    exec_file(
+        &f.origin.join("hooks/pre-receive"),
+        "#!/bin/sh\nwhile read -r _old _new ref; do case \"$ref\" in *queue-rejected*) exit 1;; esac; done\nexit 0\n",
+    );
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    // sig2 cannot fast-forward onto sig1: it is rejected, but the forge refuses the rename.
+    assert!(
+        !b.build_ok(&["sig1".to_owned(), "sig2".to_owned()]),
+        "a refused rejection is handed up through the build, not emptiness as success"
+    );
+    assert!(f.origin_ref("refs/heads/queue/sig2").is_some());
+    assert!(f.origin_ref("refs/heads/queue-rejected/sig2").is_none());
+    assert!(
+        sink.joined().contains("could not reject queue/sig2"),
+        "{}",
+        sink.joined()
+    );
+    // And without the refusal the same build is success (sig2 rejected and gone).
+    let f2 = signed_fixture();
+    let sink2 = TestSink::default();
+    let mut b2 = f2.batch(&sink2, signed_cfg());
+    assert!(b2.build_ok(&["sig1".to_owned(), "sig2".to_owned()]));
+    assert!(f2.origin_ref("refs/heads/queue-rejected/sig2").is_some());
+}
+
 /// The same refusal for a set-aside: the entry stays queued and the answer is failure.
 #[test]
 fn set_aside_refused_by_the_forge_reports_failure() {

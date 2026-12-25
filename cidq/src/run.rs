@@ -787,6 +787,12 @@ impl<'a> QueueRun<'a> {
         }
         let kept = self.batch.build(&refs);
         self.state.kept = kept.clone();
+        if !self.batch.build_refused().is_empty() {
+            // A rejection the forge refused keeps its entry queued: failure, not an
+            // empty batch read as success.
+            self.state.fault = true;
+            return false;
+        }
         if kept.is_empty() {
             return true;
         }

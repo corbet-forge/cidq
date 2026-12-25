@@ -129,6 +129,8 @@ pub struct Batch<'a> {
     stderr_sink: Box<dyn FnMut(&str) + 'a>,
     /// The entries whose rejection's reason the forge did not take.
     unwritten: Vec<String>,
+    /// The entries of the last [`Batch::build`] whose rejection the forge refused.
+    refused: Vec<String>,
 }
 
 impl<'a> Batch<'a> {
@@ -141,6 +143,7 @@ impl<'a> Batch<'a> {
             sink,
             cfg,
             unwritten: Vec::new(),
+            refused: Vec::new(),
             stderr_sink: Box::new(|line| {
                 let _ = writeln!(std::io::stderr(), "{line}");
             }),
@@ -164,6 +167,7 @@ impl<'a> Batch<'a> {
             sink,
             cfg,
             unwritten: Vec::new(),
+            refused: Vec::new(),
             stderr_sink: Box::new(gone),
         }
     }
@@ -483,7 +487,9 @@ impl<'a> Batch<'a> {
                 let reason = cidn::Reason::Generator {
                     error: error_line(errors).to_owned(),
                 };
-                self.reject(entry, &reason);
+                if !self.reject(entry, &reason) {
+                    self.refuse(entry);
+                }
                 kept.clear();
             }
             _ => self.say_notice(&cidn::Notice::RegenerationFailed),
@@ -569,9 +575,31 @@ impl<'a> Batch<'a> {
         true
     }
 
+    /// The entries whose rejection the forge refused, so the run reports failure and
+    /// keeps them queued instead of reading an empty batch as success.
+    pub fn build_refused(&self) -> &[String] {
+        &self.refused
+    }
+
+    /// Whether the last [`Batch::build`] handed everything either into the batch, out
+    /// of the queue, or into `queue-rejected/`: no rejection was refused on the way.
+    pub fn build_ok(&mut self, refs: &[String]) -> bool {
+        let _ = self.build(refs);
+        self.refused.is_empty()
+    }
+
+    /// Record a rejection the forge refused during a build.
+    fn refuse(&mut self, entry: &str) {
+        if !self.refused.iter().any(|e| e == entry) {
+            self.refused.push(entry.to_owned());
+        }
+    }
+
     /// `build REF...`: the batch on branch `batch`, signed refs first. Returns the kept refs in batch
-    /// order. Conflicting refs are rejected; a ref main already holds is dropped.
+    /// order. Conflicting refs are rejected; a ref main already holds is dropped. A rejection the
+    /// forge refuses is handed up through [`Batch::build_refused`] (see [`Batch::build_ok`]).
     pub fn build(&mut self, refs: &[String]) -> Vec<String> {
+        self.refused.clear();
         let _ = self
             .git
             .run(&["checkout", "-q", "-B", "batch", "origin/main"]);
@@ -607,13 +635,13 @@ impl<'a> Batch<'a> {
                     && self.git.run_silent(&["merge", "-q", "--ff-only", &target]) == 0;
                 if ff {
                     kept.push(r.clone());
-                } else {
-                    self.reject(
-                        r,
-                        &cidn::Reason::SignedPaths {
-                            paths: self.cfg.signed_paths.clone(),
-                        },
-                    );
+                } else if !self.reject(
+                    r,
+                    &cidn::Reason::SignedPaths {
+                        paths: self.cfg.signed_paths.clone(),
+                    },
+                ) {
+                    self.refuse(r);
                 }
                 continue;
             }
@@ -627,7 +655,9 @@ impl<'a> Batch<'a> {
             } else {
                 let _ = self.git.run_quiet(&["merge", "--abort"]);
                 self.reset_hard();
-                self.reject(r, &cidn::Reason::Conflict);
+                if !self.reject(r, &cidn::Reason::Conflict) {
+                    self.refuse(r);
+                }
             }
         }
         if !kept.is_empty() {
