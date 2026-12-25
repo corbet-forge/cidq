@@ -570,6 +570,78 @@ fn a_verdict_whose_commit_has_another_tree_does_not_count() {
     assert_eq!(fx.main_tip(), fx.c3);
 }
 
+/// The verdict ref moves between the listing and the fetch: the commit whose tree matches and the
+/// commit whose runs are green must be the one fetched object, or nothing lands.
+#[test]
+fn a_verdict_ref_that_moves_between_reads_supplies_no_green_tree() {
+    let fx = Fixture::new();
+    // v2 carries b2's tree and is green. A second commit with the same tree is not green. The
+    // verdict ref starts at v2: the listing reads v2, and the fetch must not take the other
+    // commit's tree under v2's green runs (or v2's name over the other's runs).
+    let work = fx.root.join("work");
+    let other = git_in(
+        &work,
+        &["commit-tree", &fx.tree_b2, "-p", &fx.c3, "-m", "moved"],
+    );
+    git_in(
+        &work,
+        &[
+            "push",
+            "-q",
+            fx.origin.to_str().unwrap(),
+            &format!("{other}:refs/heads/moved-verdict"),
+        ],
+    );
+    // The verdict ref starts at the green v2 (as the fixture leaves it). Through an `ext::`
+    // wrapper the lander's reads are counted: 1 fetches main and the batches, 2 lists the
+    // verdict ref, 3 fetches it. On 3 the ref moves to the not-green commit, so the fetch brings
+    // that commit while the listing named the green one.
+    let counter = fx.origin.join("verdict-moves");
+    let wrap = fx.root.join("wrap.sh");
+    std::fs::write(
+        &wrap,
+        format!(
+            "#!/bin/sh\nc=$(cat {counter} 2>/dev/null || echo 0); c=$((c+1)); echo $c > {counter}\nif [ $c -eq 3 ]; then git --git-dir={origin} update-ref refs/verdicts/{tree} {other} 2>/dev/null || true; fi\nexec git-upload-pack {origin}\n",
+            counter = counter.display(),
+            origin = fx.origin.display(),
+            tree = fx.tree_b2,
+            other = other,
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrap, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let url = format!("ext::{}", wrap.display());
+    let forge = start(
+        &fx,
+        &[
+            (&fx.b2, vec![]),
+            (
+                &fx.v2,
+                vec![run_json(1, "ci.yml", "success", "main", &fx.v2)],
+            ),
+            (
+                &other,
+                vec![run_json(2, "ci.yml", "failure", "main", &other)],
+            ),
+        ],
+    );
+    let out = land(
+        &fx,
+        &forge,
+        &fx.b2,
+        &[
+            ("QUEUE_SSH_URL", &url),
+            ("GIT_ALLOW_PROTOCOL", "ext"),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "protocol.ext.allow"),
+            ("GIT_CONFIG_VALUE_0", "always"),
+        ],
+    );
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("'not green'"), "{}", out.stderr);
+    assert_eq!(fx.main_tip(), fx.c3);
+}
+
 #[test]
 fn a_verdict_of_the_same_tree_that_was_not_green_does_not_count() {
     let fx = Fixture::new();

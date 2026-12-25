@@ -370,15 +370,20 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
                 &env.ssh_url,
                 &format!("+refs/verdicts/{tree}:refs/verdicts/cur"),
             ]) == 0
-            && git
-                .capture(&["rev-parse", "refs/verdicts/cur^{tree}"])
-                .1
-                .trim_end_matches('\n')
-                == tree
-            && green(&*api, &repo, vcommit, &wanted, None) == GREEN
         {
-            state = GREEN;
-            println!("{}", notice::land_tree_was_green(tree, vcommit));
+            // Both against the one fetched object: the tree it carries and the runs it supplies
+            // are of the same commit, even if the verdict ref moved in between.
+            let (rc, fetched) = git.capture(&["rev-parse", "refs/verdicts/cur"]);
+            let fetched = fetched.trim();
+            if rc == 0
+                && is_full_sha(fetched)
+                && fetched == vcommit
+                && git.capture(&["rev-parse", "refs/verdicts/cur^{tree}"]).1 == format!("{tree}\n")
+                && green(&*api, &repo, fetched, &wanted, None) == GREEN
+            {
+                state = GREEN;
+                println!("{}", notice::land_tree_was_green(tree, fetched));
+            }
         }
     }
     if state != GREEN {
