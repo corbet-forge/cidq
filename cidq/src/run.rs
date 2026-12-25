@@ -1502,8 +1502,10 @@ impl<'a> QueueRun<'a> {
     /// them never holds up the others. Returns the entries left to check and
     /// those set aside; a refused set-aside is a refusal carried in the
     /// outcome, never a dropped batch: the other entries are still looked
-    /// at. When the look itself cannot be made (`cant_look`), nothing is
-    /// known about any entry and the caller faults the round.
+    /// at. When the look itself cannot be made (`cant_look`), the round
+    /// faults — and on `Cannot` the refusals and set-aside entries
+    /// collected so far are kept and returned together with the fault,
+    /// never dropped.
     fn set_aside_refused(
         &mut self,
         refs: Vec<String>,
@@ -1570,7 +1572,7 @@ impl<'a> QueueRun<'a> {
                     println!(
                         "queue: the signatures cannot be looked at: {why}; the refs stay queued"
                     );
-                    return (Vec::new(), Vec::new(), Vec::new(), true);
+                    return (left, aside, out_refusals, true);
                 }
             }
         }
