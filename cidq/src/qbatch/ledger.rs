@@ -22,7 +22,11 @@
 //! `queue/<lane>/<tag>` does. A push that failed was never queued and is nobody's failure.
 
 use super::{append_text, retry, Retry};
-use crate::batch::{REASONS, REASON_RED};
+use crate::batch::{REASONS, REASON_NO_VERDICT, REASON_RED, REASON_SIGNATURE, REASON_TIME_LIMIT};
+
+/// Words which hold their chains until an explicit retry or a changed tip: what the queue
+/// could not judge (or would not land for its own rules) must not be resubmitted for ever.
+const HELD_WORDS: [&str; 3] = [REASON_SIGNATURE, REASON_TIME_LIMIT, REASON_NO_VERDICT];
 use crate::gitproc::Git;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -81,14 +85,26 @@ pub(crate) fn set_aside(weight: u32) -> bool {
 }
 
 /// Record that a red entry held each of `chains` (`(name, tip)`). A chain that was alone in
-/// it is surely the cause when the queue says so (`sure`), and is set aside at once.
+/// it is surely the cause when the queue says so (`sure`), and is set aside at once. A held
+/// entry (`held`) is set aside at its tip however many chains it carried.
 pub(crate) fn record_failure(
     state: &Path,
     chains: &[(String, String)],
     sure: bool,
     origin: &str,
 ) -> bool {
-    let weight = if sure && chains.len() == 1 {
+    record_failure_held(state, chains, sure, false, origin)
+}
+
+/// [`record_failure`] with the held weight: `held` records weight two for every chain.
+pub(crate) fn record_failure_held(
+    state: &Path,
+    chains: &[(String, String)],
+    sure: bool,
+    held: bool,
+    origin: &str,
+) -> bool {
+    let weight = if held || (sure && chains.len() == 1) {
         SET_ASIDE
     } else {
         1
@@ -261,6 +277,7 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
     // refuses an entry because main or another entry moved under it. Asked before anything is
     // written.
     let mut at_fault = Vec::new();
+    let mut held_words = Vec::new();
     let mut spared = Vec::new();
     for row in rows.iter().filter(|r| rejected.contains(&r.tag)) {
         let prefix = format!("{REASONS}/{}/", row.tip);
@@ -271,6 +288,10 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
         words.sort_unstable();
         if words.contains(&REASON_RED) {
             at_fault.push(&row.tag);
+        } else if words.iter().any(|w| HELD_WORDS.contains(w)) {
+            held_words.push(&row.tag);
+            let why = words.join("+");
+            spared.push((row, why));
         } else {
             let why = if words.is_empty() {
                 NO_REASON.to_owned()
@@ -333,6 +354,19 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
             })
             .collect();
         write(record_failure(state, &chains, sure, &origin))?;
+    }
+    // Held by word: weight two whatever the bundle, so the tip is set aside until it changes.
+    for tag in held_words {
+        let chains: Vec<(String, String)> = members
+            .lines()
+            .filter_map(|line| {
+                let mut f = line.split('\t');
+                (f.next() == Some(tag.as_str()))
+                    .then(|| Some((f.next()?.to_owned(), f.next()?.to_owned())))
+                    .flatten()
+            })
+            .collect();
+        write(record_failure_held(state, &chains, true, true, &origin))?;
     }
     if !held.is_empty() {
         write(append_text(&state.join("held"), &held))?;

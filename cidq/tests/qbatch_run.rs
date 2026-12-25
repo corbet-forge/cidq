@@ -992,6 +992,41 @@ fn settle_takes_in_the_queues_verdicts_once() {
     assert!(r.queued("gr2x1") != r.queued("gr2x2"));
 }
 
+/// A rejection the queue could not judge (or would not land for its own rules) holds its
+/// chains at that tip: resubmitting the same tip for ever counts against nobody and again.
+#[test]
+fn a_held_rejection_holds_its_tip_until_it_changes() {
+    for word in ["signature", "time-limit", "no-verdict"] {
+        let r = Round::new();
+        let a = r.chain("chain-a", &[("a.nix", "a\n")]);
+        r.summary(&[("chain-a".to_owned(), a, "alice")]);
+        assert_eq!(r.round("r1"), 0);
+        r.reject_as("gr1x1", Some(word));
+        assert_eq!(r.settle("r1"), 0, "{word}");
+        let fails = r.read(&r.state.join("fails"));
+        assert!(
+            fails
+                .lines()
+                .any(|l| l.starts_with("chain-a") && l.split('\t').nth(2) == Some("2")),
+            "{word}: {fails}"
+        );
+        let log = r.read(&r.state.join("log"));
+        assert!(
+            log.contains(&format!("counted against nobody: gr1x1 ({word})")),
+            "{word}: {log}"
+        );
+        // The same tip is not handed over again; a changed tip is.
+        assert_eq!(r.round("r2"), 0);
+        assert!(r.names("sent").is_empty(), "{word}: {:?}", r.names("sent"));
+        let out = r.read(&r.state.join("out"));
+        assert!(out.contains("set aside"), "{word}: {out}");
+        let repaired = r.chain("chain-a", &[("a.nix", "a2\n")]);
+        r.summary(&[("chain-a".to_owned(), repaired, "alice")]);
+        assert_eq!(r.round("r3"), 0);
+        assert_eq!(r.names("sent"), vec!["chain-a"], "{word}");
+    }
+}
+
 /// Cause 5: what main already holds is said, recorded and not tried again; it is judged
 /// against main, not against the entry being built.
 #[test]
