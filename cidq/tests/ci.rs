@@ -1839,7 +1839,7 @@ fn reasons_name_the_refused_units_first_and_an_unreadable_log_loses_none() {
     let workflows = ["fleet.yml".to_owned(), "gate.yml".to_owned()];
     assert_eq!(
         cidq::ci::reasons(&runs, &jobs_of, &log_of, "", &workflows),
-        "srv gate refuses app-one.service app-two.service; red jobs: fleet:fleet gate:srv-gate gate:lost"
+        "switch gate refuses app-one.service app-two.service; red jobs: fleet:fleet gate:srv-gate gate:lost"
     );
     assert_eq!(
         cidq::ci::reasons(&[], &jobs_of, &log_of, "", &workflows),

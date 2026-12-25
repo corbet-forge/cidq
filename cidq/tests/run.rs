@@ -1808,7 +1808,7 @@ fn the_reason_of_an_entry_which_is_gone_is_deleted() {
         .all(|r| !r.contains(&format!("queue-reasons/{rejected}"))));
 }
 
-/// A batch of one is judged for good: the rejection waits for every gating run, names what the srv gate refused
+/// A batch of one is judged for good: the rejection waits for every gating run, names what the switch gate refused
 /// and then every red job, and a run which outlasted the wait is cancelled after that.
 #[test]
 fn a_rejected_single_ref_is_told_every_reason() {
@@ -1846,7 +1846,7 @@ fn a_rejected_single_ref_is_told_every_reason() {
     assert!(q.process(&["a".to_owned()]));
     assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
     let said = sink.joined();
-    let why = "srv gate refuses app.service; red jobs: fleet:fleet gate:srv-gate";
+    let why = "switch gate refuses app.service; red jobs: fleet:fleet gate:srv-gate";
     assert!(said.contains(why), "{said}");
     assert!(said.contains("cancelled run 8"), "{said}");
 }

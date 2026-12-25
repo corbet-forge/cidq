@@ -581,7 +581,7 @@ pub fn all_ended(
             })
 }
 
-/// The units the srv gate refused, read from the logs of the failed jobs: the lines `  <CLASS>  <unit>: <why>`
+/// The units the switch gate refused, read from the logs of the failed jobs: the lines `  <CLASS>  <unit>: <why>`
 /// under `<gate>: REFUSED: this switch ...`, each unit once, in the order found. A log that cannot be read gives
 /// none and loses no unit found in another.
 pub fn refused_units(
@@ -653,7 +653,7 @@ pub fn reasons(
     let out = if units.is_empty() {
         jobs.to_owned()
     } else {
-        format!("srv gate refuses {}; red jobs: {jobs}", units.join(" "))
+        format!("switch gate refuses {}; red jobs: {jobs}", units.join(" "))
     };
     out.chars().take(400).collect()
 }
