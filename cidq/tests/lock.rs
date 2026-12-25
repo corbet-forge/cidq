@@ -306,6 +306,8 @@ struct Stub {
     race_on_read: Option<(usize, PathBuf, String)>,
     /// On the given (1-based) process call, set the clock to this value instead of adding.
     clock_on_call: Option<(usize, i64)>,
+    /// Seconds the clock gains in the clean-up before the first round.
+    clock_in_cleanup: i64,
 }
 
 impl Stub {
@@ -328,6 +330,7 @@ impl Stub {
             reads: 0,
             race_on_read: None,
             clock_on_call: None,
+            clock_in_cleanup: 0,
         }
     }
 
@@ -339,6 +342,10 @@ impl Stub {
 }
 
 impl Run for Stub {
+    fn cleanup(&mut self) {
+        self.now += self.clock_in_cleanup;
+    }
+
     fn waiting(&mut self) -> Vec<String> {
         self.reads += 1;
         if let Some((n, dir, id)) = &self.race_on_read {
@@ -664,6 +671,19 @@ fn budget_equal_hands_over_second_round() {
         run.said,
         vec!["this run has held the queue for 60 s (budget 60 s): handing 1 waiting ref(s) to a fresh run".to_owned()]
     );
+}
+
+/// A clean-up that alone outlasts the budget must not hand over before anything was processed: every fresh run would do
+/// the same and the queue would stand still.
+#[test]
+fn a_long_clean_up_still_leaves_one_round() {
+    let f = Fixture::new();
+    let mut run = Stub::new(&["86"], &["a", "b"]);
+    run.remove_per_call = Some(1);
+    run.clock_in_cleanup = 500;
+    assert_eq!(queue_drain(&mut run, &f.gitq(), "86", Some(100)), 0);
+    assert_eq!(run.landed, vec!["a".to_owned()]);
+    assert_eq!(run.handed, Some(vec!["b".to_owned()]));
 }
 
 #[test]

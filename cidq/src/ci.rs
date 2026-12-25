@@ -852,9 +852,17 @@ pub fn runs_on(api: &dyn Api, repo: &RepoId, sha: &str) -> Option<Vec<Run>> {
 /// The unfinished runs on `batch_ref`, whatever commit they are on: the one question a clean-up asks. `RunFilter` has
 /// no branch field and a repository has far more finished runs than `all_runs` reads, so each unfinished state is
 /// asked for by itself, in the order a run moves through them: one that moves on between two questions is seen by
-/// the later one. `None` when a listing cannot be read; the batch then stays.
-pub fn runs_on_branch(api: &dyn Api, repo: &RepoId, batch_ref: &str) -> Option<Vec<Run>> {
-    let mut runs = Vec::new();
+/// the later one. These four are all the unfinished states the forge has. Every run on `sha`, the recorded commit, is
+/// asked for last and whatever its state: a short list, so a run that slipped past a page of the long ones is still
+/// seen. `None` when a listing cannot be read or an unfinished run names no branch (it may be this one's); the batch
+/// then stays.
+pub fn runs_on_branch(
+    api: &dyn Api,
+    repo: &RepoId,
+    batch_ref: &str,
+    sha: &str,
+) -> Option<Vec<Run>> {
+    let mut found = Vec::new();
     let mut seen: HashSet<u64> = HashSet::new();
     for status in [
         RunStatus::Other("unknown".to_owned()),
@@ -866,11 +874,18 @@ pub fn runs_on_branch(api: &dyn Api, repo: &RepoId, batch_ref: &str) -> Option<V
             status: Some(status),
             ..RunFilter::default()
         };
-        let page = api.all_runs(repo, &filter).ok()?;
-        runs.extend(
-            page.into_iter()
-                .filter(|r| r.git_ref == batch_ref && seen.insert(r.id)),
-        );
+        found.extend(api.all_runs(repo, &filter).ok()?);
+    }
+    found.extend(runs_on(api, repo, sha)?);
+    let unfinished = found.into_iter().filter(|r| !is_finished(&r.status));
+    let mut runs = Vec::new();
+    for run in unfinished {
+        if run.git_ref.is_empty() {
+            return None;
+        }
+        if run.git_ref == batch_ref && seen.insert(run.id) {
+            runs.push(run);
+        }
     }
     Some(runs)
 }
@@ -981,7 +996,7 @@ impl BatchSnapshot {
         }
         let runs = record
             .as_ref()
-            .and_then(|_| runs_on_branch(api, repo, &batch_ref));
+            .and_then(|r| runs_on_branch(api, repo, &batch_ref, &r.sha));
         Self {
             batch_ref,
             record,

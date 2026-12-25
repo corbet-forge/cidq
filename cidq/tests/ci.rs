@@ -2276,11 +2276,45 @@ fn the_unfinished_runs_of_a_branch_are_asked_for_state_by_state() {
     script.move_run = Some((7, "blocked".to_owned(), "waiting".to_owned()));
     let forge = Scripted::new(script);
     let api = forge.api();
-    let runs = runs_on_branch(&*api, &repo(), "queue-batch/9-1").expect("the listing reads");
+    let runs = runs_on_branch(&*api, &repo(), "queue-batch/9-1", SHA).expect("the listing reads");
     assert_eq!(
         forge.with(|s| s.branch_statuses.clone()),
         ["unknown", "blocked", "waiting", "running"]
     );
     let ids: Vec<u64> = runs.iter().map(|r| r.id).collect();
     assert_eq!(ids, [8, 7]);
+}
+
+/// The listings by state are long and a run can slip past a page of them, or be in a state nobody asked for; the short
+/// list of the recorded commit still shows it. A finished run there is no reason to stay.
+#[test]
+fn a_run_no_state_listing_showed_is_found_by_the_recorded_commit() {
+    let script = Script {
+        runs: vec![
+            hr(7, "ci.yml", "some-new-state", "queue-batch/9-1"),
+            hr(10, "ci.yml", "success", "queue-batch/9-1"),
+        ],
+        ..Script::default()
+    };
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let runs = runs_on_branch(&*api, &repo(), "queue-batch/9-1", SHA).expect("the listing reads");
+    let ids: Vec<u64> = runs.iter().map(|r| r.id).collect();
+    assert_eq!(ids, [7]);
+}
+
+/// An unfinished run that names no branch may be this batch's: that is no answer, not an empty one.
+#[test]
+fn an_unfinished_run_without_a_branch_makes_the_listing_unreadable() {
+    let read = |status: &str| {
+        let script = Script {
+            runs: vec![hr(7, "ci.yml", status, "")],
+            ..Script::default()
+        };
+        let forge = Scripted::new(script);
+        let api = forge.api();
+        runs_on_branch(&*api, &repo(), "queue-batch/9-1", SHA).map(|runs| runs.len())
+    };
+    assert_eq!(read("waiting"), None);
+    assert_eq!(read("success"), Some(0));
 }

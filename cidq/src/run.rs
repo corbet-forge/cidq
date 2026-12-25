@@ -1448,9 +1448,12 @@ impl<'a> QueueRun<'a> {
             }
         }
 
+        let mut shadowed = false;
         if outcome != WaitOutcome::Green && !runner_fault {
             for w in self.cfg.shadow_list() {
-                if !self.dispatch(&w, &batch_ref, Vec::new(), Some(&sha)) {
+                if self.dispatch(&w, &batch_ref, Vec::new(), Some(&sha)) {
+                    shadowed = true;
+                } else {
                     self.say_notice(&cidn::Notice::ShadowDispatchFailed {
                         workflow: w.clone(),
                         batch_ref: batch_ref.clone(),
@@ -1487,11 +1490,14 @@ impl<'a> QueueRun<'a> {
             return out;
         }
 
-        self.delete_own_batch(
-            &batch_ref,
-            record_commit.as_deref().unwrap_or_default(),
-            &sha,
-        );
+        // A shadow check reads the branch it was just started on: the next queue run cleans up behind it.
+        if !shadowed {
+            self.delete_own_batch(
+                &batch_ref,
+                record_commit.as_deref().unwrap_or_default(),
+                &sha,
+            );
+        }
         if runner_fault {
             // The re-run bound is spent: judged nothing, so the entry is set aside and the
             // line goes on rather than holding up what waits behind it.

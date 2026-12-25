@@ -1898,6 +1898,10 @@ fn shadow_dispatched_only_on_red() {
         disp2.contains(&("verify.yml".to_owned(), bref(1))),
         "shadow on red"
     );
+    assert!(
+        f2.origin_ref(&format!("refs/heads/{}", bref(1))).is_some(),
+        "the shadow check still has the branch it was started on"
+    );
     assert!(f2.origin_ref("refs/heads/queue-rejected/a").is_some());
 }
 

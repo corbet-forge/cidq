@@ -424,7 +424,9 @@ pub fn lock_release(git: &Gitq, run_id: &str) {
 /// The order of the checks in a round with refs, as in the shell: (1) the same picture as the last failure
 /// (refs and signature) releases, calls [`Run::gave_up`] and returns — before the round counter, so such a round
 /// is not counted; (2) the round counter: 50 rounds run, the 51st hands over; (3) the hold budget, only after the
-/// cap — `now - start >= budget` hands over (`>=`: a budget equal to the elapsed time hands over); (4)
+/// cap and never before the first [`Run::process`], or a clean-up that alone outlasts the budget would hand over in
+/// every run and nothing would ever be processed — `now - start >= budget` hands over (`>=`: a budget equal to the
+/// elapsed time hands over); (4)
 /// [`Run::process`]: success clears the failed signature, failure stores this round's. The shell reads the clock
 /// twice when the budget is over (once for the test, once for the message); here it is read once, so the number
 /// said is the number compared. `start` is read before the first acquire.
@@ -464,7 +466,7 @@ pub fn queue_drain<R: Run>(run: &mut R, git: &Gitq, run_id: &str, hold_max: Opti
             run.handover(&refs);
             return 0;
         }
-        if let Some(budget) = hold_max.filter(|b| *b > 0) {
+        if let Some(budget) = hold_max.filter(|b| *b > 0 && rounds > 1) {
             let held = run.now() - start;
             if held >= budget {
                 lock_release(git, run_id);
