@@ -361,10 +361,12 @@ impl cidf::http::Http for ForgeHttp {
         };
         let rest: &[&str] = if seg.len() >= 5 && seg[0] == "repos" && seg[3] == "actions" {
             &seg[4..]
-        } else if seg.len() >= 6 && seg[0] == "repos" && seg[3] == "commits" && seg[5] == "statuses"
+        } else if (seg.len() >= 6
+            && seg[0] == "repos"
+            && seg[3] == "commits"
+            && seg[5] == "statuses")
+            || (seg.len() >= 4 && seg[0] == "repos" && seg[3] == "statuses")
         {
-            &["statuses", seg[4]]
-        } else if seg.len() >= 4 && seg[0] == "repos" && seg[3] == "statuses" {
             &["statuses", seg[4]]
         } else if !owned_branch.is_empty() {
             &["branch", owned_branch.as_str()]
