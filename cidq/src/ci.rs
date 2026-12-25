@@ -249,7 +249,9 @@ fn unstarted_line(line: &str) -> bool {
 }
 
 /// Whether a failed job's log says that something of the commit was judged: a check named as red, or the end line of
-/// a command with its exit code. A log which breaks off (a runner which went away) says neither.
+/// a command with its exit code. A log which breaks off (a runner which went away) says neither. Each red
+/// check line is judged on its own: one which was never started (interrupted, or its time was up before it
+/// began) says nothing, whatever another check, or its own command's end line, says.
 pub fn judged_log(log: &str) -> bool {
     static END: OnceLock<Regex> = OnceLock::new();
     let end = END.get_or_init(|| {
@@ -260,25 +262,30 @@ pub fn judged_log(log: &str) -> bool {
         .lines()
         .filter(|l| red_check_regex().is_match(l))
         .collect();
-    // every check named as red was never started: its command's end line says nothing either
     if !red.is_empty() {
-        return !red.iter().all(|l| unstarted_line(l));
+        return red
+            .iter()
+            .any(|l| !unstarted_line(l) && !time_limit_line(l));
     }
     end.is_match(log)
 }
 
 /// Whether one job log shows a command its time limit ended and no check which failed otherwise: no verdict
-/// about what was checked.
+/// about what was checked. A check which never started beside the timed-out one is judged on its own: its
+/// words (interrupted, or the total deadline) end the job without judging the commit either, so the log is
+/// still no verdict; a check which failed for a reason of its own is a verdict.
 pub fn time_limit_log(log: &str) -> bool {
     log.lines().any(time_limit_line)
         && log
             .lines()
             .filter(|l| red_check_regex().is_match(l))
-            .all(time_limit_line)
+            .all(|l| time_limit_line(l) || unstarted_line(l))
 }
 
 /// Whether one job log shows a command stopped from outside and no check which failed otherwise: the run was
-/// interrupted, or the command was killed with signal 9.
+/// interrupted, or the command was killed with signal 9. Each red check line is judged on its own: one
+/// stopped from outside, one which never started, or one ended by its time limit says nothing about the
+/// commit; a check which failed for a reason of its own is a verdict.
 pub fn stopped_log(log: &str) -> bool {
     let stopped = |line: &str| {
         line.contains("process group/job was terminated (interrupted")
@@ -288,7 +295,7 @@ pub fn stopped_log(log: &str) -> bool {
         && log
             .lines()
             .filter(|l| red_check_regex().is_match(l))
-            .all(|l| stopped(l) || time_limit_line(l))
+            .all(|l| stopped(l) || time_limit_line(l) || unstarted_line(l))
 }
 
 /// A red which judged nothing about what was checked.

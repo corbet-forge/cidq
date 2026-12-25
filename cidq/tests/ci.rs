@@ -1847,6 +1847,23 @@ fn reasons_name_the_refused_units_first_and_an_unreadable_log_loses_none() {
     );
 }
 
+/// A time-out beside a check which never started is still no verdict: each failure is classified
+/// on its own, so the unstarted one does not turn the timed-out log into a red verdict.
+#[test]
+fn a_time_limit_beside_an_unstarted_check_is_no_verdict() {
+    let limit = "2026-12-24T17:00:00Z Run Main verify\n2026-12-24T17:45:00Z ccid: check verify failed: Check interrupted or timed out; its owned process group/job was terminated (time limit: it did not end within CI_TIMEOUT, which is no failed assertion; last line: building)\n";
+    let unstarted = "2026-12-24T17:45:01Z ccid: check rust failed: Check interrupted or total deadline exceeded\n";
+    for log in [format!("{limit}{unstarted}"), format!("{unstarted}{limit}")] {
+        assert!(cidq::ci::time_limit_log(&log), "{log}");
+        assert!(!cidq::ci::judged_log(&log), "{log}");
+    }
+    // But a check which failed for a reason of its own beside either is a verdict.
+    let failed = "2026-12-24T17:46:00Z ccid: check fmt failed: exit status: 1\n";
+    let log = format!("{limit}{unstarted}{failed}");
+    assert!(!cidq::ci::time_limit_log(&log), "{log}");
+    assert!(cidq::ci::judged_log(&log), "{log}");
+}
+
 /// A check which was never started is no verdict, also when its command's end line follows.
 #[test]
 fn a_check_which_was_not_started_is_not_judged_by_an_end_line() {
