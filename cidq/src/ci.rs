@@ -868,19 +868,20 @@ pub struct BatchSnapshot {
 }
 
 impl BatchSnapshot {
-    /// The one reading, over the forge interface: the record and the head
-    /// the caller read from the forge, and every run on the recorded
-    /// commit, read here from `api`. The private fields mean no code
-    /// elsewhere assembles a snapshot from parts of its own; the one
-    /// reader is in `run`, over git for the record and head and over
-    /// this interface for the runs.
-    pub fn read(
+    /// The one assembly of a snapshot from its parts, kept private: the
+    /// record is kept only when it names `batch_ref` (a record of another
+    /// branch is no record of this batch, so no run is read for it and
+    /// nothing cancelling or deleting can act on it), and every run on
+    /// the recorded commit is read here from `api`. The one reader that
+    /// reads record and head from the forge is in `run`.
+    pub(crate) fn assembled(
         api: &dyn Api,
         repo: &RepoId,
         batch_ref: String,
         record: Option<BatchRecord>,
         head: Option<String>,
     ) -> Self {
+        let record = record.filter(|r| r.branch == batch_ref);
         let runs = record.as_ref().and_then(|r| runs_on(api, repo, &r.sha));
         Self {
             batch_ref,
@@ -888,6 +889,20 @@ impl BatchSnapshot {
             head,
             runs,
         }
+    }
+
+    /// For the tests in `tests/ci.rs` only: assemble a snapshot from
+    /// parts the test itself supplies, in place of the forge reading.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn read(
+        api: &dyn Api,
+        repo: &RepoId,
+        batch_ref: String,
+        record: Option<BatchRecord>,
+        head: Option<String>,
+    ) -> Self {
+        Self::assembled(api, repo, batch_ref, record, head)
     }
 
     /// The recorded commit the snapshot was taken over: the batch commit the

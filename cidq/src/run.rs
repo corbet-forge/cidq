@@ -150,7 +150,7 @@ impl Config {
         // longer looks at a commit's age, so the setting names nothing.
         if nonempty(get, "QUEUE_BATCH_MAX_AGE").is_some_and(|v| !v.trim().is_empty()) {
             eprintln!(
-                "{RUN_PREFIX}: QUEUE_BATCH_MAX_AGE is ignored: a batch is cleaned up                  once its queue run is known finished and every run on it has ended"
+                "{RUN_PREFIX}: QUEUE_BATCH_MAX_AGE is ignored: a batch is cleaned up once its queue run is known finished and every run on it has ended"
             );
         }
         let identity = |name| {
@@ -302,6 +302,97 @@ impl RunState {
     }
 }
 
+/// The one private snapshot reader: reads a batch's record and head from
+/// the forge (one `ls-remote`, the record commit fetched by its own
+/// commit, the record read out of it) and assembles the snapshot in `ci`.
+/// Owned by [`QueueRun`] and cloned into the `wait_ci` closure, so the
+/// clean-up, the post-red cancel and that closure all read through it.
+#[derive(Clone)]
+struct SnapshotReader {
+    git: Git,
+    qgit: Git,
+    api: Arc<dyn Api>,
+    repo: RepoId,
+}
+
+impl SnapshotReader {
+    fn new(
+        dir: &Path,
+        api: &dyn Api,
+        http: Arc<dyn cidf::http::Http>,
+        repo: &RepoId,
+        token: &str,
+    ) -> Self {
+        let mut qgit = Git::in_dir(dir);
+        if token.is_empty() {
+            qgit = qgit
+                .env("GIT_CONFIG_COUNT", "0")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null");
+        } else {
+            qgit = qgit
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+                .env(
+                    "GIT_CONFIG_VALUE_0",
+                    &format!("Authorization: token {token}"),
+                );
+        }
+        Self {
+            git: Git::in_dir(dir),
+            qgit,
+            api: Arc::from(connect(
+                api.forge().clone(),
+                http,
+                Some(Token::new(token.to_owned())),
+            )),
+            repo: repo.clone(),
+        }
+    }
+
+    /// Read the snapshot of `batch_ref`: head and record from `listed`
+    /// when a clean-up pass already listed them, else one `ls-remote` of
+    /// both now. A record naming another branch is dropped by the
+    /// assembly in `ci`: no record of this batch, no runs read.
+    fn read(
+        &self,
+        batch_ref: &str,
+        listed: Option<(Option<String>, Option<String>)>,
+    ) -> ci::BatchSnapshot {
+        let (head, record_commit) = match listed {
+            Some(pair) => pair,
+            None => {
+                let (code, out) = self.qgit.capture(&[
+                    "ls-remote",
+                    "origin",
+                    &format!("refs/heads/{batch_ref}"),
+                    &format!("{BATCHES_REFS}/{batch_ref}"),
+                ]);
+                let mut pair: (Option<String>, Option<String>) = (None, None);
+                if code == 0 {
+                    for line in out.lines() {
+                        let mut parts = line.split_whitespace();
+                        let (Some(sha), Some(name)) = (parts.next(), parts.next()) else {
+                            continue;
+                        };
+                        if name == format!("refs/heads/{batch_ref}") {
+                            pair.0 = Some(sha.to_owned());
+                        } else if name == format!("{BATCHES_REFS}/{batch_ref}") {
+                            pair.1 = Some(sha.to_owned());
+                        }
+                    }
+                }
+                pair
+            }
+        };
+        let record = record_commit.and_then(|c| {
+            let _ = self.qgit.run_quiet(&["fetch", "-q", "origin", &c]);
+            recorded_of(&self.git, &c)
+        });
+        ci::BatchSnapshot::assembled(&*self.api, &self.repo, batch_ref.to_owned(), record, head)
+    }
+}
+
 /// One whole queue run: the batch builder, the forge client, the transport the rerun write rides on, the sink
 /// notices go to and the clock CI polls by. Built by [`QueueRun::new`]; [`crate::lock::queue_drain`] drives it
 /// through the [`LockRun`] implementation.
@@ -316,6 +407,9 @@ pub struct QueueRun<'a> {
     pub clock: &'a dyn Clock,
     git: Git,
     gitq: Gitq,
+    /// The one snapshot reader, owned so the `wait_ci` closure can call
+    /// it after `self` is borrowed mutably elsewhere in the round.
+    reader: SnapshotReader,
 }
 
 impl<'a> QueueRun<'a> {
@@ -336,6 +430,7 @@ impl<'a> QueueRun<'a> {
         Self {
             git: Git::in_dir(dir),
             gitq: Gitq::in_dir(dir, &cfg.token),
+            reader: SnapshotReader::new(dir, &*api, http.clone(), &repo, &cfg.token),
             cfg,
             state: RunState::new(),
             batch,
@@ -530,48 +625,16 @@ impl<'a> QueueRun<'a> {
         }
     }
 
-    /// Read the one snapshot of `batch_ref` from the forge: the heads and
-    /// records listed with the one `ls-remote` of a clean-up pass, the
-    /// record commit fetched by its own commit first (a fresh checkout
-    /// holds nothing locally), and every run on the recorded commit.
-    /// The one reader; the snapshot closure of `wait_ci` calls this too.
-    fn batch_snapshot(
+    /// The snapshot of `batch_ref` from the one reader: `listed` is the
+    /// pair a clean-up pass already listed, `None` lists head and record
+    /// now. The clean-up, the post-red cancel and the `wait_ci` closure
+    /// all read through [`SnapshotReader`].
+    fn snapshot(
         &self,
         batch_ref: &str,
-        head: Option<String>,
-        record_commit: Option<String>,
+        listed: Option<(Option<String>, Option<String>)>,
     ) -> ci::BatchSnapshot {
-        let record = record_commit.and_then(|c| {
-            let _ = self.gitq_quiet(&["fetch", "-q", "origin", &c]);
-            recorded_of(&self.git, &c)
-        });
-        ci::BatchSnapshot::read(&*self.api, &self.repo, batch_ref.to_owned(), record, head)
-    }
-
-    /// One fresh snapshot of `batch_ref` now, over one listing of its
-    /// head and record: the reading the post-red cancel decides from.
-    fn snapshot_now(&self, batch_ref: &str) -> ci::BatchSnapshot {
-        let (code, out) = self.gitq_capture(&[
-            "ls-remote",
-            "origin",
-            &format!("refs/heads/{batch_ref}"),
-            &format!("{BATCHES_REFS}/{batch_ref}"),
-        ]);
-        let (mut head, mut record_commit) = (None, None);
-        if code == 0 {
-            for line in out.lines() {
-                let mut parts = line.split_whitespace();
-                let (Some(sha), Some(name)) = (parts.next(), parts.next()) else {
-                    continue;
-                };
-                if name == format!("refs/heads/{batch_ref}") {
-                    head = Some(sha.to_owned());
-                } else if name == format!("{BATCHES_REFS}/{batch_ref}") {
-                    record_commit = Some(sha.to_owned());
-                }
-            }
-        }
-        self.batch_snapshot(batch_ref, head, record_commit)
+        self.reader.read(batch_ref, listed)
     }
 
     /// The record for a batch this run just built, message first line the
@@ -643,13 +706,17 @@ impl<'a> QueueRun<'a> {
         Some(map)
     }
 
+    fn say_line(&self, line: &str) {
+        self.sink.say(line);
+    }
+
     fn say_batch_stays(&self, batch_ref: &str, why: &str, head: Option<&str>) {
-        println!("queue: the batch ref {batch_ref} stays: {why}");
+        self.say_line(&format!("queue: the batch ref {batch_ref} stays: {why}"));
         if let Some(commit) = head {
-            println!(
+            self.say_line(&format!(
                 "queue: if you have proven yourself that no run of {batch_ref} matters any more, delete it by its lease: \
                  git push origin --force-with-lease=refs/heads/{batch_ref}:{commit} :refs/heads/{batch_ref}"
-            );
+            ));
         }
     }
 
@@ -670,7 +737,8 @@ impl<'a> QueueRun<'a> {
         }
         match self.api.run(&self.repo, owner) {
             Ok(Some(run)) if run.workflow == QUEUE_WORKFLOW && ci::is_finished(&run.status) => None,
-            Ok(Some(_)) => Some("its queue run is still going, so it stays"),
+            // A finished run of another workflow proves nothing about the
+            // queue run that made this batch: it is not known finished.
             _ => Some("its queue run is not known to the forge as finished, so it stays"),
         }
     }
@@ -690,7 +758,7 @@ impl<'a> QueueRun<'a> {
             &format!("{BATCHES_REFS}/*"),
         ]);
         if code != 0 {
-            println!("queue: the batch refs cannot be listed, so no batch is cleaned up");
+            self.say_line("queue: the batch refs cannot be listed, so no batch is cleaned up");
             return;
         }
         let mut listed: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
@@ -730,7 +798,10 @@ impl<'a> QueueRun<'a> {
             self.say_batch_stays(batch_ref, why, head.as_deref());
             return;
         }
-        // (b) The record can be read, and it names this batch.
+        // (b) The record can be read, and it names this batch. The one
+        // reader drops a record naming another branch, so none of the
+        // three readers of a snapshot (clean-up, post-red cancel, the
+        // wait's closure) can act on it.
         let Some(record_commit) = record_commit else {
             self.say_batch_stays(
                 batch_ref,
@@ -739,7 +810,7 @@ impl<'a> QueueRun<'a> {
             );
             return;
         };
-        let snap = self.batch_snapshot(batch_ref, head.clone(), Some(record_commit));
+        let snap = self.snapshot(batch_ref, Some((head.clone(), Some(record_commit))));
         let Some(record) = snap.record() else {
             self.say_batch_stays(
                 batch_ref,
@@ -752,16 +823,6 @@ impl<'a> QueueRun<'a> {
             self.say_batch_stays(
                 batch_ref,
                 "its record names no commit, so it stays",
-                head.as_deref(),
-            );
-            return;
-        }
-        // The record names its batch: a record of another branch is no
-        // proof for this one.
-        if record.branch != batch_ref {
-            self.say_batch_stays(
-                batch_ref,
-                "its record names another batch, so it stays",
                 head.as_deref(),
             );
             return;
@@ -795,14 +856,14 @@ impl<'a> QueueRun<'a> {
             }
             if said.is_empty() {
                 let names: Vec<String> = going.iter().map(|r| r.id.to_string()).collect();
-                println!(
+                self.say_line(&format!(
                     "queue: the batch ref {batch_ref} stays: run {} on it is still going and matches no dispatch of the record",
                     names.join(" ")
-                );
+                ));
             } else {
-                println!(
+                self.say_line(&format!(
                     "queue: the batch ref {batch_ref} stays: its going runs were cancelled above; the next pass deletes it once they have finished"
-                );
+                ));
             }
             return;
         }
@@ -810,19 +871,19 @@ impl<'a> QueueRun<'a> {
         // a delete that fails is printed and leaves the rest.
         if let Some(head_sha) = &head {
             if !self.delete_ref(&format!("refs/heads/{batch_ref}"), head_sha) {
-                println!(
+                self.say_line(&format!(
                     "queue: the leased delete of refs/heads/{batch_ref} failed, so the batch stays"
-                );
+                ));
                 return;
             }
         }
         if !self.delete_ref(&format!("{BATCHES_REFS}/{batch_ref}"), &record.commit) {
-            println!(
+            self.say_line(&format!(
                 "queue: the head of {batch_ref} is gone but its record stays: the leased delete of {BATCHES_REFS}/{batch_ref} failed, the next pass removes it"
-            );
+            ));
             return;
         }
-        println!("queue: cleaned up the batch refs of {batch_ref}");
+        self.say_line(&format!("queue: cleaned up the batch refs of {batch_ref}"));
     }
 
     fn delete_ref(&self, refname: &str, commit: &str) -> bool {
@@ -1138,61 +1199,12 @@ impl<'a> QueueRun<'a> {
             let mut ci_cfg = self.cfg.ci_config();
             ci_cfg.wait_all = kept.len() == 1;
             ci_cfg.snapshot = Some({
-                // A fresh reading, through a client of one's own over the
-                // same forge and transport: the closure owns it, so it can
-                // be called whenever the wait cancels. It reads through
-                // the one reader (`batch_snapshot`) over one listing.
+                // A fresh reading through the one reader: the closure
+                // owns its clone, so it can be called whenever the wait
+                // cancels.
+                let reader = self.reader.clone();
                 let batch_ref = batch_ref.clone();
-                let git = self.git.clone();
-                let repo = self.repo.clone();
-                let api = connect(
-                    self.api.forge().clone(),
-                    self.http.clone(),
-                    Some(Token::new(self.cfg.token.clone())),
-                );
-                let token = self.cfg.token.clone();
-                Arc::new(move || {
-                    let mut g = git.clone();
-                    if token.is_empty() {
-                        g = g
-                            .env("GIT_CONFIG_COUNT", "0")
-                            .env("GIT_CONFIG_SYSTEM", "/dev/null");
-                    } else {
-                        g = g
-                            .env("GIT_CONFIG_COUNT", "1")
-                            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-                            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
-                            .env(
-                                "GIT_CONFIG_VALUE_0",
-                                &format!("Authorization: token {token}"),
-                            );
-                    }
-                    let (code, out) = g.capture(&[
-                        "ls-remote",
-                        "origin",
-                        &format!("refs/heads/{batch_ref}"),
-                        &format!("{BATCHES_REFS}/{batch_ref}"),
-                    ]);
-                    let (mut head, mut record_commit) = (None, None);
-                    if code == 0 {
-                        for line in out.lines() {
-                            let mut parts = line.split_whitespace();
-                            let (Some(sha), Some(name)) = (parts.next(), parts.next()) else {
-                                continue;
-                            };
-                            if name == format!("refs/heads/{batch_ref}") {
-                                head = Some(sha.to_owned());
-                            } else if name == format!("{BATCHES_REFS}/{batch_ref}") {
-                                record_commit = Some(sha.to_owned());
-                            }
-                        }
-                    }
-                    let record = record_commit.and_then(|c| {
-                        let _ = g.run_quiet(&["fetch", "-q", "origin", &c]);
-                        recorded_of(&git, &c)
-                    });
-                    ci::BatchSnapshot::read(&*api, &repo, batch_ref.clone(), record, head)
-                })
+                Arc::new(move || reader.read(&batch_ref, None))
             });
             let sink: &dyn cidn::Sink = self.sink;
             let mut say = |n: cidn::Notice| {
@@ -1236,7 +1248,7 @@ impl<'a> QueueRun<'a> {
             // else does it. Never earlier: `settle_faults` reads a cancelled run without a failed job as a
             // verdict, and the text would name the jobs the queue cancelled itself.
             if outcome == WaitOutcome::Red && !runner_fault {
-                let snap = self.snapshot_now(&batch_ref);
+                let snap = self.snapshot(&batch_ref, None);
                 for notice in
                     ci::cancel_snapshot_runs(&*self.api, &self.repo, &snap, &self.cfg.ci_list())
                 {

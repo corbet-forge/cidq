@@ -3111,10 +3111,9 @@ fn no_other_code_deletes_a_batch_ref() {
     );
 }
 
-/// The record reader checks the branch the record names: a record
-/// written for this batch reads back with its own commit, its merged
-/// commit and its entries; one naming another branch still reads, and
-/// the clean-up's branch question is what keeps the batch.
+/// The one reader checks the branch the record names: a record naming
+/// another branch is no record of this batch, so the clean-up keeps
+/// both refs and cancels nothing.
 #[test]
 fn a_record_of_another_branch_keeps_the_batch() {
     let f = Fixture::new();
@@ -3156,12 +3155,24 @@ fn a_record_of_another_branch_keeps_the_batch() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let mut script = Script::default();
+    script.runs = vec![dispatched_json(
+        11,
+        "ci.yml",
+        "running",
+        "queue-batch/100-1",
+        &tip,
+    )];
     script.run_by_id.insert(
         100,
         run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
     );
-    let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    let (q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
     q.cleanup_batches(None);
+    assert!(
+        forge.with(|s| s.cancelled.clone()).is_empty(),
+        "a record of another branch cancels nothing: {:?}",
+        forge.with(|s| s.cancelled.clone())
+    );
     assert!(
         f.origin_ref("refs/heads/queue-batch/100-1").is_some(),
         "a record of another branch keeps the batch: {:?}",
@@ -3172,6 +3183,120 @@ fn a_record_of_another_branch_keeps_the_batch() {
         Some(other_record.clone()),
         "its record stays too: {:?}",
         f.origin_refs()
+    );
+}
+
+/// A record naming another branch after a red: with two entries the
+/// wait is not `wait_all`; its fail-fast cancel reads the record on the
+/// gating line, the cancel after the red reads it again, and the
+/// clean-up reads it a third time — all three leave the going run
+/// alone and delete nothing once the record has been rewritten to name
+/// another branch (here by the wait's first poll, on the gating line,
+/// before any of the three reads).
+#[test]
+fn a_record_of_another_branch_after_a_red_cancels_and_deletes_nothing() {
+    let f = Fixture::new();
+    let tip_a = f.add_queue("a", "a.txt", 1);
+    let tip_b = f.add_queue("b", "b.txt", 2);
+    let lander = f.lander("ok");
+    // The merged batch commit of a+b, as build() makes it (merge a, then b).
+    let batch_sha = {
+        git_in(&f.work, &["checkout", "-q", "-B", "expect", "main"]);
+        git_in(&f.work, &["merge", "-q", "--ff-only", &tip_a]);
+        git_in(
+            &f.work,
+            &["merge", "-q", "--no-edit", "-m", "queue: b", &tip_b],
+        );
+        let s = git_in(&f.work, &["rev-parse", "HEAD"]);
+        git_in(&f.work, &["checkout", "-q", "main"]);
+        s
+    };
+    let mut script = Script::default();
+    script.runs = vec![
+        run_json(7, "ci.yml", "running", &bref(1), &batch_sha),
+        dispatched_json(8, "ci.yml", "running", &bref(1), &batch_sha),
+        run_json(9, "ci.yml", "success", &bref(2), &batch_sha),
+        run_json(10, "ci.yml", "success", &bref(3), &batch_sha),
+    ];
+    script
+        .jobs
+        .insert(7, vec![job_json(71, 7, "build", "failure")]);
+    script.logs.insert(71, REAL_FAIL.to_owned());
+    script
+        .jobs
+        .insert(8, vec![job_json(81, 8, "build", "running")]);
+    script.branch_heads.insert(bref(1), batch_sha.clone());
+    script.by_sha_statuses.insert(
+        batch_sha.clone(),
+        vec![("queue".to_owned(), format!("in batch {}", bref(1)))],
+    );
+    let sink = TestSink::default();
+    let work = f.work.clone();
+    let sha2 = batch_sha.clone();
+    let mut done = false;
+    *sink.on_line.lock().unwrap() = Some(Box::new(move |line: &str| {
+        if !done && line.contains("red without waiting") {
+            done = true;
+            let tree = git_in(&work, &["rev-parse", &format!("{sha2}^{{tree}}")]);
+            let other = git_in(
+                &work,
+                &[
+                    "-c",
+                    "user.name=queue-record",
+                    "-c",
+                    "user.email=queue-record@invalid",
+                    "commit-tree",
+                    &tree,
+                    "-m",
+                    &format!("{sha2}\nbranch: queue-batch/other-1\nentries:"),
+                ],
+            );
+            git_in(
+                &work,
+                &[
+                    "push",
+                    "-q",
+                    "-f",
+                    "origin",
+                    &format!("{other}:refs/queue-batches/{}", bref(1)),
+                ],
+            );
+        }
+    }));
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    assert!(
+        q.process_outcome(&["a".to_owned(), "b".to_owned()]),
+        "{}",
+        sink.joined()
+    );
+    assert!(
+        forge.with(|s| s.cancelled.clone()).is_empty(),
+        "the record names another branch: the wait, the post-red cancel and the clean-up cancel nothing: {:?}",
+        forge.with(|s| s.cancelled.clone())
+    );
+    assert!(
+        !sink.joined().contains("cancelled run 8"),
+        "no cancel was said: {}",
+        sink.joined()
+    );
+    assert!(
+        f.origin_ref(&format!("refs/heads/{}", bref(1))).is_some(),
+        "the head is not deleted: {:?}",
+        f.origin_refs()
+    );
+    let record_message = git_in(
+        &f.origin,
+        &[
+            "log",
+            "-1",
+            "--format=%B",
+            &format!("refs/queue-batches/{}", bref(1)),
+        ],
+    );
+    assert!(
+        record_message.contains("branch: queue-batch/other-1"),
+        "the record the three reads saw names another branch: {record_message:?}"
     );
 }
 
@@ -3205,9 +3330,28 @@ fn a_head_without_a_record_stays_with_the_delete_command() {
         "the head stays: {:?}",
         f.origin_refs()
     );
+    assert_eq!(
+        sink.lines(),
+        vec![
+            "queue: the batch ref queue-batch/100-1 stays: the queue has no record of it, so it is not ours to clean"
+                .to_owned(),
+            format!(
+                "queue: if you have proven yourself that no run of queue-batch/100-1 matters any more, delete it by its lease: \
+                 git push origin --force-with-lease=refs/heads/queue-batch/100-1:{tip} :refs/heads/queue-batch/100-1"
+            ),
+        ],
+        "the leased delete for the operator is said exactly"
+    );
 }
 
-/// When the one listing of heads and records fails, nothing is deleted.
+/// When the listing of heads and records fails, nothing is deleted —
+/// though deleting would have been possible. A `git` stub at the front
+/// of `PATH` fails only an `ls-remote`; every other git command (whose
+/// listing the reader also needs) runs the real git. The queue run
+/// above already holds its git on the inherited `PATH`, so the stub is
+/// found by every git the run spawns, fetches and pushes included.
+/// If the clean-up ignored the failed listing and went on, the deletes
+/// below would succeed and the refs would be gone.
 #[test]
 fn a_failed_listing_deletes_nothing() {
     let f = Fixture::new();
@@ -3231,22 +3375,36 @@ fn a_failed_listing_deletes_nothing() {
         run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
     );
     let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    // Break the listing only: point origin at a missing repository, run
-    // the clean-up, then point it back and check both refs stand.
-    git_in(
-        &f.work,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            &format!("{}/gone.git", f.root.display()),
-        ],
+    // Break the listing only, with a PATH stub that fails `ls-remote`
+    // and passes everything else to the real git: deleting stays
+    // possible (the pushes go through), so a clean-up that ignored the
+    // failed listing and deleted on the strength of an empty read
+    // would turn this test red.
+    let bin = f.root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let real_git = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .map(PathBuf::from)
+        .find_map(|d| {
+            let p = d.join("git");
+            p.is_file().then_some(p)
+        })
+        .expect("a git on PATH");
+    exec_file(
+        &bin.join("git"),
+        &format!(
+            "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = ls-remote ]; then echo \"stub: ls-remote refused\" >&2; exit 1; fi; done\nexec {} \"$@\"\n",
+            real_git.display()
+        ),
+    );
+    let saved_path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::set_var(
+        "PATH",
+        format!("{}:{}", bin.display(), saved_path.to_string_lossy()),
     );
     q.cleanup_batches(None);
-    git_in(
-        &f.work,
-        &["remote", "set-url", "origin", f.origin.to_str().unwrap()],
-    );
+    std::env::set_var("PATH", saved_path);
     assert!(
         f.origin_ref("refs/heads/queue-batch/100-1").is_some(),
         "nothing deleted on a failed listing: {:?}",

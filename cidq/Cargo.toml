@@ -51,6 +51,7 @@ tempfile = "3"
 [dev-dependencies]
 # The tests drive `cidf::Api` against a scripted fake (`cidf`'s `testing` feature); the program itself never links it.
 cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", branch = "main", features = ["testing"] }
+cidq = { path = ".", features = ["testing"] }
 
 [lints.rust]
 unsafe_code = "forbid"
