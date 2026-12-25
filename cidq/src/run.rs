@@ -290,11 +290,20 @@ pub struct RunState {
     pub main_red: bool,
     /// The last read of the queue failed, also at the last try.
     pub blind: bool,
-    /// The tips whose checks only lost connections in this drain and which were not judged since: the other
+    /// The tips which got no verdict in this drain for a reason outside them, and none since: the other
     /// entries go first. Emptied when main moves.
     pub lost: std::collections::HashSet<String>,
     /// The main tip `lost` belongs to.
     pub lost_main: String,
+    /// The tips which change a workflow file and were in a batch no job of which started, each with whether it was
+    /// tried alone since. They go behind the others and into no batch with them.
+    pub unstarted: std::collections::HashMap<String, bool>,
+    /// A job of a batch started in this drain, so there are runners.
+    pub runners: bool,
+    /// How many entries in a row were tried alone while nothing said that there are runners, and did not start.
+    pub in_a_row: u32,
+    /// The runners are taken for dead: this drain makes no more batches.
+    pub runners_dead: bool,
     /// How often this round rebuilt a batch because main had moved.
     pub rebuilds: u32,
     /// This round left entries queued for a transport or machine fault, or anything else than a red main.
@@ -493,6 +502,8 @@ pub struct QueueRun<'a> {
     /// The one snapshot reader, owned so the `wait_ci` closure can call
     /// it after `self` is borrowed mutably elsewhere in the round.
     reader: SnapshotReader,
+    /// When this run began, in seconds since the epoch.
+    began: i64,
 }
 
 impl<'a> QueueRun<'a> {
@@ -523,6 +534,7 @@ impl<'a> QueueRun<'a> {
             repo,
             sink,
             clock,
+            began: clock.epoch_secs(),
         }
     }
 
@@ -1122,6 +1134,11 @@ impl<'a> QueueRun<'a> {
         ci::own_red_api(&*self.api, &self.repo, &sha, &self.cfg.ci_list()).unwrap_or(false)
     }
 
+    /// Whether this tip got no verdict in this drain for a reason outside it.
+    fn unjudged(&self, tip: &str) -> bool {
+        self.state.lost.contains(tip) || self.state.unstarted.contains_key(tip)
+    }
+
     /// `queue_gave_up REF...`.
     pub fn queue_gave_up(&mut self, refs: &[String]) {
         // The shell's `${LAST_RED:-unknown}`: an unset or empty LAST_RED reads as `unknown`.
@@ -1130,8 +1147,8 @@ impl<'a> QueueRun<'a> {
         } else {
             self.state.last_red.clone()
         };
-        // The tips the final status goes on: the refs of this picture, and every tip which only lost
-        // connections in this run and still waits, also where the batch was too small to hold it now.
+        // The tips the final status goes on: the refs of this picture, and every tip which got
+        // no verdict in this run and still waits, also where the batch was too small to hold it now.
         let mut tips: Vec<String> = Vec::new();
         for entry in refs {
             tips.extend(self.batch.queue_sha(entry));
@@ -1142,13 +1159,13 @@ impl<'a> QueueRun<'a> {
             "refs/remotes/origin/queue/",
         ]);
         for sha in waiting.lines() {
-            if self.state.lost.contains(sha) && !tips.iter().any(|t| t == sha) {
+            if self.unjudged(sha) && !tips.iter().any(|t| t == sha) {
                 tips.push(sha.to_owned());
             }
         }
-        // An entry which only lost connections was never judged: it is a fault of this run, also where a
+        // Such an entry was never judged: it is a fault of this run, also where a
         // later round saw nothing but the red main.
-        let unjudged = tips.iter().any(|sha| self.state.lost.contains(sha));
+        let unjudged = tips.iter().any(|sha| self.unjudged(sha));
         if self.state.main_red && !self.state.fault && !unjudged {
             self.say_notice(&cidn::Notice::MainRedNoFollowUp { red: red.clone() });
             let run_num: u64 = self.cfg.run_id.parse().unwrap_or(0);
@@ -1275,8 +1292,61 @@ impl<'a> QueueRun<'a> {
     /// `process REF...`: land these refs, bisecting on red. The result is
     /// one [`RoundOutcome`]: kept entries, set-aside entries and refusals
     /// ride together out of every path, so no early return drops a refusal.
+    ///
+    /// Entries which may be why no job of a batch started are not batched with others: each goes alone, once.
     pub fn process(&mut self, refs_in: &[String]) -> RoundOutcome {
-        self.process_inner(refs_in)
+        let mut together = Vec::new();
+        let mut alone = Vec::new();
+        for entry in refs_in {
+            let tip = self.batch.queue_sha(entry);
+            match tip.and_then(|t| self.state.unstarted.get(&t).copied()) {
+                None => together.push(entry.clone()),
+                Some(tried) => alone.push((entry.clone(), tried)),
+            }
+        }
+        let mut out = self.process_batch(&together);
+        if !alone.is_empty() {
+            // Not always the same first: those behind two which never start would never be tried.
+            let run: usize = self.cfg.run_id.parse().unwrap_or(0);
+            let first = run % alone.len();
+            alone.rotate_left(first);
+        }
+        for (entry, tried) in alone {
+            out.fold(if tried {
+                self.stays_behind(&[entry])
+            } else {
+                self.process_batch(&[entry])
+            });
+        }
+        out
+    }
+
+    /// One batch, when the run may still make one: the first always, any other only within the hold budget and
+    /// while there are runners. What is not tried stays queued.
+    fn process_batch(&mut self, refs: &[String]) -> RoundOutcome {
+        let held = self.clock.epoch_secs() - self.began;
+        let spent = self.state.seq > 0
+            && self
+                .cfg
+                .hold_max
+                .is_some_and(|budget| budget > 0 && held >= budget);
+        if refs.is_empty() || !(spent || self.state.runners_dead) {
+            return self.process_inner(refs);
+        }
+        println!(
+            "queue: {} not tried any more in this run: {}",
+            refs.join(" "),
+            if spent {
+                "its hold budget is spent"
+            } else {
+                "no runner starts a job"
+            }
+        );
+        self.state.fault = true;
+        RoundOutcome {
+            fault: true,
+            ..RoundOutcome::default()
+        }
     }
 
     /// Fetch what the forge has now, tried [`DISPATCH_TRIES`] times. `false` leaves [`RunState::blind`] set.
@@ -1487,6 +1557,7 @@ impl<'a> QueueRun<'a> {
 
         let mut outcome = WaitOutcome::Red;
         let mut runner_fault = false;
+        let mut unstarted = false;
         if let Some(v) = &vref {
             if self.verdict_of(v, "") == CiVerdict::Success {
                 self.say_notice(&cidn::Notice::TreeAlreadyGreen {
@@ -1582,6 +1653,13 @@ impl<'a> QueueRun<'a> {
                     &self.cfg.ci_list(),
                 );
             }
+            // Asked before the clean-up cancels what still waits.
+            unstarted = outcome == WaitOutcome::Timeout && !self.any_job_started(&sha, &batch_ref);
+            if unstarted {
+                self.state.last_red = format!("no job started in {} s", self.cfg.ci_wait);
+            } else if !runner_fault {
+                self.state.runners = true;
+            }
             // Red and judged, after the reasons were read: a run that outlasted the wait is cancelled, nobody
             // else does it. Never earlier: `settle_faults` reads a cancelled run without a failed job as a
             // verdict, and the text would name the jobs the queue cancelled itself.
@@ -1660,10 +1738,8 @@ impl<'a> QueueRun<'a> {
             );
         }
         if runner_fault {
-            // A job which did not run, also after its re-run, or whose re-run the forge refuses, says
-            // nothing about the entries: they stay queued and the round fails.
-            self.state.fault = true;
-            out.fault = true;
+            // Also after its re-run, or the forge refuses the re-run.
+            out.fold(self.dropped(&kept, "a job did not run"));
             return out;
         }
         if outcome == WaitOutcome::Timeout {
@@ -1671,8 +1747,11 @@ impl<'a> QueueRun<'a> {
                 sha: sha.clone(),
                 seconds: self.cfg.ci_wait,
             });
-            self.state.fault = true;
-            out.fault = true;
+            out.fold(if unstarted {
+                self.nothing_started(&kept, &sha)
+            } else {
+                self.dropped(&kept, "the checks did not end in time")
+            });
             return out;
         }
         // Red: main may have taken the same content meanwhile.
@@ -1708,9 +1787,7 @@ impl<'a> QueueRun<'a> {
             Some(ci::Unjudged::Stopped) => {
                 // Stopped from outside judges nothing, and gets the one retry the tree
                 // repeat already promises: run it once more, marked the same way, so a
-                // restart does not try three times. Only the second stop sets it aside
-                // (halving a batch first), so a runner which keeps being killed never
-                // holds up the line.
+                // restart does not try three times.
                 println!(
                     "queue: the checks of {} were stopped from outside, which is no verdict",
                     kept.join(" ")
@@ -1720,7 +1797,7 @@ impl<'a> QueueRun<'a> {
                     out.fold(self.process(&kept));
                     return out;
                 }
-                out.fold(self.no_verdict(&kept));
+                out.fold(self.dropped(&kept, "the checks were stopped from outside"));
                 return out;
             }
             None => {}
@@ -1742,7 +1819,7 @@ impl<'a> QueueRun<'a> {
         }
         // Lost connections twice over judged nothing: nobody is rejected for them.
         if logs == ci::RedLogs::Dropped {
-            out.fold(self.dropped(&kept));
+            out.fold(self.dropped(&kept, "connections were lost"));
             return out;
         }
         // A log which cannot be read, also at the second try, says nothing about the sources, main red or not.
@@ -1812,38 +1889,116 @@ impl<'a> QueueRun<'a> {
         out
     }
 
-    /// The checks of these entries only lost connections, also at the second try. Several are halved, so that one
-    /// whose checks always lose them does not hold up the others; one alone stays queued.
-    fn dropped(&mut self, kept: &[String]) -> RoundOutcome {
-        let mut out = RoundOutcome::default();
+    /// The checks of these entries judged nothing, for a reason outside them (`why`). Several are halved, so that
+    /// one whose checks never judge anything does not hold up the others; one alone stays queued, goes behind the
+    /// others for the rest of the run, and the round fails.
+    fn dropped(&mut self, kept: &[String], why: &str) -> RoundOutcome {
+        println!("queue: no verdict for {}: {why}", kept.join(" "));
         if kept.len() > 1 {
-            println!(
-                "queue: no verdict for {}: connections were lost, they are halved",
-                kept.join(" ")
-            );
-            let before = std::mem::replace(&mut self.state.halving, true);
-            let half = kept.len() / 2;
-            let first = kept[..half].to_vec();
-            let second = kept[half..].to_vec();
-            out.fold(self.process(&first));
-            out.fold(self.process(&second));
-            self.state.halving = before;
-            return out;
+            return self.halve(kept);
         }
-        println!(
-            "queue: no verdict for {}: connections were lost again; it stays queued, behind the others",
-            kept.join(" ")
-        );
+        self.stays_behind(kept)
+    }
+
+    /// These entries stay queued, behind the others for the rest of the run, and the round fails.
+    fn stays_behind(&mut self, kept: &[String]) -> RoundOutcome {
+        println!("queue: {} stays queued, behind the others", kept.join(" "));
         self.forget_lost_after_a_new_main();
-        if let Some(sha) = kept.first().and_then(|e| self.batch.queue_sha(e)) {
-            self.state.lost.insert(sha);
+        for entry in kept {
+            let tip = self.batch.queue_sha(entry);
+            self.state.lost.extend(tip);
         }
         self.state.fault = true;
-        out.fault = true;
+        RoundOutcome {
+            fault: true,
+            ..RoundOutcome::default()
+        }
+    }
+
+    /// Whether a runner took any job of this batch. What cannot be read shows none.
+    fn any_job_started(&self, sha: &str, batch_ref: &str) -> bool {
+        let list = self.cfg.ci_list();
+        ci::runs_of_api(&*self.api, &self.repo, sha, batch_ref, &list)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|run| self.api.run_jobs(&self.repo, run.id).ok().flatten())
+            .flatten()
+            .any(|job| !matches!(job.status.as_str(), "waiting" | "blocked" | "skipped"))
+    }
+
+    /// No job of the batch `sha` started in the whole wait. Halving it would cost that wait again for every half, so
+    /// it is split by what can be the reason: a workflow file an entry changes, or else the runners.
+    fn nothing_started(&mut self, kept: &[String], sha: &str) -> RoundOutcome {
+        println!("queue: no job of the checks of {} started", kept.join(" "));
+        let changing = self.changing_workflows(kept, sha);
+        let alone = kept.len() == 1;
+        if alone && !changing.is_empty() && !self.state.runners {
+            self.state.in_a_row += 1;
+        }
+        if changing.is_empty() || self.state.in_a_row >= 2 {
+            self.state.runners_dead = true;
+        }
+        for entry in &changing {
+            if let Some(tip) = self.batch.queue_sha(entry) {
+                self.state.unstarted.insert(tip, alone);
+            }
+        }
+        if alone || self.state.runners_dead {
+            return self.stays_behind(kept);
+        }
+        let others: Vec<String> = kept
+            .iter()
+            .filter(|e| !changing.contains(e))
+            .cloned()
+            .collect();
+        if others.is_empty() {
+            return self.process(kept);
+        }
+        // Those which may be the reason come up again behind the rest of the queue.
+        let mut out = self.process(&others);
+        out.fold(self.stays_behind(&changing));
         out
     }
 
-    /// What lost its connections on another main is tried in its old place again.
+    /// The entries of the batch `sha` which change a workflow file. Where the generator changed one that none of them
+    /// changes itself, nothing says for which it did, and every entry counts.
+    fn changing_workflows(&self, kept: &[String], sha: &str) -> Vec<String> {
+        // A commit git cannot compare may have changed one.
+        let files = |commit: &str| -> Option<Vec<String>> {
+            let range = format!("origin/main...{commit}");
+            let mut args = vec!["diff", "--name-only", "--no-renames", &range, "--"];
+            args.extend(crate::workflow::DIRS);
+            let (code, out) = self.git.capture(&args);
+            (code == 0).then(|| out.lines().map(str::to_owned).collect())
+        };
+        let own: Vec<_> = kept
+            .iter()
+            .map(|e| (e, files(&format!("origin/queue/{e}"))))
+            .collect();
+        let known: Vec<&String> = own
+            .iter()
+            .filter_map(|(_, f)| f.as_ref())
+            .flatten()
+            .collect();
+        let generated = files(sha).is_none_or(|all| all.iter().any(|f| !known.contains(&f)));
+        own.iter()
+            .filter(|(_, files)| generated || files.as_ref().is_none_or(|f| !f.is_empty()))
+            .map(|(entry, _)| (*entry).clone())
+            .collect()
+    }
+
+    /// Check each half of a batch which got no verdict.
+    fn halve(&mut self, kept: &[String]) -> RoundOutcome {
+        println!("queue: {} are halved", kept.join(" "));
+        let before = std::mem::replace(&mut self.state.halving, true);
+        let (first, second) = kept.split_at(kept.len() / 2);
+        let mut out = self.process(first);
+        out.fold(self.process(second));
+        self.state.halving = before;
+        out
+    }
+
+    /// What got no verdict on another main is tried in its old place again.
     fn forget_lost_after_a_new_main(&mut self) {
         let Some(main) = self.main_tip() else {
             return;
@@ -1857,19 +2012,12 @@ impl<'a> QueueRun<'a> {
     /// Nothing can be read about the failed checks of these entries, also at the second try. Several are halved;
     /// one alone is set aside as without a verdict, which is no judgement on it, and the line goes on: what has no
     /// verdict never holds up what is behind it. The status text says how often it was tried: a batch which was
-    /// halved and then found unreadable alone was tried fewer times than one stopped twice.
+    /// halved and then found unreadable alone was tried fewer times than one found so twice.
     fn no_verdict(&mut self, kept: &[String]) -> RoundOutcome {
         let mut out = RoundOutcome::default();
         if kept.len() > 1 {
-            println!("queue: no verdict for {}: they are halved", kept.join(" "));
-            let before = std::mem::replace(&mut self.state.halving, true);
-            let half = kept.len() / 2;
-            let first = kept[..half].to_vec();
-            let second = kept[half..].to_vec();
-            out.fold(self.process(&first));
-            out.fold(self.process(&second));
-            self.state.halving = before;
-            return out;
+            println!("queue: no verdict for {}", kept.join(" "));
+            return self.halve(kept);
         }
         let why = if self.state.halving {
             "no verdict, the change was not judged: nothing can be read about its failed checks, once, alone after halving; push it again"
@@ -2134,7 +2282,9 @@ impl LockRun for QueueRun<'_> {
     fn waiting(&mut self) -> Vec<String> {
         self.read_fresh(|run| {
             run.forget_lost_after_a_new_main();
-            run.batch.try_waiting_after(&run.state.lost)
+            let mut behind = run.state.lost.clone();
+            behind.extend(run.state.unstarted.keys().cloned());
+            run.batch.try_waiting_after(&behind)
         })
         .unwrap_or_default()
     }
@@ -2193,7 +2343,9 @@ impl LockRun for QueueRun<'_> {
             self.state.blind = true;
         }
         let tips: Vec<&str> = tips.lines().collect();
-        format!("{main} {}", tips.join(" "))
+        // An entry which waits for its try alone makes the picture another one.
+        let to_try = self.state.unstarted.values().filter(|tried| !**tried);
+        format!("{main} {} {}", tips.join(" "), to_try.count())
     }
 
     fn gave_up(&mut self, refs: &[String]) {

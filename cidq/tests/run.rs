@@ -662,6 +662,7 @@ impl Clock for FakeClock {
     fn sleep(&self, _dur: Duration) {
         // Advancing by the slept duration keeps wait_ci's timeout honest without waiting.
         *self.now.lock().unwrap() += _dur;
+        *self.epoch.lock().unwrap() += _dur.as_secs() as i64;
     }
     fn epoch_secs(&self) -> i64 {
         *self.epoch.lock().unwrap()
@@ -2707,7 +2708,7 @@ fn a_dead_batch_without_the_queues_record_keeps_its_ref() {
 }
 
 #[test]
-fn a_stop_from_outside_is_set_aside_and_leaves_no_mark() {
+fn a_stop_from_outside_keeps_the_entry_queued_and_leaves_no_mark() {
     let killed = "2026-12-24T17:00:00Z ccid: check verify failed: the command [\"x\"] failed: signal: 9 (SIGKILL)\n";
     for (run_status, job_status, log) in [
         ("failure", "failure", Some(killed)),
@@ -2735,19 +2736,20 @@ fn a_stop_from_outside_is_set_aside_and_leaves_no_mark() {
         let sink = TestSink::default();
         let clock = FakeClock::new();
         let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+        // The promised retry: stopped from outside is tried again once (two attempts
+        // in all), and then the round fails.
         assert!(
-            drain_round(&mut q, &["a".to_owned()]),
+            !drain_round(&mut q, &["a".to_owned()]),
             "{run_status}: {}",
             sink.joined()
         );
-        // The promised retry: stopped from outside is tried again once (two attempts
-        // in all), and only then set aside.
         assert_eq!(forge.with(|s| s.dispatches.len()), 2, "{run_status}");
-        assert!(f.origin_ref("refs/heads/queue/a").is_none(), "{run_status}");
-        assert!(
-            f.origin_ref("refs/heads/queue-rejected/a").is_some(),
+        assert_eq!(
+            f.origin_ref("refs/heads/queue/a"),
+            Some(tip),
             "{run_status}"
         );
+        assert!(!rejected(&f, "a"), "{run_status}");
         assert!(marks(&f).is_empty());
     }
 }
@@ -4841,7 +4843,7 @@ fn drain(q: &mut QueueRun, f: &Fixture, budget: Option<i64>) -> i32 {
 }
 
 /// Answers every batch by the entries in it, whatever its number is: `says` gets their names and gives `green`,
-/// `waiting`, `cancelled`, or the log of its one red job. It is called when the batch is made, so it may also do what
+/// `waiting` (no job starts), `running` (its job never ends), `cancelled`, or the log of its one red job. It is called when the batch is made, so it may also do what
 /// happens while the batch is checked.
 fn answer_by_entries(
     sink: &TestSink,
@@ -4863,6 +4865,7 @@ fn answer_by_entries(
         let (run, job) = match said {
             "green" => ("success", None),
             "waiting" => ("waiting", None),
+            "running" => ("running", Some("running")),
             "cancelled" => ("cancelled", Some("cancelled")),
             _ => ("failure", Some("failure")),
         };
@@ -5085,4 +5088,204 @@ fn a_red_test_which_speaks_of_connections_is_judged() {
         drain(&mut q, &f, None);
         assert!(rejected(&f, "a"), "{line}: {}", sink.joined());
     }
+}
+
+/// `a` never gets a verdict, for a reason outside it: its job never ends, does not run, or is always cancelled. The
+/// good `b` lands all the same, with a batch of both and with a batch of one, and `a` is not rejected.
+#[test]
+fn an_entry_which_is_never_judged_does_not_hold_up_the_good_one() {
+    for (never, max_batch) in ["running", FAULT_LOG, "cancelled"]
+        .into_iter()
+        .flat_map(|never| [(never, 20), (never, 1)])
+    {
+        let f = Fixture::new();
+        let a = f.add_queue("a", "a.txt", 1);
+        f.add_queue("b", "b.txt", 2);
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let mut cfg = cfg_for(&f, &f.lander("ok"));
+        cfg.attempt = 2;
+        cfg.max_batch = max_batch;
+        let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
+        answer_by_entries(&sink, &forge, move |entries| {
+            if entries.split(' ').any(|e| e == "a") {
+                never
+            } else {
+                "green"
+            }
+        });
+        drain(&mut q, &f, None);
+        let what = format!("{never} {max_batch}: {}", sink.joined());
+        assert!(landed(&f, "b"), "{what}");
+        assert_eq!(
+            f.origin_ref("refs/heads/queue/a"),
+            Some(a.clone()),
+            "{what}"
+        );
+        assert!(!rejected(&f, "a"), "{what}");
+        // Who queued it hears of it.
+        assert!(
+            sink.statuses()
+                .iter()
+                .any(|(sha, state, _)| *sha == a && state == "failure"),
+            "{what}"
+        );
+    }
+}
+
+/// Runs one drain over `plain` entries and over `labels`, entries which each change a workflow file; `says` answers.
+/// The runners' wait costs one batch each, so the batches are the waits.
+fn drain_with_workflow_changes(
+    plain: &[&str],
+    labels: &[&str],
+    run_id: &str,
+    says: impl FnMut(&str) -> &'static str + Send + 'static,
+) -> (Fixture, TestSink, i32) {
+    let f = Fixture::new();
+    for (n, name) in labels.iter().enumerate() {
+        f.add_queue(
+            name,
+            &format!(".forgejo/workflows/{name}.yml"),
+            n as u32 + 1,
+        );
+    }
+    for (n, name) in plain.iter().enumerate() {
+        f.add_queue(name, &format!("{name}.txt"), n as u32 + 30);
+    }
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &f.lander("ok"));
+    cfg.attempt = 2;
+    cfg.run_id = run_id.to_owned();
+    let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
+    answer_by_entries(&sink, &forge, says);
+    let code = drain(&mut q, &f, None);
+    drop(q);
+    (f, sink, code)
+}
+
+fn has(entries: &str, any: &[&str]) -> bool {
+    entries.split(' ').any(|e| any.contains(&e))
+}
+
+/// `a` moves the only job to a label no runner serves: the good ones land, and `a` costs one wait of its own.
+#[test]
+fn an_entry_whose_job_no_runner_takes_does_not_hold_up_the_good_ones() {
+    let (f, sink, _) = drain_with_workflow_changes(&["b", "c"], &["a"], "10", |e| {
+        if has(e, &["a"]) {
+            "waiting"
+        } else {
+            "green"
+        }
+    });
+    assert!(landed(&f, "b") && landed(&f, "c"), "{}", sink.joined());
+    assert!(queued(&f, "a") && !rejected(&f, "a"));
+    assert_eq!(batches(&sink), ["a b c", "b c", "a"]);
+    let tip = f.origin_ref("refs/heads/queue/a").unwrap();
+    let said = sink.statuses();
+    let (_, state, text) = said.iter().rfind(|(sha, _, _)| *sha == tip).unwrap();
+    assert!(
+        state == "failure" && text.contains("no job started"),
+        "{text}"
+    );
+}
+
+/// Two such entries which halving would keep apart, and a good change of a workflow between them.
+#[test]
+fn two_entries_no_runner_takes_are_each_tried_alone_once() {
+    let (f, sink, _) = drain_with_workflow_changes(&["d", "e"], &["a", "b", "c"], "9", |e| {
+        if has(e, &["a", "c"]) {
+            "waiting"
+        } else {
+            "green"
+        }
+    });
+    for name in ["b", "d", "e"] {
+        assert!(landed(&f, name), "{name}: {}", sink.joined());
+    }
+    for name in ["a", "c"] {
+        assert!(queued(&f, name), "{name}: {}", sink.joined());
+    }
+    assert_eq!(batches(&sink), ["a b c d e", "d e", "a", "b", "c"]);
+}
+
+/// No runner at all: the twenty entries cost one wait, or two where one of them may be the reason.
+#[test]
+fn dead_runners_cost_one_wait_and_not_one_for_every_half() {
+    let names: Vec<String> = (10..30).map(|n| format!("e{n}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    for (labels, waits) in [(0, 1), (1, 2)] {
+        let (labels, plain) = names.split_at(labels);
+        let (f, sink, _) = drain_with_workflow_changes(plain, labels, "9", |_| "waiting");
+        assert_eq!(batches(&sink).len(), waits, "{}", sink.joined());
+        assert!(names.iter().all(|n| queued(&f, n)), "{}", sink.joined());
+    }
+}
+
+/// All of them change a workflow file: one by one, and two in a row which do not start end it. Which one is first
+/// depends on the run, so the good one behind the two gets its turn.
+#[test]
+fn a_batch_of_workflow_changes_is_tried_one_by_one() {
+    let bad_ab = |e: &str| {
+        if has(e, &["a", "b"]) {
+            "waiting"
+        } else {
+            "green"
+        }
+    };
+    let (f, sink, _) = drain_with_workflow_changes(&[], &["a", "b", "c", "d"], "8", bad_ab);
+    assert_eq!(batches(&sink), ["a b c d", "a", "b"], "{}", sink.joined());
+    assert!(["a", "b", "c", "d"].iter().all(|n| queued(&f, n)));
+    let (f, sink, _) = drain_with_workflow_changes(&[], &["a", "b", "c", "d"], "9", bad_ab);
+    assert!(landed(&f, "c") && landed(&f, "d"), "{}", sink.joined());
+    assert_eq!(batches(&sink), ["a b c d", "b", "c", "d", "a"]);
+}
+
+/// The generator changed the workflow file, for the two entries together: nothing says for which, so each is tried alone.
+#[test]
+fn a_workflow_the_generator_changed_counts_for_every_entry() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    f.add_queue("b", "b.txt", 2);
+    let gen = f.work.parent().unwrap().join("generator");
+    write(
+        &gen,
+        "if [ \"$1\" = --list ]; then echo .forgejo/workflows/ci.yml; exit; fi\nmkdir -p .forgejo/workflows; ls *.txt >.forgejo/workflows/ci.yml\n",
+    );
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &f.lander("ok"));
+    cfg.run_id = "8".to_owned();
+    cfg.attempt = 2;
+    cfg.generated_cmd = format!("sh {}", gen.display());
+    let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
+    answer_by_entries(
+        &sink,
+        &forge,
+        |e| if e == "a b" { "waiting" } else { "green" },
+    );
+    drain(&mut q, &f, None);
+    assert!(landed(&f, "a") && landed(&f, "b"), "{}", sink.joined());
+    assert_eq!(batches(&sink), ["a b", "a", "b"]);
+}
+
+/// Eight entries whose job never ends: halving them would take fifteen waits. A budget of two waits ends it after the
+/// batch which goes over it, and nobody is rejected.
+#[test]
+fn the_budget_ends_the_halving_of_a_batch_which_never_ends() {
+    let f = Fixture::new();
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    for (n, name) in names.iter().enumerate() {
+        f.add_queue(name, &format!("{name}.txt"), n as u32 + 1);
+    }
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &f.lander("ok"));
+    cfg.hold_max = Some(2 * cfg.ci_wait as i64 - 1);
+    let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
+    answer_by_entries(&sink, &forge, |_| "running");
+    let budget = q.cfg.hold_max;
+    drain(&mut q, &f, budget);
+    assert_eq!(batches(&sink).len(), 2, "{}", sink.joined());
+    assert!(names.iter().all(|n| queued(&f, n)), "{}", sink.joined());
 }
