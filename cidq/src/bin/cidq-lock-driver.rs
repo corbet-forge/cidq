@@ -48,9 +48,13 @@ impl Run for Driver {
         "main1".to_owned()
     }
 
-    fn gave_up(&mut self, _refs: &[String]) {}
+    fn gave_up(&mut self, _refs: &[String]) -> bool {
+        true
+    }
 
-    fn handover(&mut self, _refs: &[String]) {}
+    fn handover(&mut self, _refs: &[String]) -> bool {
+        true
+    }
 
     fn active(&mut self, run_id: &str) -> bool {
         self.active.iter().any(|a| a == run_id)

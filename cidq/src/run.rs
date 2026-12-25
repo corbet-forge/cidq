@@ -1139,32 +1139,37 @@ impl<'a> QueueRun<'a> {
         self.state.lost.contains(tip) || self.state.unstarted.contains_key(tip)
     }
 
-    /// `queue_gave_up REF...`.
-    pub fn queue_gave_up(&mut self, refs: &[String]) {
+    /// The tips a final status goes on: `refs`, and every other entry which waits, also where the batch was too small
+    /// to hold it: nobody comes back to any of them by itself.
+    fn all_waiting(&mut self, refs: &[String]) -> Vec<String> {
+        let mut tips: Vec<String> = refs
+            .iter()
+            .filter_map(|e| self.batch.queue_sha(e))
+            .collect();
+        let (_, waiting) = self.git.capture(&[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/remotes/origin/queue/",
+        ]);
+        for tip in waiting.lines() {
+            if !tips.iter().any(|t| t == tip) {
+                tips.push(tip.to_owned());
+            }
+        }
+        tips
+    }
+
+    /// `queue_gave_up REF...`. `false`: a follow-up run was due and did not start.
+    pub fn queue_gave_up(&mut self, refs: &[String]) -> bool {
         // The shell's `${LAST_RED:-unknown}`: an unset or empty LAST_RED reads as `unknown`.
         let red = if self.state.last_red.is_empty() {
             "unknown".to_owned()
         } else {
             self.state.last_red.clone()
         };
-        // The tips the final status goes on: the refs of this picture, and every tip which got
-        // no verdict in this run and still waits, also where the batch was too small to hold it now.
-        let mut tips: Vec<String> = Vec::new();
-        for entry in refs {
-            tips.extend(self.batch.queue_sha(entry));
-        }
-        let (_, waiting) = self.git.capture(&[
-            "for-each-ref",
-            "--format=%(objectname)",
-            "refs/remotes/origin/queue/",
-        ]);
-        for sha in waiting.lines() {
-            if self.unjudged(sha) && !tips.iter().any(|t| t == sha) {
-                tips.push(sha.to_owned());
-            }
-        }
-        // Such an entry was never judged: it is a fault of this run, also where a
-        // later round saw nothing but the red main.
+        let tips = self.all_waiting(refs);
+        // An entry which got no verdict is a fault of this run, also where a later round saw nothing but the
+        // red main.
         let unjudged = tips.iter().any(|sha| self.unjudged(sha));
         if self.state.main_red && !self.state.fault && !unjudged {
             self.say_notice(&cidn::Notice::MainRedNoFollowUp { red: red.clone() });
@@ -1192,6 +1197,20 @@ impl<'a> QueueRun<'a> {
             ) {
                 // `dispatch_workflow` takes text inputs; the shell's payload is attempt as a string too.
                 self.say_notice(&cidn::Notice::FollowUpDispatchFailed);
+                // Nobody comes back to these entries by itself: the status is their final one.
+                let status = cidn::Status {
+                    state: cidf::StatusState::Failure,
+                    description: format!(
+                        "still queued, not landed ({red}), and no follow-up run could be started; the next push starts one"
+                    ),
+                    target_url: None,
+                };
+                for sha in &tips {
+                    if self.sink.set_status(sha, &status).is_err() {
+                        self.say_line(&format!("queue: could not set the status of {sha}"));
+                    }
+                }
+                return false;
             }
         } else {
             self.say_notice(&cidn::Notice::FailedTwice { red: red.clone() });
@@ -1206,10 +1225,11 @@ impl<'a> QueueRun<'a> {
                 );
             }
         }
+        true
     }
 
-    /// `queue_handover REF...`.
-    pub fn queue_handover(&mut self, refs: &[String]) {
+    /// `queue_handover REF...`. `false`: the fresh run did not start.
+    pub fn queue_handover(&mut self, refs: &[String]) -> bool {
         if self.dispatch(
             "queue.yml",
             "main",
@@ -1219,15 +1239,14 @@ impl<'a> QueueRun<'a> {
             self.say_notice(&cidn::Notice::FreshRunDispatched {
                 entries: refs.to_vec(),
             });
-            return;
+            return true;
         }
         self.say_notice(&cidn::Notice::FreshRunDispatchFailed);
         let run_num: u64 = self.cfg.run_id.parse().unwrap_or(0);
-        for entry in refs {
-            if let Some(sha) = self.batch.queue_sha(entry) {
-                self.say_status(&sha, &cidn::Notice::HandoverFailed { run: run_num });
-            }
+        for sha in self.all_waiting(refs) {
+            self.say_status(&sha, &cidn::Notice::HandoverFailed { run: run_num });
         }
+        false
     }
 
     /// `isolate_and_process REF...`: refs known red on their own tip go each alone after the batch.
@@ -2348,12 +2367,12 @@ impl LockRun for QueueRun<'_> {
         format!("{main} {} {}", tips.join(" "), to_try.count())
     }
 
-    fn gave_up(&mut self, refs: &[String]) {
-        self.queue_gave_up(refs);
+    fn gave_up(&mut self, refs: &[String]) -> bool {
+        self.queue_gave_up(refs)
     }
 
-    fn handover(&mut self, refs: &[String]) {
-        self.queue_handover(refs);
+    fn handover(&mut self, refs: &[String]) -> bool {
+        self.queue_handover(refs)
     }
 
     fn active(&mut self, run_id: &str) -> bool {

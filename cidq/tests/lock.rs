@@ -310,6 +310,8 @@ struct Stub {
     clock_on_call: Option<(usize, i64)>,
     /// Seconds the clock gains in the clean-up before the first round.
     clock_in_cleanup: i64,
+    /// Whether the run which is to follow starts.
+    follow_up_starts: bool,
 }
 
 impl Stub {
@@ -334,6 +336,7 @@ impl Stub {
             race_on_read: None,
             clock_on_call: None,
             clock_in_cleanup: 0,
+            follow_up_starts: true,
         }
     }
 
@@ -400,12 +403,14 @@ impl Run for Stub {
         self.sig.clone()
     }
 
-    fn gave_up(&mut self, refs: &[String]) {
+    fn gave_up(&mut self, refs: &[String]) -> bool {
         self.gave_up = Some(refs.to_vec());
+        self.follow_up_starts
     }
 
-    fn handover(&mut self, refs: &[String]) {
+    fn handover(&mut self, refs: &[String]) -> bool {
         self.handed = Some(refs.to_vec());
+        self.follow_up_starts
     }
 
     fn active(&mut self, run_id: &str) -> bool {
@@ -860,4 +865,20 @@ fn queue_now_env_overrides_the_clock() {
     assert_eq!(env_now(&get), 12345);
     static N: AtomicUsize = AtomicUsize::new(0);
     assert_eq!(N.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_follow_up_run_which_did_not_start_is_code_two() {
+    for budget in [None, Some(5)] {
+        let f = Fixture::new();
+        let mut run = Stub::new(&["97"], &["a", "b"]);
+        run.follow_up_starts = false;
+        run.process_fails = budget.is_none();
+        run.remove_per_call = Some(1);
+        run.clock_per_process = 10;
+        assert_eq!(queue_drain(&mut run, &f.gitq(), "97", budget), 2);
+        assert_eq!(run.gave_up.is_some(), budget.is_none());
+        assert_eq!(run.handed.is_some(), budget.is_some());
+        assert_eq!(f.holders(), "");
+    }
 }

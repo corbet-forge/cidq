@@ -4434,11 +4434,11 @@ impl cidq::lock::Run for After<'_, '_> {
     fn signature(&mut self) -> String {
         self.q.signature()
     }
-    fn gave_up(&mut self, refs: &[String]) {
-        self.q.gave_up(refs);
+    fn gave_up(&mut self, refs: &[String]) -> bool {
+        self.q.gave_up(refs)
     }
-    fn handover(&mut self, refs: &[String]) {
-        self.q.handover(refs);
+    fn handover(&mut self, refs: &[String]) -> bool {
+        self.q.handover(refs)
     }
     fn active(&mut self, run_id: &str) -> bool {
         self.q.active(run_id)
@@ -4625,11 +4625,11 @@ impl cidq::lock::Run for AtSignature<'_, '_> {
         }
         signature
     }
-    fn gave_up(&mut self, refs: &[String]) {
-        self.q.gave_up(refs);
+    fn gave_up(&mut self, refs: &[String]) -> bool {
+        self.q.gave_up(refs)
     }
-    fn handover(&mut self, refs: &[String]) {
-        self.q.handover(refs);
+    fn handover(&mut self, refs: &[String]) -> bool {
+        self.q.handover(refs)
     }
     fn active(&mut self, run_id: &str) -> bool {
         self.q.active(run_id)
@@ -5288,4 +5288,67 @@ fn the_budget_ends_the_halving_of_a_batch_which_never_ends() {
     drain(&mut q, &f, budget);
     assert_eq!(batches(&sink).len(), 2, "{}", sink.joined());
     assert!(names.iter().all(|n| queued(&f, n)), "{}", sink.joined());
+}
+
+/// The run which is to follow is not taken by the forge (a 5xx each time): nobody takes care of the queue, so this
+/// run ends in failure and the waiting entry is told. Once after a give-up, once at a hand-over.
+#[test]
+fn a_follow_up_run_which_does_not_start_is_no_success() {
+    for budget in [None, Some(5)] {
+        let f = Fixture::new();
+        let mut waits = f.add_queue("a", "a.txt", 1);
+        if budget.is_some() {
+            waits = f.add_queue("b", "b.txt", 2);
+        }
+        let mut script = Script::default();
+        script.dispatch_silent = "queue.yml".to_owned();
+        let sink = TestSink::default();
+        let clock: &'static FakeClock = Box::leak(Box::new(FakeClock::new()));
+        let mut cfg = cfg_for(&f, &f.lander("ok"));
+        cfg.max_batch = 1;
+        let (mut q, forge) = queue_run(&f, script, &sink, clock, cfg);
+        answer_by_entries(&sink, &forge, move |_| {
+            *clock.epoch.lock().unwrap() += 10;
+            if budget.is_some() {
+                "green"
+            } else {
+                TRANSIENT_LOG
+            }
+        });
+        assert_eq!(
+            drain(&mut q, &f, budget),
+            cidq::lock::STRANDED,
+            "{budget:?}: {}",
+            sink.joined()
+        );
+        // Its last status is not "in batch": it says what has to happen.
+        let last = sink.statuses().into_iter().rev().find(|s| s.0 == waits);
+        let said = last.is_some_and(|(_, _, text)| text.contains("the next push"));
+        assert!(said, "{budget:?}: {:?}", sink.statuses());
+    }
+}
+
+/// A run which gives up on purpose leaves no entry without a word, also not one its batches were too small to hold.
+#[test]
+fn giving_up_tells_every_entry_which_waits() {
+    let f = Fixture::new();
+    let tips: Vec<String> = (1..5)
+        .map(|n| f.add_queue(&format!("e{n}"), &format!("{n}.txt"), n))
+        .collect();
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &f.lander("ok"));
+    cfg.attempt = 2;
+    cfg.max_batch = 1;
+    let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
+    answer_by_entries(&sink, &forge, |_| "waiting");
+    assert_eq!(drain(&mut q, &f, None), 0, "{}", sink.joined());
+    let said = sink.statuses();
+    for tip in tips {
+        let (_, state, text) = said.iter().rfind(|(sha, _, _)| *sha == tip).unwrap();
+        assert!(
+            state == "failure" && text.contains("no job started"),
+            "{text}"
+        );
+    }
 }

@@ -14,7 +14,8 @@
 //!
 //! Codes of [`queue_drain`]: [`BUSY`] (1) when another run which is seen working holds the lock at the first try
 //! (`cidq run` ends in success on it); [`STRANDED`] (2) when nothing says that anybody takes care of the queue: the
-//! queue cannot be read, a holder's state cannot be read, or the forge does not take the lock; 0 otherwise —
+//! queue cannot be read, a holder's state cannot be read, the forge does not take the lock, or a follow-up run which
+//! was due did not start; 0 otherwise —
 //! including when another working run took over after a release, on `the queue is empty`, on a give-up and on a
 //! hand-over.
 use crate::gitproc::Git;
@@ -33,11 +34,11 @@ pub trait Run {
     /// so that a ref pushed again is never taken for the one which failed.
     fn signature(&mut self) -> String;
     /// The same refs failed again on the same picture: the holder stops. In the shell this starts one follow-up
-    /// run and then stops with a status.
-    fn gave_up(&mut self, refs: &[String]);
+    /// run and then stops with a status. `false`: a follow-up run was due and did not start.
+    fn gave_up(&mut self, refs: &[String]) -> bool;
     /// The holder ends with refs still waiting (the 50-round cap or the hold budget): it hands them to a fresh
-    /// run (in the shell: one dispatched queue run, an event, not a timer).
-    fn handover(&mut self, refs: &[String]);
+    /// run (in the shell: one dispatched queue run, an event, not a timer). `false`: that run did not start.
+    fn handover(&mut self, refs: &[String]) -> bool;
     /// Whether no status that proves the end of the Actions run of this id was read.
     /// `true` unless `success`, `failure`, `cancelled` or `skipped` was read: an unreadable
     /// or malformed answer, a gone run and every other status count as active — never take
@@ -522,6 +523,15 @@ fn stranded<R: Run>(run: &mut R) -> i32 {
     STRANDED
 }
 
+/// The code of a drain which ends with refs waiting: whether the run that was to follow did start.
+fn followed(started: bool) -> i32 {
+    if started {
+        0
+    } else {
+        STRANDED
+    }
+}
+
 /// What the drain does after it released the lock and looked again.
 enum Look {
     /// The lock is taken again: the picture changed while it was still held.
@@ -615,8 +625,7 @@ pub fn queue_drain<R: Run>(run: &mut R, git: &Gitq, run_id: &str, hold_max: Opti
             match release_and_look(run, git, run_id, &|run, refs| picture(run, refs) == sig) {
                 Look::Again => continue,
                 Look::Same(refs) => {
-                    run.gave_up(&refs);
-                    return 0;
+                    return followed(run.gave_up(&refs));
                 }
                 Look::Done(code) => return code,
             }
@@ -625,8 +634,7 @@ pub fn queue_drain<R: Run>(run: &mut R, git: &Gitq, run_id: &str, hold_max: Opti
         if rounds > 50 {
             lock_release(git, run_id);
             run.say("50 rounds in one run: handing the waiting refs to a fresh run");
-            run.handover(&refs);
-            return 0;
+            return followed(run.handover(&refs));
         }
         if let Some(budget) = hold_max.filter(|b| *b > 0 && rounds > 1) {
             let held = run.now() - start;
@@ -636,8 +644,7 @@ pub fn queue_drain<R: Run>(run: &mut R, git: &Gitq, run_id: &str, hold_max: Opti
                     "this run has held the queue for {held} s (budget {budget} s): handing {} waiting ref(s) to a fresh run",
                     refs.len()
                 ));
-                run.handover(&refs);
-                return 0;
+                return followed(run.handover(&refs));
             }
         }
         let ok = run.process(&refs);
@@ -702,8 +709,12 @@ mod tests {
         fn signature(&mut self) -> String {
             String::new()
         }
-        fn gave_up(&mut self, _refs: &[String]) {}
-        fn handover(&mut self, _refs: &[String]) {}
+        fn gave_up(&mut self, _refs: &[String]) -> bool {
+            true
+        }
+        fn handover(&mut self, _refs: &[String]) -> bool {
+            true
+        }
         fn active(&mut self, run_id: &str) -> bool {
             self.active.iter().any(|a| a == run_id)
         }
