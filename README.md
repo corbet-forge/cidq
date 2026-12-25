@@ -193,6 +193,17 @@ What was red is marked as `refs/tried/<tree>`, which points at the red batch. On
 
 **An entry which waits for main's checks.** Where main was pushed from outside the queue with a workflow's own token, the forge starts no run on it. An entry which is red alone then stays queued, and the run says `whether main itself is red (...) cannot be read or is still being checked`; it ends when somebody starts the gating workflow on main by hand, or when main moves: the next queue run then judges it.
 
+**After an outage of the forge.** A queue run which cannot read the forge, also after its tries, ends red with exit `2`. Its entries stay queued and get no status, because that could not be written either, and nothing starts by itself when the forge is back: there is no periodic run. Any push to `queue/**` starts one, and it takes up all that waits. Without a push, start `queue.yml` on main by hand: in the web interface under Actions, `queue.yml`, "Run workflow", or with a token which may write to Actions:
+
+```sh
+curl -fsS -X POST -H "Authorization: token $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"ref":"main"}' "$QUEUE_FORGE/api/v1/repos/$QUEUE_REPO/actions/workflows/queue.yml/dispatches"
+```
+
+For that `queue.yml` has to declare `workflow_dispatch` beside its `push` on `queue/**`. The queue starts its own follow-up runs in the same way, with an input `attempt`, which `queue.yml` declares and hands on as `QUEUE_ATTEMPT` (`${{ inputs.attempt || '1' }}`): without it every follow-up run takes itself for a first one and starts another. An extra run does no harm: it finds the lock of a working one, or an empty queue, and ends.
+
+The checkout `queue.yml` makes holds the whole history of main as `origin/main` before `cidq run` starts (`git fetch origin '+refs/heads/*:refs/remotes/origin/*'`): the time limit in `queue.yml` is read from there to judge whether a lock is still held. Without it a push during a working run ends red with exit `2` and starts one more run.
+
 `cidq run` works in the checkout it is started in. That checkout is the workflow's, not its own: a tool an earlier step put there may be untracked, so it removes only the untracked files its own generator run left, and none that lay there when it began. A run which is killed while the generator works can leave such files: a workflow which uses a checkout again gives the queue a clean one (`git clean -ffd`; a checkout step does it by default). The checkout of `cidq qbatch` is its own, and is cleaned before every entry.
 
 The required variables are `QUEUE_FORGE`, `QUEUE_REPO`, `QUEUE_TOKEN` and `QUEUE_LAND_CMD`. The lander is invoked as `sh -c '<cmd> "$1"' -- <sha>`, so an arbitrary command
