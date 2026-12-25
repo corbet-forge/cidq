@@ -966,8 +966,12 @@ fn case_6_red_transient_unreadable_real_and_curl18_logs() {
     forge.with(|s| {
         s.runs.clear();
     });
+    // A FRESH empty listing — never the earlier answer held in `runs`: clearing the
+    // script's table must not decide over data read before.
+    let empty_runs = cidq::ci::runs_on(&*api, &repo(), SHA).unwrap();
+    assert!(empty_runs.is_empty());
     assert_eq!(
-        red_transient(&runs, &jobs_of, &log_of, "", &["ci.yml".to_owned()]),
+        red_transient(&empty_runs, &jobs_of, &log_of, "", &["ci.yml".to_owned()]),
         RedLogs::Unreadable
     );
     forge.with(|s| {
