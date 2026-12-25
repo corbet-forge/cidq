@@ -990,12 +990,19 @@ impl<'a> QueueRun<'a> {
         ) {
             Some(ci::Unjudged::TimeLimit { minutes }) => return self.time_limited(&kept, minutes),
             Some(ci::Unjudged::Stopped) => {
-                // Stopped from outside judges nothing: set the entry aside (halving a batch
-                // first) so a runner which keeps being killed never holds up the line.
+                // Stopped from outside judges nothing, and gets the one retry the tree
+                // repeat already promises: run it once more, marked the same way, so a
+                // restart does not try three times. Only the second stop sets it aside
+                // (halving a batch first), so a runner which keeps being killed never
+                // holds up the line.
                 println!(
                     "queue: the checks of {} were stopped from outside, which is no verdict",
                     kept.join(" ")
                 );
+                if !self.state.halving && !self.retried_before(&tree) {
+                    self.mark_retried(&tree, &sha);
+                    return self.process(&kept);
+                }
                 return self.no_verdict(&kept);
             }
             None => {}
@@ -1058,7 +1065,8 @@ impl<'a> QueueRun<'a> {
 
     /// Nothing can be read about the failed checks of these entries, also at the second try. Several are halved;
     /// one alone is set aside as without a verdict, which is no judgement on it, and the line goes on: what has no
-    /// verdict never holds up what is behind it.
+    /// verdict never holds up what is behind it. The status text says how often it was tried: a batch which was
+    /// halved and then found unreadable alone was tried fewer times than one stopped twice.
     fn no_verdict(&mut self, kept: &[String]) -> bool {
         if kept.len() > 1 {
             println!("queue: no verdict for {}: they are halved", kept.join(" "));
@@ -1069,11 +1077,16 @@ impl<'a> QueueRun<'a> {
             self.state.halving = before;
             return a && b;
         }
+        let why = if self.state.halving {
+            "no verdict, the change was not judged: nothing can be read about its failed checks, once, alone after halving; push it again"
+        } else {
+            "no verdict, the change was not judged: nothing can be read about its failed checks, twice, alone; push it again"
+        };
         if !self.batch.set_aside(
             &kept[0],
             crate::batch::REASON_NO_VERDICT,
             cidf::StatusState::Error,
-            "no verdict, the change was not judged: nothing can be read about its failed checks, twice, alone; push it again",
+            why,
         ) {
             self.state.fault = true;
             return false;

@@ -2271,12 +2271,20 @@ fn a_stop_from_outside_is_set_aside_and_leaves_no_mark() {
         let tip = f.add_queue("a", "a.txt", 1);
         let lander = f.lander("ok");
         let mut script = Script::default();
-        script.runs = vec![run_json(7, "ci.yml", run_status, &bref(1), &tip)];
+        // Both attempts are stopped the same way: the first attempt's run, then the retry's.
+        script.runs = vec![
+            run_json(7, "ci.yml", run_status, &bref(1), &tip),
+            run_json(8, "ci.yml", run_status, &bref(2), &tip),
+        ];
         script
             .jobs
             .insert(7, vec![job_json(71, 7, "verify", job_status)]);
+        script
+            .jobs
+            .insert(8, vec![job_json(81, 8, "verify", job_status)]);
         if let Some(log) = log {
             script.logs.insert(71, log.to_owned());
+            script.logs.insert(81, log.to_owned());
         }
         let sink = TestSink::default();
         let clock = FakeClock::new();
@@ -2286,7 +2294,9 @@ fn a_stop_from_outside_is_set_aside_and_leaves_no_mark() {
             "{run_status}: {}",
             sink.joined()
         );
-        assert_eq!(forge.with(|s| s.dispatches.len()), 1);
+        // The promised retry: stopped from outside is tried again once (two attempts
+        // in all), and only then set aside.
+        assert_eq!(forge.with(|s| s.dispatches.len()), 2, "{run_status}");
         assert!(f.origin_ref("refs/heads/queue/a").is_none(), "{run_status}");
         assert!(
             f.origin_ref("refs/heads/queue-rejected/a").is_some(),
