@@ -279,6 +279,14 @@ impl RoundOutcome {
     }
 }
 
+/// An entry whose checks were red alone, at the tip they ran on.
+#[derive(Debug)]
+pub struct Red {
+    entry: String,
+    tip: String,
+    workflows: String,
+}
+
 /// The state the shell kept in globals, one field per global.
 #[derive(Debug, Default)]
 pub struct RunState {
@@ -288,17 +296,21 @@ pub struct RunState {
     pub timed_out: std::collections::HashMap<String, usize>,
     /// A batch without a verdict is being halved.
     pub halving: bool,
-    /// This round left entries queued for a red batch on a red main: nothing to run again by itself.
+    /// Main is red in this round: nobody is rejected, and there is nothing to run again by itself.
     pub main_red: bool,
+    /// How many batches may still be made on the red main, while it is tried; what was tried on it in this round.
+    pub red_main_tries: Option<u32>,
+    pub tried: Vec<String>,
+    /// The entries which were red alone in this round, rejected at its end.
+    pub reds: Vec<Red>,
+    /// The checks of a batch of this round were green.
+    pub checks_work: bool,
     /// The last read of the queue failed, also at the last try.
     pub blind: bool,
     /// The tips which got no verdict in this drain for a reason outside them, and none since: the other
     /// entries go first. Emptied when main moves.
     pub lost: std::collections::HashSet<String>,
-    /// The tips which were red alone while main was red too: judged, but not rejected. The other entries go
-    /// first, one of them may repair main. Emptied when main moves.
-    pub on_red_main: std::collections::HashSet<String>,
-    /// The main tip `lost` and `on_red_main` belong to.
+    /// The main tip `lost` belongs to.
     pub lost_main: String,
     /// The tips which change a workflow file and were in a batch no job of which started, each with whether it was
     /// tried alone since. They go behind the others and into no batch with them.
@@ -704,17 +716,19 @@ impl<'a> QueueRun<'a> {
     /// which main's push starts is not there yet, so nothing says whose fault a red batch on `base` is.
     fn main_is_red(&self, base: &str) -> Option<bool> {
         let list = self.cfg.ci_list();
-        let runs = ci::runs_of_api(&*self.api, &self.repo, base, "main", &list)?;
-        if ci::verdict(&runs, &list) == CiVerdict::Failure {
+        let all = ci::runs_on(&*self.api, &self.repo, base)?;
+        let runs: Vec<cidf::Run> = ci::runs_of(&all, "main", &list)
+            .into_iter()
+            .cloned()
+            .collect();
+        // Or the queue found main red itself, see [`Self::check_main_again`].
+        if ci::verdict(&runs, &list) == CiVerdict::Failure || ci::batch_red(&all, &list) {
             return Some(true);
         }
         // A push made with a workflow's own token starts nothing, whatever a file declares: what the queue landed
         // itself was checked before, as this tree.
         let landed_green = || {
-            let (_, tree) = self
-                .git
-                .capture(&["rev-parse", &format!("{base}^{{tree}}")]);
-            self.verdict_ref(tree.trim())
+            self.verdict_ref(&self.tree_of(base))
                 .is_some_and(|sha| self.verdict_of(&sha, "") == CiVerdict::Success)
         };
         let ended = |workflow: &String| {
@@ -1194,16 +1208,17 @@ impl<'a> QueueRun<'a> {
         let unjudged = tips.iter().any(|sha| self.unjudged(sha));
         if self.state.main_red && !self.state.fault && !unjudged {
             self.say_notice(&cidn::Notice::MainRedNoFollowUp { red: red.clone() });
-            let run_num: u64 = self.cfg.run_id.parse().unwrap_or(0);
-            for sha in &tips {
-                self.say_status(
-                    sha,
-                    &cidn::Notice::GaveUpMainRed {
-                        red: red.clone(),
-                        run: run_num,
-                    },
-                );
-            }
+            let tried = match self.state.tried.join(", then ") {
+                none if none.is_empty() => "nothing which was not red on it before".to_owned(),
+                some => some.chars().take(cidn::GAVE_UP_RED_CHARS).collect(),
+            };
+            self.set_statuses(
+                &tips,
+                &format!(
+                    "main is red; tried on it: {tried}. Not rejected, still queued; the next push tries again (run {})",
+                    self.cfg.run_id
+                ),
+            );
         } else if self.cfg.attempt < 2 {
             let next = self.cfg.attempt + 1;
             self.say_notice(&cidn::Notice::FollowUpRun {
@@ -1219,18 +1234,12 @@ impl<'a> QueueRun<'a> {
                 // `dispatch_workflow` takes text inputs; the shell's payload is attempt as a string too.
                 self.say_notice(&cidn::Notice::FollowUpDispatchFailed);
                 // Nobody comes back to these entries by itself: the status is their final one.
-                let status = cidn::Status {
-                    state: cidf::StatusState::Failure,
-                    description: format!(
+                self.set_statuses(
+                    &tips,
+                    &format!(
                         "still queued, not landed ({red}), and no follow-up run could be started; the next push starts one"
                     ),
-                    target_url: None,
-                };
-                for sha in &tips {
-                    if self.sink.set_status(sha, &status).is_err() {
-                        self.say_line(&format!("queue: could not set the status of {sha}"));
-                    }
-                }
+                );
                 return false;
             }
         } else {
@@ -1247,6 +1256,20 @@ impl<'a> QueueRun<'a> {
             }
         }
         true
+    }
+
+    /// A final status in the queue's own words.
+    fn set_statuses(&self, tips: &[String], description: &str) {
+        let status = cidn::Status {
+            state: cidf::StatusState::Failure,
+            description: description.to_owned(),
+            target_url: None,
+        };
+        for sha in tips {
+            if self.sink.set_status(sha, &status).is_err() {
+                self.say_line(&format!("queue: could not set the status of {sha}"));
+            }
+        }
     }
 
     /// `queue_handover REF...`. `false`: the fresh run did not start.
@@ -1409,7 +1432,9 @@ impl<'a> QueueRun<'a> {
 
     /// One batch, when the run may still make one ([`Self::no_more`]). What is not tried stays queued.
     fn process_batch(&mut self, refs: &[String]) -> RoundOutcome {
-        if refs.is_empty() {
+        // On a red main only the batches of `on_a_red_main` are made.
+        let enough = self.state.main_red && self.state.red_main_tries.unwrap_or(0) == 0;
+        if refs.is_empty() || enough {
             return RoundOutcome::default();
         }
         let Some(why) = self.no_more(refs) else {
@@ -1519,7 +1544,7 @@ impl<'a> QueueRun<'a> {
     /// The round's success, computed in one place from its outcome: the
     /// drain reads this and nothing else.
     pub fn process_outcome(&mut self, refs_in: &[String]) -> bool {
-        self.process(refs_in).ok()
+        self.round(refs_in).ok()
     }
 
     /// `later` takes the entries which are left out of the batch for another entry in it.
@@ -1595,6 +1620,19 @@ impl<'a> QueueRun<'a> {
             out.kept.extend(kept.iter().cloned());
             return out;
         }
+        let tree = self.tree_of(&sha);
+        let vref = self.verdict_ref(&tree);
+        if let Some(left) = self.state.red_main_tries {
+            // What was red on this very main is red on it still.
+            if vref.as_ref().is_some_and(|v| self.batch_red(v)) {
+                return out;
+            }
+            self.state.red_main_tries = Some(left - 1);
+            self.state.tried.push(match kept.as_slice() {
+                [entry] => format!("{entry} alone"),
+                _ => format!("{} together", kept.len()),
+            });
+        }
         self.state.seq += 1;
         let batch_ref = format!("queue-batch/{}-{}", self.cfg.run_id, self.state.seq);
         self.say_notice(&cidn::Notice::BatchMade {
@@ -1612,39 +1650,11 @@ impl<'a> QueueRun<'a> {
                 );
             }
         }
-        // The batch's own ownership record, written BEFORE the head is
-        // pushed and before anything is dispatched: a small commit whose
-        // message is the merged batch commit and, on a second line, the
-        // entries with their built tips. A later run proves a batch is
-        // ours (for cancelling and deleting it) only from this ref; a
-        // batch built before it existed carries none. When the push
-        // fails the batch is not started: a fault in the outcome.
-        let record_commit = self.record_commit(&base, &batch_ref, &sha, &kept, &built);
-        let record_ok = record_commit.as_ref().is_some_and(|rc| {
-            let spec = format!("{rc}:{BATCHES_REFS}/{batch_ref}");
-            self.gitq_run(&["push", "-q", "origin", &spec]) == 0
-        });
-        if !record_ok {
-            println!(
-                "queue: the record of {batch_ref} could not be written, so the batch is not started; its entries stay queued"
-            );
+        let Some(record_commit) = self.publish(&base, &batch_ref, &sha, &kept, &built) else {
             self.state.fault = true;
             out.fault = true;
             return out;
-        }
-        let (_, tree_out) = self.git.capture(&["rev-parse", &format!("{sha}^{{tree}}")]);
-        let tree = tree_out.trim().to_owned();
-        let vref = self.verdict_ref(&tree);
-        let push_spec = format!("{sha}:refs/heads/{batch_ref}");
-        if self.gitq_run(&["push", "-q", "origin", &push_spec]) != 0 {
-            println!(
-                "queue: the head of {batch_ref} could not be pushed, so the batch is not started; its record stays for the next pass"
-            );
-            self.state.fault = true;
-            out.fault = true;
-            return out;
-        }
-
+        };
         let mut outcome = WaitOutcome::Red;
         let mut runner_fault = false;
         let mut unstarted = false;
@@ -1658,83 +1668,13 @@ impl<'a> QueueRun<'a> {
             }
         }
         if outcome != WaitOutcome::Green {
-            // Dispatch the gating workflows on the batch ref; a refusal deletes the batch ref and fails.
-            for w in self.cfg.ci_list() {
-                let ok = self.dispatch(&w, &batch_ref, Vec::new(), Some(&sha));
-                if !ok {
-                    self.say_notice(&cidn::Notice::DispatchFailed {
-                        workflow: w.clone(),
-                        batch_ref: batch_ref.clone(),
-                    });
-                    self.delete_own_batch(
-                        &batch_ref,
-                        record_commit.as_deref().unwrap_or_default(),
-                        &sha,
-                    );
-                    self.state.fault = true;
-                    out.fault = true;
-                    return out;
-                }
+            if !self.start_checks(&batch_ref, &sha, &record_commit) {
+                self.state.fault = true;
+                out.fault = true;
+                return out;
             }
-            let mut ci_cfg = self.cfg.ci_config();
-            ci_cfg.wait_all = kept.len() == 1;
-            ci_cfg.deadline = Some(self.deadline());
-            ci_cfg.snapshot = Some({
-                // A fresh reading through the one reader: the closure
-                // owns its clone, so it can be called whenever the wait
-                // cancels. It carries the record commit and sha this
-                // run published, for the one guard.
-                let reader = self.reader.clone();
-                let batch_ref = batch_ref.clone();
-                let published = record_commit.as_deref().unwrap_or_default().to_owned();
-                let sha2 = sha.clone();
-                let guard = (published.clone(), sha2.clone());
-                (
-                    Arc::new(move || {
-                        reader.read_guarded(&batch_ref, None, Some((&guard.0, &guard.1)))
-                    }),
-                    published,
-                    sha2,
-                )
-            });
-            let sink: &dyn cidn::Sink = self.sink;
-            let mut say = |n: cidn::Notice| {
-                let _ = cidn::announce(sink, &n, None);
-            };
-            let mut say_line_wait = |line: &str| sink.say(line);
-            outcome = ci::wait_ci(
-                &*self.api,
-                &self.repo,
-                &sha,
-                &batch_ref,
-                &ci_cfg,
-                self.clock,
-                &mut say,
-                &mut say_line_wait,
-            );
-            self.state.ci_rc = outcome.code();
-            if outcome == WaitOutcome::Red {
-                match ci::settle_faults(
-                    &*self.api,
-                    &*self.http,
-                    &self.repo,
-                    &sha,
-                    &batch_ref,
-                    &ci_cfg,
-                    self.clock,
-                    &mut say,
-                    &mut say_line_wait,
-                ) {
-                    SettleOutcome::RunnerFault { last_red } => {
-                        runner_fault = true;
-                        self.state.last_red = last_red;
-                    }
-                    SettleOutcome::Verdict { rc } => {
-                        outcome = rc;
-                        self.state.ci_rc = rc.code();
-                    }
-                }
-            }
+            (outcome, runner_fault) =
+                self.wait_for_checks(&batch_ref, &sha, &record_commit, kept.len() == 1);
             if outcome != WaitOutcome::Green && !runner_fault {
                 self.state.last_red = ci::reasons_api(
                     &*self.api,
@@ -1755,7 +1695,7 @@ impl<'a> QueueRun<'a> {
             // else does it. Never earlier: `settle_faults` reads a cancelled run without a failed job as a
             // verdict, and the text would name the jobs the queue cancelled itself.
             if outcome == WaitOutcome::Red && !runner_fault {
-                let published = record_commit.as_deref().unwrap_or_default();
+                let published = &record_commit;
                 let snap = self.snapshot_guarded(&batch_ref, published, &sha);
                 ci::cancel_published(
                     &*self.api,
@@ -1770,8 +1710,8 @@ impl<'a> QueueRun<'a> {
                 );
             }
             if outcome == WaitOutcome::Green {
-                let spec = format!("{sha}:refs/verdicts/{tree}");
-                let _ = self.gitq_quiet(&["push", "-q", "origin", &spec]);
+                self.state.checks_work = true;
+                self.set_verdict_ref(&tree, &sha);
             }
         }
 
@@ -1792,11 +1732,7 @@ impl<'a> QueueRun<'a> {
         if outcome == WaitOutcome::Green {
             self.clear_time_marks(&kept);
             let lrc = land(&self.cfg.land_cmd, &sha, &batch_ref);
-            self.delete_own_batch(
-                &batch_ref,
-                record_commit.as_deref().unwrap_or_default(),
-                &sha,
-            );
+            self.delete_own_batch(&batch_ref, &record_commit, &sha);
             if lrc == 0 {
                 self.say_notice(&cidn::Notice::BatchLanded {
                     sha: sha.clone(),
@@ -1823,11 +1759,7 @@ impl<'a> QueueRun<'a> {
 
         // A shadow check reads the branch it was just started on: the next queue run cleans up behind it.
         if !shadowed {
-            self.delete_own_batch(
-                &batch_ref,
-                record_commit.as_deref().unwrap_or_default(),
-                &sha,
-            );
+            self.delete_own_batch(&batch_ref, &record_commit, &sha);
         }
         if runner_fault {
             // Also after its re-run, or the forge refuses the re-run.
@@ -1937,45 +1869,37 @@ impl<'a> QueueRun<'a> {
             out.fold(self.again_on_the_new_main(&kept));
             return out;
         }
-        // Only for an entry alone is it asked whether main itself is red: a batch is halved also then, so that the
-        // entry which repairs main lands beside one that cannot.
-        if kept.len() == 1 {
-            let short: String = base.chars().take(7).collect();
-            match self.main_is_red(&base) {
-                Some(false) => {}
-                Some(true) => {
-                    self.say_notice(&cidn::Notice::MainRed {
-                        short,
-                        entries: kept.clone(),
-                    });
-                    self.state.main_red = true;
-                    self.state
-                        .on_red_main
-                        .extend(built.iter().flatten().cloned());
-                    out.fault = true;
-                    return out;
-                }
-                None => {
-                    self.say_line(&format!(
-                        "queue: whether main itself is red ({short}) cannot be read or is still being checked: {} stays queued",
-                        kept.join(" ")
-                    ));
-                    self.state.fault = true;
-                    out.fault = true;
-                    return out;
-                }
-            }
-            let workflows = self.state.last_red.clone();
-            if !self
-                .batch
-                .reject(&kept[0], &cidn::Reason::Red { workflows })
-            {
-                self.state.fault = true;
+        self.set_verdict_ref(&tree, &sha);
+        let short: String = base.chars().take(7).collect();
+        let alone = kept.len() == 1;
+        match self.main_is_red(&base) {
+            Some(true) => {
+                self.say_notice(&cidn::Notice::MainRed {
+                    short,
+                    entries: kept.clone(),
+                });
+                self.state.main_red = true;
                 out.fault = true;
-                out.refusals.push(kept[0].clone());
                 return out;
             }
-            out.aside.push(kept[0].clone());
+            None if alone => {
+                self.say_line(&format!(
+                    "queue: whether main itself is red ({short}) cannot be read or is still being checked: {} stays queued",
+                    kept.join(" ")
+                ));
+                self.state.fault = true;
+                out.fault = true;
+                return out;
+            }
+            _ => {}
+        }
+        if alone {
+            // An entry whose tip is not known is gone.
+            self.state.reds.extend(built[0].clone().map(|tip| Red {
+                entry: kept[0].clone(),
+                tip,
+                workflows: self.state.last_red.clone(),
+            }));
             return out;
         }
         self.say_notice(&cidn::Notice::Bisecting { count: kept.len() });
@@ -1985,6 +1909,300 @@ impl<'a> QueueRun<'a> {
         out.fold(self.process(&first));
         out.fold(self.process(&second));
         out
+    }
+
+    /// Write the record of a batch and push its head. The record is the
+    /// batch's own proof of ownership, written BEFORE the head is
+    /// pushed and before anything is dispatched: a small commit whose
+    /// message is the merged batch commit and, on a second line, the
+    /// entries with their built tips. A later run proves a batch is
+    /// ours (for cancelling and deleting it) only from this ref; a
+    /// batch built before it existed carries none. When a push
+    /// fails the batch is not started: `None`.
+    fn publish(
+        &self,
+        base: &str,
+        batch_ref: &str,
+        sha: &str,
+        kept: &[String],
+        built: &[Option<String>],
+    ) -> Option<String> {
+        let record = self
+            .record_commit(base, batch_ref, sha, kept, built)
+            .filter(|rc| {
+                let spec = format!("{rc}:{BATCHES_REFS}/{batch_ref}");
+                self.gitq_run(&["push", "-q", "origin", &spec]) == 0
+            });
+        if record.is_none() {
+            println!(
+                "queue: the record of {batch_ref} could not be written, so the batch is not started; its entries stay queued"
+            );
+            return None;
+        }
+        let push_spec = format!("{sha}:refs/heads/{batch_ref}");
+        if self.gitq_run(&["push", "-q", "origin", &push_spec]) != 0 {
+            println!(
+                "queue: the head of {batch_ref} could not be pushed, so the batch is not started; its record stays for the next pass"
+            );
+            return None;
+        }
+        record
+    }
+
+    /// Dispatch the gating workflows on the batch ref. `false`: the forge refused one, and the batch is deleted.
+    fn start_checks(&self, batch_ref: &str, sha: &str, record: &str) -> bool {
+        for w in self.cfg.ci_list() {
+            if !self.dispatch(&w, batch_ref, Vec::new(), Some(sha)) {
+                self.say_notice(&cidn::Notice::DispatchFailed {
+                    workflow: w.clone(),
+                    batch_ref: batch_ref.to_owned(),
+                });
+                self.delete_own_batch(batch_ref, record, sha);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Wait for the checks of a batch. The second answer: a job did not run, also at its second try.
+    fn wait_for_checks(
+        &mut self,
+        batch_ref: &str,
+        sha: &str,
+        record: &str,
+        alone: bool,
+    ) -> (WaitOutcome, bool) {
+        let mut ci_cfg = self.cfg.ci_config();
+        ci_cfg.wait_all = alone;
+        ci_cfg.deadline = Some(self.deadline());
+        ci_cfg.snapshot = Some({
+            // A fresh reading through the one reader: the closure
+            // owns its clone, so it can be called whenever the wait
+            // cancels. It carries the record commit and sha this
+            // run published, for the one guard.
+            let reader = self.reader.clone();
+            let (batch_ref, guard) = (batch_ref.to_owned(), (record.to_owned(), sha.to_owned()));
+            (
+                Arc::new(move || reader.read_guarded(&batch_ref, None, Some((&guard.0, &guard.1)))),
+                record.to_owned(),
+                sha.to_owned(),
+            )
+        });
+        let sink: &dyn cidn::Sink = self.sink;
+        let mut say = |n: cidn::Notice| {
+            let _ = cidn::announce(sink, &n, None);
+        };
+        let mut say_line = |line: &str| sink.say(line);
+        let mut outcome = ci::wait_ci(
+            &*self.api,
+            &self.repo,
+            sha,
+            batch_ref,
+            &ci_cfg,
+            self.clock,
+            &mut say,
+            &mut say_line,
+        );
+        self.state.ci_rc = outcome.code();
+        if outcome == WaitOutcome::Red {
+            match ci::settle_faults(
+                &*self.api,
+                &*self.http,
+                &self.repo,
+                sha,
+                batch_ref,
+                &ci_cfg,
+                self.clock,
+                &mut say,
+                &mut say_line,
+            ) {
+                SettleOutcome::RunnerFault { last_red } => {
+                    self.state.last_red = last_red;
+                    return (outcome, true);
+                }
+                SettleOutcome::Verdict { rc } => {
+                    outcome = rc;
+                    self.state.ci_rc = rc.code();
+                }
+            }
+        }
+        (outcome, false)
+    }
+
+    /// One round. On a red main nothing is searched and nobody is rejected ([`Self::on_a_red_main`]). Else the refs are
+    /// landed or searched for the bad ones, and those are rejected at the end, when it is known what else the round saw.
+    pub fn round(&mut self, refs: &[String]) -> RoundOutcome {
+        let mut out = RoundOutcome::default();
+        let mut red = self.main_red_now();
+        if !red {
+            out = self.isolate_and_process(refs);
+            out.fold(self.reject_reds());
+            red = self.state.main_red && self.main_red_now();
+        }
+        if red {
+            out.fold(self.on_a_red_main(refs));
+        }
+        out
+    }
+
+    fn main_red_now(&mut self) -> bool {
+        self.main_tip()
+            .is_some_and(|main| self.main_is_red(&main) == Some(true))
+    }
+
+    /// Main is red. An entry may repair it, alone or together with others, so at most two batches are made: the newest
+    /// entry which was not tried alone on this commit of main, then all of them together, unless just these were red on it
+    /// before. Nothing is rejected, and the next push begins again.
+    fn on_a_red_main(&mut self, refs: &[String]) -> RoundOutcome {
+        let mut out = RoundOutcome::default();
+        self.state.main_red = true;
+        self.state.tried.clear();
+        self.state.red_main_tries = Some(2);
+        let (_, newest_first) = self.git.capture(&[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname:strip=4)",
+            "refs/remotes/origin/queue/",
+        ]);
+        for entry in newest_first.lines() {
+            out.fold(self.process_batch(&[entry.to_owned()]));
+            if out.fault || !out.kept.is_empty() || !self.state.tried.is_empty() {
+                break;
+            }
+        }
+        if out.kept.is_empty() && refs.len() > 1 {
+            out.fold(self.process_batch(refs));
+        }
+        self.state.red_main_tries = None;
+        out.fault |= out.kept.is_empty();
+        out
+    }
+
+    /// Reject the entries which were red alone in this round. Where several were and no batch was green, the reason may
+    /// lie outside them all and main be red by now too: it is checked once more before anybody is rejected.
+    fn reject_reds(&mut self) -> RoundOutcome {
+        let mut out = RoundOutcome::default();
+        let reds = std::mem::take(&mut self.state.reds);
+        if reds.is_empty() || self.state.main_red {
+            return out;
+        }
+        let mut main_was = String::new();
+        if !self.state.checks_work {
+            if reds.len() > 1 {
+                match self.check_main_again() {
+                    Some(false) => {}
+                    red => {
+                        self.state.main_red = red.is_some();
+                        self.state.fault |= red.is_none();
+                        out.fault = true;
+                        return out;
+                    }
+                }
+            } else if let Some(when) = self.main_last_green() {
+                main_was = format!("main was last found green at {when}; ");
+            }
+        }
+        if !self.refresh() {
+            self.state.fault = true;
+            out.fault = true;
+            return out;
+        }
+        for red in reds {
+            // Pushed again or landed since: what the checks said is about another tip.
+            if self.batch.queue_sha(&red.entry).as_ref() != Some(&red.tip)
+                || self.batch.main_holds_ref(&red.entry)
+            {
+                continue;
+            }
+            let workflows = format!("{main_was}{}", red.workflows);
+            if self
+                .batch
+                .reject(&red.entry, &cidn::Reason::Red { workflows })
+            {
+                out.aside.push(red.entry);
+            } else {
+                self.state.fault = true;
+                out.fault = true;
+                out.refusals.push(red.entry);
+            }
+        }
+        out
+    }
+
+    /// Check the commit main is at once more, on a batch branch of its own. `None`: no verdict.
+    fn check_main_again(&mut self) -> Option<bool> {
+        let main = self.main_tip()?;
+        if let Some(why) = self.no_more(&[]) {
+            self.say_line(&format!(
+                "queue: every entry was red alone, and main is not checked again in this run: {why}; nobody is rejected"
+            ));
+            return None;
+        }
+        self.say_line("queue: every entry was red alone: main itself is checked once more before anybody is rejected");
+        self.state.seq += 1;
+        let batch_ref = format!("queue-batch/{}-{}", self.cfg.run_id, self.state.seq);
+        self.say_notice(&cidn::Notice::BatchMade {
+            batch_ref: batch_ref.clone(),
+            entries: vec!["main".to_owned()],
+            sha: main.clone(),
+        });
+        let record = self.publish(&main, &batch_ref, &main, &[], &[])?;
+        if !self.start_checks(&batch_ref, &main, &record) {
+            return None;
+        }
+        let (outcome, runner_fault) = self.wait_for_checks(&batch_ref, &main, &record, true);
+        let list = self.cfg.ci_list();
+        let judged = !runner_fault
+            && ci::unjudged_red_api(&*self.api, &self.repo, &main, &batch_ref, &list).is_none()
+            && ci::red_transient_api(&*self.api, &self.repo, &main, &batch_ref, &list)
+                == ci::RedLogs::Judged;
+        self.delete_own_batch(&batch_ref, &record, &main);
+        let red = match outcome {
+            WaitOutcome::Green => Some(false),
+            WaitOutcome::Red if judged => Some(true),
+            _ => None,
+        };
+        self.say_line(match red {
+            Some(false) => "queue: main is green",
+            Some(true) => "queue: main itself is red now: nobody is rejected",
+            None => "queue: that check of main judged nothing: nobody is rejected",
+        });
+        red
+    }
+
+    /// When main's own checks, or those of its tree in a batch, were last seen green, in the forge's words.
+    fn main_last_green(&mut self) -> Option<String> {
+        let main = self.main_tip()?;
+        let list = self.cfg.ci_list();
+        let tree = self.tree_of(&main);
+        [Some(main), self.verdict_ref(&tree)]
+            .into_iter()
+            .flatten()
+            .filter_map(|sha| ci::runs_on(&*self.api, &self.repo, &sha))
+            .flatten()
+            .filter(|r| list.contains(&r.workflow) && r.status == RunStatus::Success)
+            .map(|r| r.updated)
+            .filter(|when| !when.is_empty())
+            .max()
+    }
+
+    fn tree_of(&self, commit: &str) -> String {
+        let (_, tree) = self
+            .git
+            .capture(&["rev-parse", &format!("{commit}^{{tree}}")]);
+        tree.trim().to_owned()
+    }
+
+    /// Whether the last checks the queue itself made of this commit were red.
+    fn batch_red(&self, sha: &str) -> bool {
+        ci::runs_on(&*self.api, &self.repo, sha)
+            .is_some_and(|runs| ci::batch_red(&runs, &self.cfg.ci_list()))
+    }
+
+    /// `sha` holds the last verdict on this tree, green or red: whoever reads the ref reads the runs of that commit.
+    fn set_verdict_ref(&self, tree: &str, sha: &str) {
+        let spec = format!("+{sha}:refs/verdicts/{tree}");
+        let _ = self.gitq_quiet(&["push", "-q", "origin", &spec]);
     }
 
     /// Take over what the forge refused of the batch: the round fails.
@@ -2128,7 +2346,6 @@ impl<'a> QueueRun<'a> {
         };
         if main != self.state.lost_main {
             self.state.lost.clear();
-            self.state.on_red_main.clear();
             self.state.lost_main = main;
         }
     }
@@ -2409,7 +2626,6 @@ impl LockRun for QueueRun<'_> {
             run.note_waiting();
             let mut behind = run.state.lost.clone();
             behind.extend(run.state.unstarted.keys().cloned());
-            behind.extend(run.state.on_red_main.iter().cloned());
             run.batch.try_waiting_after(&behind)
         })
         .unwrap_or_default()
@@ -2473,7 +2689,9 @@ impl LockRun for QueueRun<'_> {
         self.state.rebuilds = 0;
         self.state.main_red = false;
         self.state.fault = false;
-        self.isolate_and_process(refs).ok()
+        self.state.checks_work = false;
+        self.state.reds.clear();
+        self.round(refs).ok()
     }
 
     fn signature(&mut self) -> String {

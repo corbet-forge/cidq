@@ -818,12 +818,25 @@ pub fn red_transient(
 /// NEWEST run (greatest id) outside the queue's batches (`queue-batch/*` excluded) failed or errored. A cancelled
 /// newest run is no verdict. `sha` is the ref's exact tip.
 pub fn own_red(runs: &[Run], workflows: &[String]) -> bool {
+    newest_red(runs, workflows, |run| !of_a_batch(run))
+}
+
+/// [`own_red`] for the runs of the queue's batches and of main: whether the last one of a gating workflow on that commit
+/// failed. A later green one on main, also one somebody started by hand, takes back what a batch found.
+pub fn batch_red(runs: &[Run], workflows: &[String]) -> bool {
+    newest_red(runs, workflows, |run| {
+        of_a_batch(run) || run.git_ref == "main"
+    })
+}
+
+fn of_a_batch(run: &Run) -> bool {
+    run.git_ref.starts_with("queue-batch/")
+}
+
+fn newest_red(runs: &[Run], workflows: &[String], counts: impl Fn(&Run) -> bool) -> bool {
     let mut newest: BTreeMap<String, &Run> = BTreeMap::new();
     for run in runs {
-        if !workflows.contains(&run.workflow) {
-            continue;
-        }
-        if run.git_ref.starts_with("queue-batch/") {
+        if !workflows.contains(&run.workflow) || !counts(run) {
             continue;
         }
         let keep = match newest.get(&run.workflow) {
@@ -1774,6 +1787,11 @@ mod tests {
         // A red run of a queue batch is the bisect's business, not the ref's own red.
         let batch = vec![run(15, "ci.yml", "failure", "queue-batch/9-1")];
         assert!(!own_red(&batch, &wfs(&["ci.yml", "render-fresh.yml"])));
+        // For the queue's own verdict it is the other way round, and a later green on main ends it.
+        assert!(batch_red(&batch, &wfs(&["ci.yml"])));
+        assert!(!batch_red(&good, &wfs(&["ci.yml", "render-fresh.yml"])));
+        let healed = [batch[0].clone(), run(16, "ci.yml", "success", "main")];
+        assert!(!batch_red(&healed, &wfs(&["ci.yml"])));
         // A red non-gating workflow is no reason.
         let other = vec![run(16, "verify.yml", "failure", "hold/demo/bad")];
         assert!(!own_red(&other, &wfs(&["ci.yml", "render-fresh.yml"])));

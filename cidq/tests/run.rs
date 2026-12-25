@@ -263,6 +263,22 @@ struct Script {
     runs_listing_calls: BTreeMap<String, u32>,
     /// The branch-wide runs listing (asked by an unfinished status) answers 500.
     branch_unreadable: bool,
+    /// What the queue said, for the commit of each batch.
+    said: Arc<Mutex<Vec<String>>>,
+}
+
+impl Script {
+    /// Whether a run whose commit the script left open is one of `sha`: the queue says which commit a batch is.
+    fn may_be_on(&self, run: &Value, sha: &str) -> bool {
+        let batch = format!("queue: batch {}: ", run["prettyref"].as_str().unwrap_or(""));
+        self.said
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|l| l.strip_prefix(&batch)?.rsplit_once(" -> "))
+            .is_none_or(|(_, commit)| commit == sha)
+    }
 }
 
 struct ScriptedForge {
@@ -468,10 +484,11 @@ impl cidf::http::Http for ForgeHttp {
                             .iter()
                             .filter(|r| {
                                 r["commit_sha"].as_str() == Some(sha.as_str())
-                                    || state
+                                    || (state
                                         .dispatched_refs
                                         .iter()
                                         .any(|d| r["prettyref"].as_str() == Some(d.as_str()))
+                                        && state.may_be_on(r, sha))
                             })
                             .cloned()
                             .map(|mut r| {
@@ -744,6 +761,8 @@ fn queue_run<'a>(
     clock: &'a dyn Clock,
     cfg: Config,
 ) -> (QueueRun<'a>, ScriptedForge) {
+    let mut script = script;
+    script.said = sink.lines.clone();
     let forge = ScriptedForge::new(script);
     let http = forge.http();
     let api = forge.api();
@@ -1995,7 +2014,7 @@ fn main_red_keeps_the_ref_queued() {
     let last = sink.statuses().pop().unwrap();
     assert_eq!((last.0, last.1.as_str()), (tip, "failure"));
     assert!(
-        last.2.contains("main is red too and is not run again"),
+        last.2.contains("main is red; tried on it: a alone."),
         "{}",
         last.2
     );
@@ -2025,7 +2044,7 @@ fn a_red_nobody_could_judge_on_a_red_main_is_set_aside() {
         let sink = TestSink::default();
         let clock = FakeClock::new();
         let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-        assert!(drain_round(&mut q, &["a".to_owned()]), "{}", sink.joined());
+        drain_round(&mut q, &["a".to_owned()]);
         assert!(f.origin_ref("refs/heads/queue/a").is_none(), "set aside");
         assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
         assert!(f
@@ -3449,7 +3468,7 @@ fn a_failed_record_push_starts_nothing() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    let out = q.process(&["a".to_owned()]);
+    let out = q.round(&["a".to_owned()]);
     assert!(!out.ok(), "a failed record push faults the round: {out:?}");
     assert!(
         forge.with(|s| s.dispatches.is_empty()),
@@ -3509,7 +3528,7 @@ fn a_refused_build_rejection_is_carried_by_the_outcome() {
     let mut cfg = cfg_for(&f, &lander);
     cfg.signed_paths = "secrets/machines".to_owned();
     let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg);
-    let out = q.process(&["sig1".to_owned(), "sig2".to_owned(), "plain".to_owned()]);
+    let out = q.round(&["sig1".to_owned(), "sig2".to_owned(), "plain".to_owned()]);
     assert!(!out.ok(), "the refusal faults the round: {out:?}");
     assert_eq!(out.refusals, vec!["sig2".to_owned()], "{out:?}");
     assert!(
@@ -3555,7 +3574,7 @@ fn a_refused_set_aside_does_not_give_up_the_mixed_batch() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg);
-    let out = q.process(&["bad".to_owned(), "good".to_owned()]);
+    let out = q.round(&["bad".to_owned(), "good".to_owned()]);
     assert!(!out.ok(), "a refused set-aside faults the round: {out:?}");
     assert!(
         !forge.with(|s| s.dispatches.is_empty()),
@@ -5489,6 +5508,359 @@ fn a_red_main_rejects_nobody_and_tells_everybody() {
             assert_eq!(last.map(|s| s.1), Some("failure".to_owned()), "{max_batch}");
         }
     }
+}
+
+/// The next queue run over the same forge, with an id of its own.
+fn next_run<'a>(
+    f: &Fixture,
+    forge: &ScriptedForge,
+    sink: &'a TestSink,
+    clock: &'a dyn Clock,
+    id: u32,
+    max_batch: usize,
+) -> QueueRun<'a> {
+    let mut cfg = cfg_for(f, &f.lander("ok"));
+    cfg.max_batch = max_batch;
+    cfg.run_id = id.to_string();
+    let repo = RepoId::parse(REPO).unwrap();
+    QueueRun::new(&f.work, cfg, forge.api(), forge.http(), repo, sink, clock)
+}
+
+fn main_run(f: &Fixture, id: u64, status: &str) -> Value {
+    let main = git_in(&f.work, &["rev-parse", "origin/main"]);
+    let mut run = run_json(id, "ci.yml", status, "main", &main);
+    run["updated"] = json!("2024-01-01T00:00:00Z");
+    run
+}
+
+fn last_status(sink: &TestSink, tip: &str) -> String {
+    let all = sink.statuses();
+    let last = all.iter().rev().find(|s| s.0 == *tip);
+    last.map(|s| s.2.clone()).unwrap_or_default()
+}
+
+/// Nobody repairs main. Each run tries the newest entry which was not alone on this main, and all of them together once;
+/// a new entry and a new main begin again. Nobody is rejected, nothing is halved, and the status says what was tried.
+#[test]
+fn a_red_main_is_tried_with_two_batches_a_push_and_never_twice_with_the_same() {
+    let f = Fixture::new();
+    let a = f.add_queue("a", "a.txt", 1);
+    f.add_queue("b", "b.txt", 2);
+    f.add_queue("c", "c.txt", 3);
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut script = Script::default();
+    script.runs.push(main_run(&f, 8, "failure"));
+    let (_, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, "false"));
+    answer_by_entries(&sink, &forge, |_| REAL_FAIL);
+    let mut seen = 0;
+    let mut push = |id: u32, made: &[&str], tried: &str| {
+        let mut q = next_run(&f, &forge, &sink, &clock, id, 20);
+        assert_eq!(drain(&mut q, &f, None), 0);
+        let all = batches(&sink);
+        assert_eq!(all[seen..], *made, "run {id}: {}", sink.joined());
+        seen = all.len();
+        let told = last_status(&sink, &a);
+        assert!(
+            told.contains(&format!("main is red; tried on it: {tried}.")),
+            "{told}"
+        );
+        assert!(follow_ups(&forge).is_empty());
+        assert!(["a", "b", "c"].iter().all(|e| queued(&f, e)));
+    };
+    push(1, &["c", "a b c"], "c alone, then 3 together");
+    push(2, &["b"], "b alone");
+    push(3, &["a"], "a alone");
+    push(4, &[], "nothing which was not red on it before");
+    // Such a round is no success: the run would go round and round.
+    let mut q = next_run(&f, &forge, &sink, &clock, 40, 20);
+    assert!(!q
+        .round(&["a".to_owned(), "b".to_owned(), "c".to_owned()])
+        .ok());
+    f.add_queue("d", "d.txt", 4);
+    push(5, &["d", "a b c d"], "d alone, then 4 together");
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    write(&f.work.join("more.txt"), "more\n");
+    git_in(&f.work, &["add", "-A"]);
+    git_in(&f.work, &["commit", "-q", "-m", "main goes on"]);
+    git_in(&f.work, &["push", "-q", "origin", "HEAD:main"]);
+    forge.with(|s| s.runs.push(main_run(&f, 9, "failure")));
+    push(6, &["d", "a b c d"], "d alone, then 4 together");
+}
+
+/// What is made again counts too: a push costs a red main two batches, whatever they say.
+#[test]
+fn a_batch_which_is_made_again_on_a_red_main_is_one_of_the_two() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    f.add_queue("b", "b.txt", 2);
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut script = Script::default();
+    script.runs.push(main_run(&f, 8, "failure"));
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+    answer_by_entries(&sink, &forge, |_| TRANSIENT_LOG);
+    assert!(!q.round(&["a".to_owned(), "b".to_owned()]).ok());
+    assert_eq!(batches(&sink), ["b", "b"], "{}", sink.joined());
+    assert!(queued(&f, "a") && queued(&f, "b"));
+}
+
+/// The ref of a tree names the commit which was judged last, whatever stood there before.
+#[test]
+fn the_verdict_of_a_tree_is_the_last_one() {
+    for says in ["green", REAL_FAIL] {
+        let f = Fixture::new();
+        let tip = f.add_queue("a", "a.txt", 1);
+        let tree = git_in(&f.work, &["rev-parse", &format!("{tip}^{{tree}}")]);
+        let old = git_in(&f.work, &["commit-tree", &tree, "-m", "judged before"]);
+        let verdict = format!("refs/verdicts/{tree}");
+        git_in(
+            &f.work,
+            &["push", "-q", "origin", &format!("{old}:{verdict}")],
+        );
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let cfg = cfg_for(&f, &f.lander("ok"));
+        let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
+        answer_by_entries(&sink, &forge, move |_| says);
+        let _ = q.round(&["a".to_owned()]);
+        assert_eq!(f.origin_ref(&verdict), Some(tip), "{}", sink.joined());
+    }
+}
+
+/// Main needs both: neither is green alone.
+#[test]
+fn two_entries_which_repair_main_together_land_together() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    f.add_queue("b", "b.txt", 2);
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut script = Script::default();
+    script.runs.push(main_run(&f, 8, "failure"));
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+    answer_by_entries(&sink, &forge, |entries| {
+        if entries == "a b" {
+            "green"
+        } else {
+            REAL_FAIL
+        }
+    });
+    assert_eq!(drain(&mut q, &f, None), 0);
+    assert_eq!(batches(&sink), ["b", "a b"]);
+    assert!(landed(&f, "a") && landed(&f, "b"), "{}", sink.joined());
+}
+
+/// Main's own checks end red only while the batch is checked: from then on it is a red main, and nothing is halved.
+#[test]
+fn a_main_which_turns_red_during_a_batch_ends_the_halving() {
+    let f = Fixture::new();
+    for (tick, name) in [(1, "a"), (2, "b"), (3, "c")] {
+        f.add_queue(name, &format!("{name}.txt"), tick);
+    }
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut script = Script::default();
+    script.runs.push(main_run(&f, 8, "running"));
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+    let inner = forge.inner.clone();
+    answer_by_entries(&sink, &forge, move |_| {
+        inner.lock().unwrap().runs[0]["status"] = json!("failure");
+        REAL_FAIL
+    });
+    assert_eq!(drain(&mut q, &f, None), 0);
+    assert_eq!(batches(&sink), ["a b c", "c"], "{}", sink.joined());
+    assert!(["a", "b", "c"].iter().all(|e| queued(&f, e)));
+}
+
+/// 49 broken entries were there before the repair, and two came after it. Every push tries one more, says so to everybody,
+/// and rejects nobody; the third reaches the repair, and the rest lands behind it.
+#[test]
+fn a_repair_among_51_broken_entries_gets_its_turn() {
+    for max_batch in [1, 20] {
+        let f = Fixture::new();
+        let mut tips = Vec::new();
+        for n in 0..52 {
+            let name = if n == 49 {
+                "f".to_owned()
+            } else {
+                format!("e{n:02}")
+            };
+            tips.push(f.add_queue(&name, &format!("{name}.txt"), n));
+        }
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let mut script = Script::default();
+        script.runs.push(main_run(&f, 8, "failure"));
+        let (_, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, "false"));
+        let repaired = Arc::new(Mutex::new(false));
+        let done = repaired.clone();
+        answer_by_entries(&sink, &forge, move |entries| {
+            let mut done = done.lock().unwrap();
+            *done |= entries == "f";
+            if *done {
+                "green"
+            } else {
+                REAL_FAIL
+            }
+        });
+        for id in 1..=2 {
+            let mut q = next_run(&f, &forge, &sink, &clock, id, max_batch);
+            assert_eq!(drain(&mut q, &f, None), 0);
+            assert!(queued(&f, "f"));
+            for tip in &tips {
+                let told = last_status(&sink, tip);
+                assert!(told.contains("main is red; tried on it: e5"), "{told}");
+            }
+        }
+        assert_eq!(batches(&sink).len(), if max_batch == 1 { 2 } else { 3 });
+        // With the larger batch the rest lands in the same run.
+        let mut q = next_run(&f, &forge, &sink, &clock, 3, max_batch);
+        let budget = (max_batch == 1).then_some(1);
+        q.cfg.hold_max = budget;
+        assert_eq!(drain(&mut q, &f, budget), 0);
+        assert!(landed(&f, "f"), "{}", sink.joined());
+        let refs = f.origin_refs();
+        assert!(!refs
+            .iter()
+            .any(|r| r.starts_with("refs/heads/queue-rejected/")));
+        if max_batch == 20 {
+            assert!(
+                !refs.iter().any(|r| r.starts_with("refs/heads/queue/")),
+                "{refs:?}"
+            );
+        }
+    }
+}
+
+/// Main's last run is green, but old, and something outside breaks every check. Main is checked once more, and nobody is
+/// rejected for it; the next run knows that main is red.
+#[test]
+fn entries_which_are_all_red_are_not_rejected_when_main_is_red_by_now_too() {
+    let f = Fixture::new();
+    let tips = [f.add_queue("a", "a.txt", 1), f.add_queue("b", "b.txt", 2)];
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut script = Script::default();
+    script.runs.push(main_run(&f, 8, "success"));
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+    answer_by_entries(&sink, &forge, |_| REAL_FAIL);
+    assert_eq!(drain(&mut q, &f, None), 0);
+    assert_eq!(batches(&sink), ["a b", "a", "b", "main"]);
+    assert!(queued(&f, "a") && queued(&f, "b"), "{}", sink.joined());
+    assert!(follow_ups(&forge).is_empty());
+    for tip in &tips {
+        let told = last_status(&sink, tip);
+        assert!(told.contains("main is red"), "{told}");
+    }
+    let refs = f.origin_refs();
+    assert!(!refs.iter().any(|r| r.contains("queue-batch")), "{refs:?}");
+
+    f.add_queue("c", "c.txt", 3);
+    let mut q = next_run(&f, &forge, &sink, &clock, 7, 20);
+    assert_eq!(drain(&mut q, &f, None), 0);
+    assert_eq!(batches(&sink)[4..], ["c", "a b c"]);
+}
+
+/// Main is green at the second look: each of them is bad itself. When that look judges nothing, nobody is rejected.
+#[test]
+fn entries_which_are_all_red_are_rejected_only_after_a_green_main() {
+    for (main_says, reject, next) in [("green", true, vec![]), ("cancelled", false, vec!["2"])] {
+        let f = Fixture::new();
+        f.add_queue("a", "a.txt", 1);
+        f.add_queue("b", "b.txt", 2);
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let mut script = Script::default();
+        script.runs.push(main_run(&f, 8, "success"));
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+        answer_by_entries(&sink, &forge, move |entries| {
+            if entries == "main" {
+                main_says
+            } else {
+                REAL_FAIL
+            }
+        });
+        assert_eq!(drain(&mut q, &f, None), 0);
+        assert_eq!(batches(&sink)[..4], ["a b", "a", "b", "main"]);
+        assert_eq!(rejected(&f, "a"), reject, "{main_says}: {}", sink.joined());
+        assert_eq!(rejected(&f, "b"), reject, "{main_says}: {}", sink.joined());
+        assert_eq!(follow_ups(&forge), next, "{main_says}: {}", sink.joined());
+    }
+}
+
+/// One red entry, or a green batch beside the red ones: main is not checked again. The one entry is told how old the
+/// green of main is.
+#[test]
+fn main_is_not_checked_again_for_one_red_entry_or_beside_a_green_one() {
+    for good in [false, true] {
+        let f = Fixture::new();
+        let a = f.add_queue("a", "a.txt", 1);
+        if good {
+            f.add_queue("b", "b.txt", 2);
+            f.add_queue("c", "c.txt", 3);
+        }
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let mut script = Script::default();
+        script.runs.push(main_run(&f, 8, "success"));
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+        answer_by_entries(&sink, &forge, |entries| {
+            if entries == "c" {
+                "green"
+            } else {
+                REAL_FAIL
+            }
+        });
+        assert_eq!(drain(&mut q, &f, None), 0);
+        assert!(rejected(&f, "a"), "{}", sink.joined());
+        assert_eq!(landed(&f, "c"), good || !queued(&f, "c"));
+        assert!(
+            !batches(&sink).contains(&"main".to_owned()),
+            "{}",
+            sink.joined()
+        );
+        let said = last_status(&sink, &a);
+        let when = "main was last found green at 2024-01-01T00:00:00Z";
+        assert_eq!(said.contains(when), !good, "{said}");
+    }
+}
+
+/// An entry which is pushed again after its checks were red keeps its new tip in the queue.
+#[test]
+fn an_entry_pushed_again_before_the_end_of_the_round_is_not_rejected() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    f.add_queue("b", "b.txt", 2);
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut script = Script::default();
+    script.runs.push(main_run(&f, 8, "success"));
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+    let (work, origin) = (f.work.clone(), f.origin.clone());
+    let new = Arc::new(Mutex::new(String::new()));
+    let pushed = new.clone();
+    answer_by_entries(&sink, &forge, move |entries| {
+        if entries == "b" && pushed.lock().unwrap().is_empty() {
+            let tip = git_in(
+                &work,
+                &["commit-tree", "a^{tree}", "-p", "main", "-m", "again"],
+            );
+            let spec = format!("+{tip}:refs/heads/queue/a");
+            git_in(&work, &["push", "-q", origin.to_str().unwrap(), &spec]);
+            *pushed.lock().unwrap() = tip;
+        }
+        if entries == "main" {
+            "green"
+        } else {
+            REAL_FAIL
+        }
+    });
+    let refs = ["a".to_owned(), "b".to_owned()];
+    assert!(q.round(&refs).ok(), "{}", sink.joined());
+    let new = new.lock().unwrap().clone();
+    assert_eq!(f.origin_ref("refs/heads/queue/a"), Some(new));
+    assert!(rejected(&f, "b"), "{}", sink.joined());
 }
 
 /// The attempts of the queue runs which were started.
