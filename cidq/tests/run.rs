@@ -1166,10 +1166,8 @@ fn verdict_reuse_skips_ci_when_the_tree_was_green() {
 }
 
 #[test]
-fn transient_red_retries_once_then_verdict() {
-    // Batch red with a transient log: retried once (same tree), second time the same answer would reject a
-    // single ref — but the retry's batch is red again and RETRIED blocks a third try, so it rejects. To prove
-    // the retry happened: two batches, seq 1 and 2, same tree.
+fn a_red_of_a_dropped_connection_twice_is_no_verdict_and_the_entry_stays_queued() {
+    // Batch red with a transient log: run once more (same tree). Red the same way again judges nothing either.
     let f = Fixture::new();
     let tip = f.add_queue("a", "a.txt", 1);
     let lander = f.lander("ok");
@@ -1189,17 +1187,19 @@ fn transient_red_retries_once_then_verdict() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(drain_round(&mut q, &["a".to_owned()]));
+    assert!(
+        !drain_round(&mut q, &["a".to_owned()]),
+        "the round did not succeed: {}",
+        sink.joined()
+    );
     assert_eq!(forge.with(|s| s.dispatches.len()), 2, "retried once");
     assert!(
         sink.joined().contains("forge connection reset"),
         "{}",
         sink.joined()
     );
-    assert!(
-        f.origin_ref("refs/heads/queue-rejected/a").is_some(),
-        "second red rejects (single ref)"
-    );
+    assert!(f.origin_ref("refs/heads/queue/a").is_some(), "stays queued");
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_none());
 }
 
 /// Two batches of one tree, each red with one failed job; `log` is that job's log, `None` one which cannot be read.
@@ -1251,14 +1251,15 @@ fn a_red_with_an_unreadable_log_is_run_again_once_and_then_leaves_without_a_verd
 /// The one repeat of a tree is used up for the queue run that follows: the mark is in the forge.
 #[test]
 fn a_restarted_queue_does_not_repeat_the_red_of_a_tree_again() {
-    for log in [None, Some(TRANSIENT_LOG)] {
+    // an unreadable log takes the entry out (the round stands), a lost connection leaves it queued (it does not)
+    for (log, stands) in [(None, true), (Some(TRANSIENT_LOG), false)] {
         let f = Fixture::new();
         let tip = f.add_queue("a", "a.txt", 1);
         let lander = f.lander("ok");
         let sink = TestSink::default();
         let clock = FakeClock::new();
         let (mut q, _) = queue_run(&f, two_reds(&tip, log), &sink, &clock, cfg_for(&f, &lander));
-        assert!(drain_round(&mut q, &["a".to_owned()]));
+        assert_eq!(drain_round(&mut q, &["a".to_owned()]), stands);
         let tree = git_in(&f.work, &["rev-parse", &format!("{tip}^{{tree}}")]);
         let mark = format!("refs/queue-retried/{tree}");
         assert!(f.origin_ref(&mark).is_some(), "{:?}", f.origin_refs());
@@ -1271,7 +1272,7 @@ fn a_restarted_queue_does_not_repeat_the_red_of_a_tree_again() {
         let sink = TestSink::default();
         let (mut q, forge) =
             queue_run(&f, two_reds(&tip, log), &sink, &clock, cfg_for(&f, &lander));
-        assert!(drain_round(&mut q, &["a".to_owned()]));
+        assert_eq!(drain_round(&mut q, &["a".to_owned()]), stands);
         assert_eq!(forge.with(|s| s.dispatches.len()), 1, "not run again");
         assert!(!sink.joined().contains("forge connection reset"));
     }
@@ -1722,8 +1723,8 @@ fn run_active_fails_closed_on_unreadable() {
     assert!(q.run_active("5"));
     assert!(!q.run_active("6"));
     assert!(q.run_active("7"), "unreadable counts as active");
-    // A 404 (gone) proves nothing about the end: the lock stays.
-    assert!(q.run_active("404"), "gone keeps the lock");
+    // A run the forge no longer has cannot be working: its lock is stale.
+    assert!(!q.run_active("404"), "a run which is gone holds nothing");
     assert!(q.run_active("not-a-number"), "unparseable fails closed");
     // Only a status that proves the end frees it.
     for (word, active) in [
@@ -2008,11 +2009,12 @@ fn main_red_keeps_the_ref_queued() {
     assert_eq!(disp.last().unwrap().0, "queue.yml");
 }
 
-/// A red which is still unreadable or dropped after its repeat says nothing about the sources, main red or not:
-/// the entry is set aside and the line goes on.
+/// A red which is still unreadable after its repeat says nothing about the sources, main red or not: the entry is
+/// set aside and the line goes on.
 #[test]
 fn a_red_nobody_could_judge_on_a_red_main_is_set_aside() {
-    for log in [None, Some(TRANSIENT_LOG)] {
+    {
+        let log = None;
         let f = Fixture::new();
         let tip = f.add_queue("a", "a.txt", 1);
         let main_tip = git_in(&f.work, &["rev-parse", "origin/main"]);
@@ -4242,4 +4244,141 @@ fn a_foreign_record_of_the_own_batch_is_not_even_fetched() {
         "the head is not deleted: {:?}",
         f.origin_refs()
     );
+}
+
+/// A batch whose checks only lost their connection is halved: the good half lands, the other stays queued.
+#[test]
+fn a_dropped_batch_is_halved_and_the_entry_without_a_verdict_stays_queued() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    f.add_queue("b", "b.txt", 2);
+    let lander = f.lander("ok");
+    // batches 1 and 2 are both refs, 3 and 4 are `a` alone, 5 is `b` alone, which is green
+    let mut script = silent_reds(&[(1, ""), (2, ""), (3, ""), (4, "")], Some(TRANSIENT_LOG));
+    script
+        .runs
+        .push(run_json(50, "ci.yml", "success", &bref(5), ""));
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    assert!(
+        !drain_round(&mut q, &["a".to_owned(), "b".to_owned()]),
+        "{}",
+        sink.joined()
+    );
+    assert!(f.origin_ref("refs/heads/queue/a").is_some(), "stays queued");
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_none());
+    assert!(f.origin_ref("refs/heads/queue/b").is_none(), "landed");
+    assert!(f.origin_ref("refs/heads/queue-rejected/b").is_none());
+}
+
+/// Make every fetch of the queue fail until the returned file is removed: the tracking ref has to be written and
+/// is locked. Listings of the origin (`ls-remote`) still answer, as when only the transfer breaks.
+fn break_the_fetch(f: &Fixture, name: &str) -> PathBuf {
+    let tracking = format!("refs/remotes/origin/queue/{name}");
+    git_in(&f.work, &["update-ref", "-d", &tracking]);
+    let lock = f.work.join(".git").join(format!("{tracking}.lock"));
+    write(&lock, "");
+    lock
+}
+
+#[test]
+fn a_queue_which_cannot_be_read_is_not_an_empty_queue() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    break_the_fetch(&f, "a");
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg_for(&f, &lander));
+    let gitq = cidq::lock::Gitq::in_dir(&f.work, "");
+    let code = cidq::lock::queue_drain(&mut q, &gitq, RUN_ID, None);
+    assert!(code > 1, "neither done nor busy: {code}");
+    assert!(f.origin_ref("refs/heads/queue/a").is_some(), "stays queued");
+    let dispatches = forge.with(|s| s.dispatches.clone());
+    assert_eq!(dispatches.len(), 1, "one follow-up run: {}", sink.joined());
+    assert_eq!(dispatches[0].0, "queue.yml");
+    assert_eq!(
+        dispatches[0].2,
+        vec![("attempt".to_owned(), "2".to_owned())]
+    );
+    assert!(f.origin_ref("refs/meta/queue-lock").is_none(), "released");
+}
+
+#[test]
+fn a_fetch_which_fails_once_is_tried_again() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    let lock = break_the_fetch(&f, "a");
+    let lander = f.lander("ok");
+    let mut script = Script::default();
+    script
+        .runs
+        .push(run_json(50, "ci.yml", "success", &bref(1), ""));
+    let sink = TestSink::default();
+    *sink.on_line.lock().unwrap() = Some(Box::new(move |line: &str| {
+        if line.contains("cannot be read") {
+            let _ = fs::remove_file(&lock);
+        }
+    }));
+    let clock = FakeClock::new();
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    let gitq = cidq::lock::Gitq::in_dir(&f.work, "");
+    assert_eq!(
+        cidq::lock::queue_drain(&mut q, &gitq, RUN_ID, None),
+        0,
+        "{}",
+        sink.joined()
+    );
+    assert!(f.origin_ref("refs/heads/queue/a").is_none(), "landed");
+}
+
+/// A forge which answers every request with a running queue run.
+fn running_forge() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let body = run_json(9999, "queue.yml", "running", "main", &"a".repeat(40)).to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
+/// Another run working is the ordinary case of a push during a run: the workflow of the second one is green.
+#[test]
+fn a_run_which_finds_the_queue_held_ends_in_success() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    git_in(
+        &f.work,
+        &["push", "-q", "origin", "HEAD:refs/queue-lock/9999"],
+    );
+    let mut cfg = cfg_for(&f, &f.lander("ok"));
+    cfg.forge = running_forge();
+    assert_eq!(cidq::run::run_with(cfg, &f.work, &SystemClock), 0);
+    assert!(f.origin_ref("refs/heads/queue/a").is_some(), "untouched");
+}
+
+/// A lock the forge does not take is not another run working.
+#[test]
+fn a_run_whose_lock_is_refused_ends_in_failure() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    exec_file(
+        &f.origin.join("hooks/pre-receive"),
+        "#!/bin/sh\nwhile read -r _ _ name; do case $name in refs/meta/*) exit 1 ;; esac; done\n",
+    );
+    let mut cfg = cfg_for(&f, &f.lander("ok"));
+    cfg.forge = running_forge();
+    assert_ne!(cidq::run::run_with(cfg, &f.work, &SystemClock), 0);
 }

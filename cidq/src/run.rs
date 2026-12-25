@@ -6,14 +6,15 @@
 //! `CI_RC`, `seq`, `KEPT`) as fields of [`RunState`], the `process`/`isolate_and_process` bisection, the verdict
 //! reuse through `refs/verdicts/<tree>`, the batch clean-up, and the give-up/handover dispatches.
 //!
-//! Exit codes are the shell's: 0 normally (including a give-up and a hand-over), 1 when the first lock acquire
-//! fails because another run holds the lock ([`crate::lock::queue_drain`]), 1 on a missing required variable.
+//! Exit codes: 0 normally (including a give-up, a hand-over and finding another working run on the lock), 2 when
+//! nothing says that anybody takes care of the queue ([`crate::lock::STRANDED`]), 1 on a missing required variable
+//! or a rejection whose reason the forge did not take.
 //! The lander is `$QUEUE_LAND_CMD`, invoked as `sh -c '<cmd> "$1"' -- <sha>` so an arbitrary command string with
 //! arguments works exactly as the shell's `$QUEUE_LAND_CMD "$sha"`.
 use crate::batch::{Batch, BatchConfig, BATCHES_REFS};
 use crate::ci::{self, CiVerdict, Clock, SettleOutcome, SystemClock, WaitOutcome};
 use crate::gitproc::Git;
-use crate::lock::{Gitq, Run as LockRun};
+use crate::lock::{Gitq, Holder, Run as LockRun};
 use crate::verdict;
 use cidf::http::{Client, Redirects, Settings};
 use cidf::{connect, Api, Forge, Kind, NewDispatch, RepoId, RunStatus, Token};
@@ -23,7 +24,8 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How often a workflow dispatch is tried when the forge drops it, and the pause between tries.
+/// How often a workflow dispatch is tried when the forge drops it, or the queue is read when that fails, and the
+/// pause between tries.
 const DISPATCH_TRIES: u32 = 3;
 const DISPATCH_PAUSE: Duration = Duration::from_secs(5);
 /// Where it is marked that the red of a tree was run again: `<RETRIED_REFS>/<tree>`, pointing at the red batch.
@@ -280,6 +282,8 @@ pub struct RunState {
     pub halving: bool,
     /// This round left entries queued for a red batch on a red main: nothing to run again by itself.
     pub main_red: bool,
+    /// The last read of the waiting entries failed, also at the last try.
+    pub blind: bool,
     /// This round left entries queued for a transport or machine fault, or anything else than a red main.
     pub fault: bool,
     /// The red jobs of the last red batch (`LAST_RED`); empty until a batch is red (the shell's `:-unknown`
@@ -622,24 +626,30 @@ impl<'a> QueueRun<'a> {
         false
     }
 
-    /// `run_active`: the Actions run of this id is still going — that is, no status that
-    /// proves its end (`success`, `failure`, `cancelled`, `skipped`) was read. Gone (404),
-    /// an unreadable or malformed answer, and every other status keep the lock: only a
-    /// proven end frees it.
+    /// `run_active`: the Actions run of this id may still be going — that is, neither a status that proves its
+    /// end (`success`, `failure`, `cancelled`, `skipped`) was read, nor that the forge no longer has it (404).
+    /// An unreadable or malformed answer and every other status keep the lock.
     pub fn run_active(&self, run_id: &str) -> bool {
-        match run_id.parse::<u64>() {
-            Ok(id) => match self.api.run(&self.repo, id) {
-                Ok(Some(run)) => !matches!(
-                    run.status,
-                    RunStatus::Success
-                        | RunStatus::Failure
-                        | RunStatus::Cancelled
-                        | RunStatus::Skipped
-                ),
-                Ok(None) => true,
-                Err(_) => true,
+        self.run_holder(run_id) != Holder::Ended
+    }
+
+    /// [`Self::run_active`] in full: whether the forge says the run works, has ended (or no longer exists), or
+    /// says nothing to rely on.
+    pub fn run_holder(&self, run_id: &str) -> Holder {
+        let Ok(id) = run_id.parse::<u64>() else {
+            return Holder::Unknown;
+        };
+        match self.api.run(&self.repo, id) {
+            Ok(Some(run)) => match run.status {
+                RunStatus::Success
+                | RunStatus::Failure
+                | RunStatus::Cancelled
+                | RunStatus::Skipped => Holder::Ended,
+                RunStatus::Running | RunStatus::Waiting => Holder::Active,
+                _ => Holder::Unknown,
             },
-            Err(_) => true,
+            Ok(None) => Holder::Ended,
+            Err(_) => Holder::Unknown,
         }
     }
 
@@ -1578,6 +1588,11 @@ impl<'a> QueueRun<'a> {
             out.fold(self.process(&kept));
             return out;
         }
+        // Lost connections twice over judged nothing: nobody is rejected for them.
+        if logs == ci::RedLogs::Dropped {
+            out.fold(self.dropped(&kept));
+            return out;
+        }
         if logs == ci::RedLogs::Judged {
             self.clear_time_marks(&kept);
         }
@@ -1590,7 +1605,7 @@ impl<'a> QueueRun<'a> {
                 entries: kept.clone(),
             });
             self.state.main_red = true;
-            // A log which was dropped or cannot be read says nothing about the sources: set
+            // A log which cannot be read says nothing about the sources: set
             // aside (halving a batch first) and go on, as after the repeat below.
             if logs != ci::RedLogs::Judged {
                 out.fold(self.no_verdict(&kept));
@@ -1623,6 +1638,33 @@ impl<'a> QueueRun<'a> {
         let second = kept[half..].to_vec();
         out.fold(self.process(&first));
         out.fold(self.process(&second));
+        out
+    }
+
+    /// The checks of these entries only lost connections, also at the second try. Several are halved, so that one
+    /// whose checks always lose them does not hold up the others; one alone stays queued.
+    fn dropped(&mut self, kept: &[String]) -> RoundOutcome {
+        let mut out = RoundOutcome::default();
+        if kept.len() > 1 {
+            println!(
+                "queue: no verdict for {}: connections were lost, they are halved",
+                kept.join(" ")
+            );
+            let before = std::mem::replace(&mut self.state.halving, true);
+            let half = kept.len() / 2;
+            let first = kept[..half].to_vec();
+            let second = kept[half..].to_vec();
+            out.fold(self.process(&first));
+            out.fold(self.process(&second));
+            self.state.halving = before;
+            return out;
+        }
+        println!(
+            "queue: no verdict for {}: connections were lost again; it stays queued",
+            kept.join(" ")
+        );
+        self.state.fault = true;
+        out.fault = true;
         out
     }
 
@@ -1904,11 +1946,53 @@ impl<'a> QueueRun<'a> {
 
 impl LockRun for QueueRun<'_> {
     fn waiting(&mut self) -> Vec<String> {
-        if self.batch.fetch() != 0 {
-            // The shell's process substitution ends on a failing fetch: an empty read.
-            return Vec::new();
+        for attempt in 1..=DISPATCH_TRIES {
+            if self.batch.fetch() == 0 {
+                if let Some(refs) = self.batch.try_waiting() {
+                    self.state.blind = false;
+                    return refs;
+                }
+            }
+            self.say_line(&format!(
+                "queue: the queue cannot be read (try {attempt} of {DISPATCH_TRIES})"
+            ));
+            if attempt < DISPATCH_TRIES {
+                self.clock.sleep(DISPATCH_PAUSE);
+            }
         }
-        self.batch.waiting()
+        self.state.blind = true;
+        Vec::new()
+    }
+
+    fn blind(&mut self) -> bool {
+        self.state.blind
+    }
+
+    fn holder(&mut self, run_id: &str) -> Holder {
+        self.run_holder(run_id)
+    }
+
+    fn stranded(&mut self) {
+        // One follow-up run, as after a failure on the same picture: nothing else would look at the queue
+        // again before the next push.
+        if self.cfg.attempt >= 2 {
+            self.say_line(
+                "queue: nothing is known to take care of the queue; the next push starts a run",
+            );
+            return;
+        }
+        let next = self.cfg.attempt + 1;
+        self.say_line(&format!(
+            "queue: nothing is known to take care of the queue: one follow-up run, attempt {next}"
+        ));
+        if !self.dispatch(
+            "queue.yml",
+            "main",
+            vec![("attempt".to_owned(), next.to_string())],
+            None,
+        ) {
+            self.say_notice(&cidn::Notice::FollowUpDispatchFailed);
+        }
     }
 
     fn cleanup(&mut self) {
@@ -2016,9 +2100,11 @@ pub fn run_with(cfg: Config, dir: &Path, clock: &dyn Clock) -> i32 {
     configure_checkout(&queue, dir);
     queue.prune_stale_reasons();
     let gitq = Gitq::in_dir(dir, &cfg.token);
-    let code = crate::lock::queue_drain(&mut queue, &gitq, &cfg.run_id, cfg.hold_max);
-    if code == 1 {
+    let mut code = crate::lock::queue_drain(&mut queue, &gitq, &cfg.run_id, cfg.hold_max);
+    if code == crate::lock::BUSY {
+        // A working run takes the refs: this one succeeded.
         queue.say_notice(&cidn::Notice::AnotherRunWorking);
+        code = 0;
     }
     let unwritten = queue.batch.unwritten_reasons();
     if !unwritten.is_empty() {

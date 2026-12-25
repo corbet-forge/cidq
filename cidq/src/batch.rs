@@ -192,6 +192,11 @@ impl<'a> Batch<'a> {
     /// The waiting queue refs (`refs/remotes/origin/queue/`, prefix stripped), oldest first by committer
     /// date, capped at `max_batch`. An unreadable listing is empty, as `head` of nothing is nothing.
     pub fn waiting(&self) -> Vec<String> {
+        self.try_waiting().unwrap_or_default()
+    }
+
+    /// [`Batch::waiting`], `None` when the listing failed.
+    pub fn try_waiting(&self) -> Option<Vec<String>> {
         let fmt = "%(refname:strip=4)";
         let (code, out) = self.git.capture(&[
             "for-each-ref",
@@ -200,7 +205,7 @@ impl<'a> Batch<'a> {
             "refs/remotes/origin/queue/",
         ]);
         if code != 0 {
-            return Vec::new();
+            return None;
         }
         let mut refs: Vec<String> = out
             .lines()
@@ -208,7 +213,7 @@ impl<'a> Batch<'a> {
             .filter(|l| !l.is_empty())
             .collect();
         refs.truncate(self.cfg.max_batch);
-        refs
+        Some(refs)
     }
 
     /// The tip of `origin/queue/<entry>`; a ref that vanished between the listing and its use is skipped

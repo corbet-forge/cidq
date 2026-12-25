@@ -6,23 +6,25 @@
 //! still read as evidence of a holder. This module
 //! owns the lock and the holder loop ([`queue_drain`]); the callbacks of the loop are the [`Run`] trait, whose real
 //! bodies belong to the run (`fetch`/`waiting`/`queue_sha` to the batch module, `process`/`signature`/`gave_up`/
-//! `handover`/`active` to the run). One behaviour is kept on purpose and named here: in the shell `queue_waiting`
-//! is `fetch; waiting`, and a failing fetch ends the process substitution, so the list read is EMPTY and the drain
-//! says `the queue is empty`. A [`Run::waiting`] implementation keeps that: a failed fetch reads as an empty queue.
+//! `handover`/`holder` to the run). One thing differs from the shell on purpose: there a failing fetch read as an
+//! EMPTY list and the run ended successfully with refs still waiting. Here [`Run::blind`] says that the list could
+//! not be read, and the drain ends in [`STRANDED`].
 //!
 //! `cidf::RepoLock` is a different mechanism (an annotated tag) and is not used here.
 //!
-//! Exit codes of [`queue_drain`] are the shell's: 1 when the first acquire fails (another run holds the lock and
-//! takes the refs), 0 otherwise — including when the re-acquire after a release fails (another run took over: it
-//! takes these refs), on `the queue is empty`, on a give-up and on a hand-over.
+//! Codes of [`queue_drain`]: [`BUSY`] (1) when another run which is seen working holds the lock at the first try
+//! (`cidq run` ends in success on it); [`STRANDED`] (2) when nothing says that anybody takes care of the queue: the
+//! queue cannot be read, a holder's state cannot be read, or the forge does not take the lock; 0 otherwise —
+//! including when another working run took over after a release, on `the queue is empty`, on a give-up and on a
+//! hand-over.
 use crate::gitproc::Git;
 use std::path::Path;
 
 /// The callbacks the holder loop needs from the run. Every method takes `&mut self`: the shell's callbacks share
 /// the run's state (the queue, the clock, the log), and so do these.
 pub trait Run {
-    /// A fresh read of the waiting refs, one entry per ref. Includes the fetch: a failing fetch reads as an EMPTY
-    /// list, as in the shell, so the drain says `the queue is empty` (see the module documentation).
+    /// A fresh read of the waiting refs, one entry per ref. Includes the fetch. A read which fails gives an empty
+    /// list and makes [`Run::blind`] answer `true`.
     fn waiting(&mut self) -> Vec<String>;
     /// Process one round of waiting refs. `true` succeeded (the refs are taken); `false` failed (they stay queued
     /// and the round's signature is remembered).
@@ -47,12 +49,51 @@ pub trait Run {
     /// before the look for work, so an empty queue also clears it.
     /// The default does nothing; production is the run's own clean-up.
     fn cleanup(&mut self) {}
+    /// What is known of the run which holds a lock. The default reads [`Run::active`].
+    fn holder(&mut self, run_id: &str) -> Holder {
+        if self.active(run_id) {
+            Holder::Active
+        } else {
+            Holder::Ended
+        }
+    }
+    /// Whether the last [`Run::waiting`] could not be read: its empty list then says nothing about the queue.
+    fn blind(&mut self) -> bool {
+        false
+    }
+    /// The queue could not be read, or the lock could neither be taken nor be seen held by a working run: what
+    /// waits stays queued and this run ends in failure. The default does nothing.
+    fn stranded(&mut self) {}
     /// The clock in seconds. `QUEUE_NOW` (seconds) overrides the system clock; anything unparseable is ignored.
     fn now(&mut self) -> i64 {
         env_now(&|name| std::env::var(name).ok())
     }
     /// Say one line of the queue's log (the caller adds the `queue: ` prefix).
     fn say(&mut self, text: &str);
+}
+
+/// What is known of the run which holds a lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holder {
+    /// The forge says it works: the queue is taken care of.
+    Active,
+    /// It has ended, or the forge no longer has it: the lock is stale.
+    Ended,
+    /// Nothing can be said. The lock stays.
+    Unknown,
+}
+
+/// The code of [`queue_drain`] when a working run holds the queue.
+pub const BUSY: i32 = 1;
+/// The code of [`queue_drain`] when this run cannot say that anybody takes care of the queue.
+pub const STRANDED: i32 = 2;
+
+/// How one try for the lock ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Acquire {
+    Taken,
+    Busy,
+    Unproven,
 }
 
 /// The system clock in seconds since the epoch (0 when it cannot be read).
@@ -284,47 +325,58 @@ impl SharedLock {
     }
 }
 
-/// The lock ids currently on the forge (`refs/queue-lock/*` with the prefix removed), in `ls-remote` order. A
-/// failing `ls-remote` gives an EMPTY list, no error: so no stale lock is removed and the push is still tried.
-pub fn lock_refs(git: &Gitq) -> Vec<String> {
+fn try_lock_refs(git: &Gitq) -> Option<Vec<String>> {
     let (code, out) = git.capture(&["ls-remote", "origin", "refs/queue-lock/*"]);
     if code != 0 {
-        return Vec::new();
+        return None;
     }
-    out.lines()
-        .filter_map(|line| line.split_whitespace().nth(1))
-        .map(|r| r.strip_prefix("refs/queue-lock/").unwrap_or(r).to_owned())
-        .collect()
+    Some(
+        out.lines()
+            .filter_map(|line| line.split_whitespace().nth(1))
+            .map(|r| r.strip_prefix("refs/queue-lock/").unwrap_or(r).to_owned())
+            .collect(),
+    )
+}
+
+/// The lock ids currently on the forge (`refs/queue-lock/*` with the prefix removed), in `ls-remote` order. A
+/// failing `ls-remote` gives an EMPTY list here; taking the lock does not read it that way.
+pub fn lock_refs(git: &Gitq) -> Vec<String> {
+    try_lock_refs(git).unwrap_or_default()
 }
 
 /// Take the lock for `me`: `true` taken, `false` another active run holds it (or the push was refused, or another
 /// lock won the simultaneous push). Stale locks (their run is not active any more) are removed, saying so; a
 /// failing removal is ignored, as in the shell.
 pub fn lock_acquire<R: Run>(run: &mut R, git: &Gitq, me: &str) -> bool {
-    acquire_with(run, git, me, &lock_refs, &|| {})
+    acquire_with(run, git, me, &try_lock_refs, &|| {}) == Acquire::Taken
 }
 
 /// [`lock_acquire`] for the simultaneous-push case: `between` runs after the SHARED lock was
 /// read and before its creation is tried — the barrier sits exactly there, where a race
 /// lives, not at the per-id listing. Production passes a no-op. The proof driver uses it.
 pub fn acquire_race<R: Run>(run: &mut R, git: &Gitq, me: &str, between: &dyn Fn()) -> bool {
-    acquire_with(run, git, me, &lock_refs, between)
+    acquire_with(run, git, me, &try_lock_refs, between) == Acquire::Taken
 }
 
 fn acquire_with<R: Run>(
     run: &mut R,
     git: &Gitq,
     me: &str,
-    refs: &dyn Fn(&Gitq) -> Vec<String>,
+    refs: &dyn Fn(&Gitq) -> Option<Vec<String>>,
     between: &dyn Fn(),
-) -> bool {
-    // Evidence first, as before: a per-id lock of another active run is busy at once; a stale
+) -> Acquire {
+    // Evidence first, as before: a per-id lock of another working run is busy at once; a stale
     // one is removed. The shared lock's holder is read from its commit.
-    for other in refs(git) {
+    let Some(others) = refs(git) else {
+        run.say("the locks of the queue cannot be listed");
+        return Acquire::Unproven;
+    };
+    for other in others {
         if other == me {
             continue;
         }
-        if run.active(&other) {
+        let holder = run.holder(&other);
+        if holder != Holder::Ended {
             // A per-id lock has no commit read here; its tip is named by
             // the operator's own listing in the message.
             run.say_unreadable_holder(&UnreadableLock {
@@ -332,7 +384,7 @@ fn acquire_with<R: Run>(
                 commit: String::new(),
                 why: format!("the lock of run {other} is held by an active run"),
             });
-            return false;
+            return refused(holder);
         }
         run.say(&format!("removing the stale lock of run {other}"));
         git.push_delete(&other);
@@ -341,21 +393,21 @@ fn acquire_with<R: Run>(
         SharedLock::Free => {}
         SharedLock::Held { commit, holder } => {
             if holder == me {
-                return true;
+                return Acquire::Taken;
             }
-            if run.active(&holder) {
+            let state = run.holder(&holder);
+            if state != Holder::Ended {
                 run.say_unreadable_holder(&UnreadableLock {
                     refname: SHARED_REF.to_owned(),
                     commit: commit.clone(),
                     why: format!("the lock is held by run {holder}, which is still active"),
                 });
-                return false;
+                return refused(state);
             }
             run.say(&format!("removing the stale lock of run {holder}"));
             git.push_delete_shared(&commit);
-            // After the delete, read the lock AGAIN: only a fresh Free
-            // leads to the creation. A failed delete (the lock still
-            // stands, moved, or unreadable now) is busy.
+            // After the delete, read the lock AGAIN: only a fresh Free leads to the creation. The delete is
+            // leased on the commit read, so of two runs which saw the same stale lock one alone creates.
             match git.shared_lock() {
                 SharedLock::Free => {}
                 SharedLock::Held {
@@ -363,23 +415,33 @@ fn acquire_with<R: Run>(
                     holder: now_holder,
                 } => {
                     if now_holder == me {
-                        return true;
+                        return Acquire::Taken;
                     }
-                    let why = if now_commit == commit {
-                        format!("the stale lock of run {holder} could not be deleted, so it stays")
+                    let (why, answer) = if now_commit == commit {
+                        (
+                            format!(
+                                "the stale lock of run {holder} could not be deleted, so it stays"
+                            ),
+                            Acquire::Unproven,
+                        )
                     } else {
-                        format!("the lock moved while the stale lock of run {holder} was deleted")
+                        (
+                            format!(
+                                "the lock moved while the stale lock of run {holder} was deleted"
+                            ),
+                            refused(run.holder(&now_holder)),
+                        )
                     };
                     run.say_unreadable_holder(&UnreadableLock {
                         refname: SHARED_REF.to_owned(),
                         commit: now_commit,
                         why,
                     });
-                    return false;
+                    return answer;
                 }
                 SharedLock::Unreadable(unreadable) => {
                     run.say_unreadable_holder(&unreadable);
-                    return false;
+                    return Acquire::Unproven;
                 }
             }
         }
@@ -387,7 +449,7 @@ fn acquire_with<R: Run>(
             // Never create over an unreadable lock, never stale-take it:
             // say how to delete it by its lease, naming the full commit.
             run.say_unreadable_holder(&unreadable);
-            return false;
+            return Acquire::Unproven;
         }
     }
     // The race window: the shared lock was read above and its creation is tried below.
@@ -396,14 +458,27 @@ fn acquire_with<R: Run>(
     // One shared lock ref, created atomically: accepted only while it does not exist, so two
     // readers which both saw no lock cannot both win. The holder re-asking finds its own commit.
     let Some(commit) = git.lock_commit(me) else {
-        return false;
+        return Acquire::Unproven;
     };
     let lease = format!("--force-with-lease={SHARED_REF}:");
     let refspec = format!("{commit}:{SHARED_REF}");
     if git.run(&["push", "-q", &lease, "origin", &refspec]) == 0 {
-        return true;
+        return Acquire::Taken;
     }
-    matches!(git.shared_lock(), SharedLock::Held { holder, .. } if holder == me)
+    match git.shared_lock() {
+        SharedLock::Held { holder, .. } if holder == me => Acquire::Taken,
+        SharedLock::Held { holder, .. } => refused(run.holder(&holder)),
+        // no lock and yet no push: the forge does not take it
+        SharedLock::Free | SharedLock::Unreadable(_) => Acquire::Unproven,
+    }
+}
+
+/// What a lock held by another run is for this one: only a run seen working takes care of the queue.
+fn refused(holder: Holder) -> Acquire {
+    match holder {
+        Holder::Active => Acquire::Busy,
+        Holder::Ended | Holder::Unknown => Acquire::Unproven,
+    }
 }
 
 /// Release the lock of `run_id`. Swallows every error and says nothing (`2>/dev/null || true` in the shell).
@@ -416,6 +491,11 @@ pub fn lock_release(git: &Gitq, run_id: &str) {
     }
     let refspec = format!(":refs/queue-lock/{run_id}");
     let _ = git.run_quiet(&["push", "-q", "origin", &refspec]);
+}
+
+fn stranded<R: Run>(run: &mut R) -> i32 {
+    run.stranded();
+    STRANDED
 }
 
 /// The holder's loop (see the module documentation for the return codes). `hold_max` is the hold budget in seconds
@@ -432,8 +512,10 @@ pub fn lock_release(git: &Gitq, run_id: &str) {
 /// said is the number compared. `start` is read before the first acquire.
 pub fn queue_drain<R: Run>(run: &mut R, git: &Gitq, run_id: &str, hold_max: Option<i64>) -> i32 {
     let start = run.now();
-    if !lock_acquire(run, git, run_id) {
-        return 1;
+    match acquire_with(run, git, run_id, &try_lock_refs, &|| {}) {
+        Acquire::Taken => {}
+        Acquire::Busy => return BUSY,
+        Acquire::Unproven => return stranded(run),
     }
     run.cleanup();
     let mut rounds: u32 = 0;
@@ -441,17 +523,25 @@ pub fn queue_drain<R: Run>(run: &mut R, git: &Gitq, run_id: &str, hold_max: Opti
     loop {
         let refs = run.waiting();
         if refs.is_empty() {
+            let blind = run.blind();
             lock_release(git, run_id);
+            if blind {
+                return stranded(run);
+            }
             let refs = run.waiting();
             if refs.is_empty() {
+                if run.blind() {
+                    return stranded(run);
+                }
                 run.say("the queue is empty");
                 return 0;
             }
-            if !lock_acquire(run, git, run_id) {
+            match acquire_with(run, git, run_id, &try_lock_refs, &|| {}) {
+                Acquire::Taken => continue,
                 // Another run took over; it takes these refs.
-                return 0;
+                Acquire::Busy => return 0,
+                Acquire::Unproven => return stranded(run),
             }
-            continue;
         }
         let sig = format!("{} {}", refs.join(" "), run.signature());
         if sig == failed_sig {
@@ -586,7 +676,10 @@ mod tests {
             active: ids(&["abc", "7"]),
             said: Vec::new(),
         };
-        assert!(acquire_with(&mut holder, &git, "abc", &lock_refs, &|| {}));
+        assert_eq!(
+            acquire_with(&mut holder, &git, "abc", &try_lock_refs, &|| {}),
+            Acquire::Taken
+        );
         let mut run = FakeRun {
             active: ids(&["abc", "7"]),
             said: Vec::new(),
@@ -595,7 +688,10 @@ mod tests {
         // that read), then creates — and loses to the atomic create-only push.
         // Modelled by clearing the shared read through the real listing shape:
         // the holder is read back after the failed create and found active.
-        assert!(!acquire_with(&mut run, &git, "7", &lock_refs, &|| {}));
+        assert_eq!(
+            acquire_with(&mut run, &git, "7", &try_lock_refs, &|| {}),
+            Acquire::Busy
+        );
         assert_eq!(git.shared_lock().holder(), Some("abc"));
         assert_eq!(lock_refs(&git), Vec::<String>::new());
     }
