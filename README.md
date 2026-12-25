@@ -120,7 +120,9 @@ failure. The same holds when the lock cannot be taken although no working run ho
 round fails (nothing is built or rebuilt on an old picture). A dispatch carries no commit, so one whose answer is
 lost is sent again: at most three follow-up runs can start instead of one. After "main moved" a batch is rebuilt on a
 fresh read, at most three times in a round (then it waits for the next round); if main did not move, the round
-fails.
+fails. An entry whose tip only lost connections goes behind the others for the rest of
+the run, so that it does not hide them from a small batch. Before a run gives up it releases the lock and reads the
+queue again, as on an empty queue.
 
 ## `cidq run`
 

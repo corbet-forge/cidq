@@ -4603,3 +4603,145 @@ fn the_rebuilds_of_one_round_are_bounded() {
         "the next round takes it"
     );
 }
+
+/// The run, with something done right after its `at`-th signature: what arrives after the last read of a drain.
+struct AtSignature<'q, 'a> {
+    q: &'q mut QueueRun<'a>,
+    at: u32,
+    seen: u32,
+    then: Option<Box<dyn FnOnce()>>,
+}
+
+impl cidq::lock::Run for AtSignature<'_, '_> {
+    fn waiting(&mut self) -> Vec<String> {
+        self.q.waiting()
+    }
+    fn process(&mut self, refs: &[String]) -> bool {
+        cidq::lock::Run::process(self.q, refs)
+    }
+    fn signature(&mut self) -> String {
+        let signature = self.q.signature();
+        self.seen += 1;
+        if self.seen == self.at {
+            if let Some(then) = self.then.take() {
+                then();
+            }
+        }
+        signature
+    }
+    fn gave_up(&mut self, refs: &[String]) {
+        self.q.gave_up(refs);
+    }
+    fn handover(&mut self, refs: &[String]) {
+        self.q.handover(refs);
+    }
+    fn active(&mut self, run_id: &str) -> bool {
+        self.q.active(run_id)
+    }
+    fn blind(&mut self) -> bool {
+        self.q.blind()
+    }
+    fn stranded(&mut self) {
+        self.q.stranded();
+    }
+    fn say(&mut self, text: &str) {
+        self.q.say(text);
+    }
+}
+
+/// A tip pushed between the last read and the release of a run which gives up: its own run found the lock held.
+#[test]
+fn a_run_which_gives_up_looks_again_after_the_release() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let mut script = silent_reds(&[(1, ""), (2, "")], Some(TRANSIENT_LOG));
+    script
+        .runs
+        .push(run_json(30, "ci.yml", "success", &bref(3), ""));
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &lander);
+    cfg.attempt = 2;
+    let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg);
+    git_in(&f.work, &["checkout", "-q", "-B", "again", "main"]);
+    write(&f.work.join("a2.txt"), "again\n");
+    git_in(&f.work, &["add", "-A"]);
+    git_in(&f.work, &["commit", "-q", "-m", "a again"]);
+    let new_tip = git_in(&f.work, &["rev-parse", "HEAD"]);
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    let (work, pushed) = (f.work.clone(), new_tip.clone());
+    let mut run = AtSignature {
+        q: &mut q,
+        at: 2,
+        seen: 0,
+        then: Some(Box::new(move || {
+            git_in(
+                &work,
+                &[
+                    "push",
+                    "-q",
+                    "-f",
+                    "origin",
+                    &format!("{pushed}:refs/heads/queue/a"),
+                ],
+            );
+        })),
+    };
+    let gitq = cidq::lock::Gitq::in_dir(&f.work, "");
+    assert_eq!(cidq::lock::queue_drain(&mut run, &gitq, RUN_ID, None), 0);
+    assert!(
+        f.origin_ref("refs/heads/queue/a").is_none(),
+        "{}",
+        sink.joined()
+    );
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_none());
+}
+
+/// With a batch of one, the oldest entry which only loses connections goes behind the others.
+#[test]
+fn an_entry_which_only_loses_connections_does_not_hide_the_one_behind_it() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    f.add_queue("b", "b.txt", 2);
+    let lander = f.lander("ok");
+    // `a` twice, `b` green, then `a` twice again on the new main
+    let mut script = silent_reds(&[(1, ""), (2, ""), (4, ""), (5, "")], Some(TRANSIENT_LOG));
+    script
+        .runs
+        .push(run_json(30, "ci.yml", "success", &bref(3), ""));
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &lander);
+    cfg.max_batch = 1;
+    let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg);
+    let gitq = cidq::lock::Gitq::in_dir(&f.work, "");
+    assert_eq!(cidq::lock::queue_drain(&mut q, &gitq, RUN_ID, None), 0);
+    assert!(
+        f.origin_ref("refs/heads/queue/b").is_none(),
+        "landed: {}",
+        sink.joined()
+    );
+    assert!(f.origin_ref("refs/heads/queue/a").is_some(), "stays queued");
+}
+
+/// Two such entries: each is tried once on a picture, then the run gives up.
+#[test]
+fn two_entries_which_only_lose_connections_are_each_tried_once() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    f.add_queue("b", "b.txt", 2);
+    let lander = f.lander("ok");
+    let script = silent_reds(&[(1, ""), (2, ""), (3, ""), (4, "")], Some(TRANSIENT_LOG));
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &lander);
+    cfg.max_batch = 1;
+    cfg.attempt = 2;
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg);
+    let gitq = cidq::lock::Gitq::in_dir(&f.work, "");
+    assert_eq!(cidq::lock::queue_drain(&mut q, &gitq, RUN_ID, None), 0);
+    assert_eq!(forge.with(|s| s.dispatches.len()), 4, "{}", sink.joined());
+    assert!(f.origin_ref("refs/heads/queue/a").is_some());
+    assert!(f.origin_ref("refs/heads/queue/b").is_some());
+}

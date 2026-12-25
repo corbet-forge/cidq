@@ -284,6 +284,8 @@ pub struct RunState {
     pub main_red: bool,
     /// The last read of the queue failed, also at the last try.
     pub blind: bool,
+    /// The tips whose checks only lost connections in this drain: the other entries go first.
+    pub lost: std::collections::HashSet<String>,
     /// How often this round rebuilt a batch because main had moved.
     pub rebuilds: u32,
     /// This round left entries queued for a transport or machine fault, or anything else than a red main.
@@ -1227,10 +1229,17 @@ impl<'a> QueueRun<'a> {
 
     /// Fetch what the forge has now, tried [`DISPATCH_TRIES`] times. `false` leaves [`RunState::blind`] set.
     fn refresh(&mut self) -> bool {
+        self.read_fresh(|_| Some(())).is_some()
+    }
+
+    /// A fetch and then `read`, both tried [`DISPATCH_TRIES`] times. `None` leaves [`RunState::blind`] set.
+    fn read_fresh<T>(&mut self, mut read: impl FnMut(&mut Self) -> Option<T>) -> Option<T> {
         for attempt in 1..=DISPATCH_TRIES {
             if self.batch.fetch() == 0 {
-                self.state.blind = false;
-                return true;
+                if let Some(found) = read(self) {
+                    self.state.blind = false;
+                    return Some(found);
+                }
             }
             self.say_line(&format!(
                 "queue: the queue cannot be read (try {attempt} of {DISPATCH_TRIES})"
@@ -1240,7 +1249,20 @@ impl<'a> QueueRun<'a> {
             }
         }
         self.state.blind = true;
-        false
+        None
+    }
+
+    /// The tip of `origin/main`; `None` where git cannot say, which leaves [`RunState::blind`] set.
+    fn main_tip(&mut self) -> Option<String> {
+        let (code, out) = self
+            .git
+            .capture(&["rev-parse", "--verify", "-q", "origin/main"]);
+        let tip = out.trim();
+        if code != 0 || tip.is_empty() {
+            self.state.blind = true;
+            return None;
+        }
+        Some(tip.to_owned())
     }
 
     /// The lander said that main moved: the batch `sha`, built on main `base`, is built again, at most
@@ -1254,8 +1276,12 @@ impl<'a> QueueRun<'a> {
             out.fault = true;
             return out;
         }
-        let (_, now) = self.git.capture(&["rev-parse", "origin/main"]);
-        if now.trim() == base {
+        let Some(now) = self.main_tip() else {
+            self.state.fault = true;
+            out.fault = true;
+            return out;
+        };
+        if now == base {
             self.say_line(&format!(
                 "queue: the lander says main moved under {sha}, but main is where it was; the round fails"
             ));
@@ -1337,8 +1363,12 @@ impl<'a> QueueRun<'a> {
             out.fault = true;
             return out;
         }
-        let (_, main_out) = self.git.capture(&["rev-parse", "origin/main"]);
-        if sha == main_out.trim() {
+        let Some(base) = self.main_tip() else {
+            self.state.fault = true;
+            out.fault = true;
+            return out;
+        };
+        if sha == base {
             self.batch.landed_cleanup_at(&kept, &built);
             out.kept.extend(kept.iter().cloned());
             return out;
@@ -1554,7 +1584,7 @@ impl<'a> QueueRun<'a> {
             }
             if lrc == 3 {
                 self.say_notice(&cidn::Notice::MainMoved);
-                out.fold(self.rebuild(&kept, &sha, main_out.trim()));
+                out.fold(self.rebuild(&kept, &sha, &base));
                 return out;
             }
             self.say_notice(&cidn::Notice::LanderRefused { exit: lrc });
@@ -1659,8 +1689,11 @@ impl<'a> QueueRun<'a> {
         if logs == ci::RedLogs::Judged {
             self.clear_time_marks(&kept);
         }
-        let (_, main_tip) = self.git.capture(&["rev-parse", "origin/main"]);
-        let main_tip = main_tip.trim().to_owned();
+        let Some(main_tip) = self.main_tip() else {
+            self.state.fault = true;
+            out.fault = true;
+            return out;
+        };
         if self.verdict_of(&main_tip, "main") == CiVerdict::Failure {
             let short: String = main_tip.chars().take(7).collect();
             self.say_notice(&cidn::Notice::MainRed {
@@ -1723,9 +1756,12 @@ impl<'a> QueueRun<'a> {
             return out;
         }
         println!(
-            "queue: no verdict for {}: connections were lost again; it stays queued",
+            "queue: no verdict for {}: connections were lost again; it stays queued, behind the others",
             kept.join(" ")
         );
+        if let Some(sha) = kept.first().and_then(|e| self.batch.queue_sha(e)) {
+            self.state.lost.insert(sha);
+        }
         self.state.fault = true;
         out.fault = true;
         out
@@ -2009,14 +2045,8 @@ impl<'a> QueueRun<'a> {
 
 impl LockRun for QueueRun<'_> {
     fn waiting(&mut self) -> Vec<String> {
-        if self.refresh() {
-            if let Some(refs) = self.batch.try_waiting() {
-                self.state.blind = false;
-                return refs;
-            }
-            self.state.blind = true;
-        }
-        Vec::new()
+        self.read_fresh(|run| run.batch.try_waiting_after(&run.state.lost))
+            .unwrap_or_default()
     }
 
     fn blind(&mut self) -> bool {
@@ -2063,14 +2093,17 @@ impl LockRun for QueueRun<'_> {
     }
 
     fn signature(&mut self) -> String {
-        let (_, main) = self.git.capture(&["rev-parse", "origin/main"]);
-        let (_, tips) = self.git.capture(&[
+        let main = self.main_tip().unwrap_or_default();
+        let (code, tips) = self.git.capture(&[
             "for-each-ref",
             "--format=%(refname:strip=4)=%(objectname)",
             "refs/remotes/origin/queue/",
         ]);
+        if code != 0 {
+            self.state.blind = true;
+        }
         let tips: Vec<&str> = tips.lines().collect();
-        format!("{} {}", main.trim(), tips.join(" "))
+        format!("{main} {}", tips.join(" "))
     }
 
     fn gave_up(&mut self, refs: &[String]) {

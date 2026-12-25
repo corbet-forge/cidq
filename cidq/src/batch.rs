@@ -197,7 +197,16 @@ impl<'a> Batch<'a> {
 
     /// [`Batch::waiting`], `None` when the listing failed.
     pub fn try_waiting(&self) -> Option<Vec<String>> {
-        let fmt = "%(refname:strip=4)";
+        self.try_waiting_after(&Default::default())
+    }
+
+    /// [`Batch::try_waiting`] with every entry whose tip is in `behind` after all others, before the batch is cut to
+    /// its size.
+    pub fn try_waiting_after(
+        &self,
+        behind: &std::collections::HashSet<String>,
+    ) -> Option<Vec<String>> {
+        let fmt = "%(objectname) %(refname:strip=4)";
         let (code, out) = self.git.capture(&[
             "for-each-ref",
             "--sort=committerdate",
@@ -207,11 +216,9 @@ impl<'a> Batch<'a> {
         if code != 0 {
             return None;
         }
-        let mut refs: Vec<String> = out
-            .lines()
-            .map(str::to_owned)
-            .filter(|l| !l.is_empty())
-            .collect();
+        let mut tips: Vec<(&str, &str)> = out.lines().filter_map(|l| l.split_once(' ')).collect();
+        tips.sort_by_key(|(sha, _)| behind.contains(*sha));
+        let mut refs: Vec<String> = tips.into_iter().map(|(_, name)| name.to_owned()).collect();
         refs.truncate(self.cfg.max_batch);
         Some(refs)
     }

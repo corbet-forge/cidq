@@ -470,7 +470,18 @@ fn acquire_with<R: Run>(
     }
     match git.shared_lock() {
         SharedLock::Held { holder, .. } if holder == me => Acquire::Taken,
-        SharedLock::Held { holder, .. } => refused(run.holder(&holder)),
+        SharedLock::Held { commit, holder } => {
+            let state = run.holder(&holder);
+            // a holder which nothing is known of: name the command which frees its lock
+            if state != Holder::Active {
+                run.say_unreadable_holder(&UnreadableLock {
+                    refname: SHARED_REF.to_owned(),
+                    commit,
+                    why: held_why(&holder, state),
+                });
+            }
+            refused(state)
+        }
         // no lock and yet no push: the forge does not take it
         SharedLock::Free | SharedLock::Unreadable(_) => Acquire::Unproven,
     }
@@ -510,16 +521,61 @@ fn stranded<R: Run>(run: &mut R) -> i32 {
     STRANDED
 }
 
+/// What the drain does after it released the lock and looked again.
+enum Look {
+    /// The lock is taken again: the picture changed while it was still held.
+    Again,
+    /// The queue reads as `same` says it did: these refs.
+    Same(Vec<String>),
+    /// The drain ends with this code.
+    Done(i32),
+}
+
+/// Release the lock and read the queue once more: what was pushed between the last read and the release started a
+/// run which found the lock held and ended, so only this look can see it. Where the queue differs from what `same`
+/// describes, the lock is taken again. Every way of the drain which ends by releasing the lock goes through here;
+/// a hand-over does not, since it starts a run of its own.
+fn release_and_look<R: Run>(
+    run: &mut R,
+    git: &Gitq,
+    run_id: &str,
+    same: &dyn Fn(&mut R, &[String]) -> bool,
+) -> Look {
+    lock_release(git, run_id);
+    let refs = run.waiting();
+    if run.blind() {
+        return Look::Done(stranded(run));
+    }
+    let same = same(run, &refs);
+    if run.blind() {
+        return Look::Done(stranded(run));
+    }
+    if same {
+        return Look::Same(refs);
+    }
+    match acquire_with(run, git, run_id, &try_lock_refs, &|| {}) {
+        Acquire::Taken => Look::Again,
+        // Another run took over; it takes these refs.
+        Acquire::Busy => Look::Done(0),
+        Acquire::Unproven => Look::Done(stranded(run)),
+    }
+}
+
+/// What a failure is remembered by.
+fn picture<R: Run>(run: &mut R, refs: &[String]) -> String {
+    format!("{} {}", refs.join(" "), run.signature())
+}
+
 /// The holder's loop (see the module documentation for the return codes). `hold_max` is the hold budget in seconds
 /// (`None`: no budget), read by the caller through [`hold_max`].
 ///
-/// The order of the checks in a round with refs, as in the shell: (1) the same picture as the last failure
-/// (refs and signature) releases, calls [`Run::gave_up`] and returns — before the round counter, so such a round
+/// The order of the checks in a round with refs, as in the shell: (1) a picture (refs and signature) which failed
+/// since the last success releases, looks again and, unchanged, calls [`Run::gave_up`] and returns — before the round counter, so such a round
 /// is not counted; (2) the round counter: 50 rounds run, the 51st hands over; (3) the hold budget, only after the
 /// cap and never before the first [`Run::process`], or a clean-up that alone outlasts the budget would hand over in
 /// every run and nothing would ever be processed — `now - start >= budget` hands over (`>=`: a budget equal to the
 /// elapsed time hands over); (4)
-/// [`Run::process`]: success clears the failed signature, failure stores this round's. The shell reads the clock
+/// [`Run::process`]: success clears the failed pictures, failure adds this round's. The shell reads the clock
 /// twice when the budget is over (once for the test, once for the message); here it is read once, so the number
 /// said is the number compared. `start` is read before the first acquire.
 pub fn queue_drain<R: Run>(run: &mut R, git: &Gitq, run_id: &str, hold_max: Option<i64>) -> i32 {
@@ -531,35 +587,38 @@ pub fn queue_drain<R: Run>(run: &mut R, git: &Gitq, run_id: &str, hold_max: Opti
     }
     run.cleanup();
     let mut rounds: u32 = 0;
-    let mut failed_sig = String::new();
+    // Every picture which failed since the last success: the same one again is not tried again.
+    let mut failed: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
         let refs = run.waiting();
         if refs.is_empty() {
-            let blind = run.blind();
-            lock_release(git, run_id);
-            if blind {
+            if run.blind() {
+                lock_release(git, run_id);
                 return stranded(run);
             }
-            let refs = run.waiting();
-            if refs.is_empty() {
-                if run.blind() {
-                    return stranded(run);
+            match release_and_look(run, git, run_id, &|_, refs| refs.is_empty()) {
+                Look::Again => continue,
+                Look::Same(_) => {
+                    run.say("the queue is empty");
+                    return 0;
                 }
-                run.say("the queue is empty");
-                return 0;
-            }
-            match acquire_with(run, git, run_id, &try_lock_refs, &|| {}) {
-                Acquire::Taken => continue,
-                // Another run took over; it takes these refs.
-                Acquire::Busy => return 0,
-                Acquire::Unproven => return stranded(run),
+                Look::Done(code) => return code,
             }
         }
-        let sig = format!("{} {}", refs.join(" "), run.signature());
-        if sig == failed_sig {
+        let sig = picture(run, &refs);
+        if run.blind() {
             lock_release(git, run_id);
-            run.gave_up(&refs);
-            return 0;
+            return stranded(run);
+        }
+        if failed.contains(&sig) {
+            match release_and_look(run, git, run_id, &|run, refs| picture(run, refs) == sig) {
+                Look::Again => continue,
+                Look::Same(refs) => {
+                    run.gave_up(&refs);
+                    return 0;
+                }
+                Look::Done(code) => return code,
+            }
         }
         rounds += 1;
         if rounds > 50 {
@@ -587,9 +646,9 @@ pub fn queue_drain<R: Run>(run: &mut R, git: &Gitq, run_id: &str, hold_max: Opti
             return stranded(run);
         }
         if ok {
-            failed_sig.clear();
+            failed.clear();
         } else {
-            failed_sig = sig;
+            failed.insert(sig);
         }
     }
 }
