@@ -983,7 +983,7 @@ fn two_green_land_in_one_batch() {
 
 #[test]
 fn conflict_rejects_the_second_ref_and_lands_the_first() {
-    // a and b both rewrite f.txt differently: b conflicts with a in the batch and is rejected; a lands.
+    // a and b both rewrite f.txt differently: a lands, so b conflicts with main and is rejected.
     let f = Fixture::new();
     git_in(&f.work, &["checkout", "-q", "-B", "a", "main"]);
     write(&f.work.join("f.txt"), "a\n");
@@ -5396,4 +5396,33 @@ fn a_dead_holder_is_no_success_after_the_time_limit_of_the_workflow() {
         assert_eq!(drain(&mut q, &f, None), code, "{dir} {minutes}");
         assert_eq!(f.origin_ref("refs/meta/queue-lock"), Some(held));
     }
+}
+
+/// `a` is bad, `b` is good and changes the same line: `a` never lands, so the conflict with it is none.
+#[test]
+fn a_conflict_with_an_entry_which_does_not_land_rejects_nobody() {
+    let f = Fixture::new();
+    f.add_queue("a", "same.txt", 1);
+    f.add_queue("b", "same.txt", 2);
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(
+        &f,
+        Script::default(),
+        &sink,
+        &clock,
+        cfg_for(&f, &f.lander("ok")),
+    );
+    answer_by_entries(&sink, &forge, |entries| {
+        if entries == "a" {
+            REAL_FAIL
+        } else {
+            "green"
+        }
+    });
+    assert_eq!(drain(&mut q, &f, None), 0);
+    assert!(rejected(&f, "a"), "{}", sink.joined());
+    assert!(landed(&f, "b"), "{}", sink.joined());
+    // Never both in one batch: what lands was checked as it is.
+    assert_eq!(batches(&sink), ["a", "b"]);
 }

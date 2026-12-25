@@ -255,6 +255,12 @@ fn signed_fixture() -> Fixture {
     f
 }
 
+/// Main takes `sig1`, so `sig2` cannot fast-forward any more.
+fn land_sig1(f: &Fixture) {
+    git_in(&f.work, &["push", "-q", "origin", "sig1:refs/heads/main"]);
+    f.fetch();
+}
+
 fn signed_cfg() -> BatchConfig {
     BatchConfig::new(SIGNED, "", 20)
 }
@@ -298,14 +304,20 @@ fn signed_ref_is_ordered_first_then_plain_merges() {
 }
 
 #[test]
-fn second_signed_ref_off_the_same_main_is_rejected() {
-    // Case 3: two signed refs off the same main: the second cannot fast-forward and is rejected
-    // with the rebase text; the rejected ref is not in the batch.
+fn second_signed_ref_off_the_same_main_is_rejected_once_the_first_landed() {
+    // Case 3: two signed refs off the same main: the second cannot fast-forward. While the first has
+    // not landed it is left for later, then it is rejected with the rebase text.
     let f = signed_fixture();
     let sink = TestSink::default();
     let mut b = f.batch(&sink, signed_cfg());
     let kept = b.build(&["sig1".to_owned(), "sig2".to_owned()]);
     assert_eq!(names(&kept), "sig1");
+    assert_eq!(b.take_later(), ["sig2"]);
+    assert!(sink.joined().is_empty(), "nothing said: {}", sink.joined());
+    assert!(f.origin_ref("refs/heads/queue/sig2").is_some());
+    land_sig1(&f);
+    assert!(b.build(&["sig2".to_owned()]).is_empty());
+    assert!(b.take_later().is_empty());
     assert!(
         sink.joined()
             .contains(&format!("queue: REJECTED queue/sig2: {SIGNED_REASON}")),
@@ -1055,14 +1067,15 @@ fn a_refused_rejection_inside_build_is_failure_not_success() {
     );
     let sink = TestSink::default();
     let mut b = f.batch(&sink, signed_cfg());
-    // sig2 cannot fast-forward onto sig1: it is rejected, but the forge refuses the rename.
-    let kept = b.build(&["sig1".to_owned(), "sig2".to_owned()]);
+    // sig2 cannot fast-forward onto main: it is rejected, but the forge refuses the rename.
+    land_sig1(&f);
+    let kept = b.build(&["plain1".to_owned(), "sig2".to_owned()]);
     assert_eq!(
         b.build_refused(),
         ["sig2"],
         "a refused rejection is handed up through the build, not emptiness as success"
     );
-    assert_eq!(kept, ["sig1"], "the kept entry still builds: {kept:?}");
+    assert_eq!(kept, ["plain1"], "the kept entry still builds: {kept:?}");
     assert!(f.origin_ref("refs/heads/queue/sig2").is_some());
     assert!(f.origin_ref("refs/heads/queue-rejected/sig2").is_none());
     assert!(
@@ -1074,7 +1087,8 @@ fn a_refused_rejection_inside_build_is_failure_not_success() {
     let f2 = signed_fixture();
     let sink2 = TestSink::default();
     let mut b2 = f2.batch(&sink2, signed_cfg());
-    let kept2 = b2.build(&["sig1".to_owned(), "sig2".to_owned()]);
+    land_sig1(&f2);
+    let kept2 = b2.build(&["plain1".to_owned(), "sig2".to_owned()]);
     assert!(
         b2.build_refused().is_empty(),
         "no refusal without one: {kept2:?}"
@@ -1418,7 +1432,8 @@ fn a_refused_reason_is_named_and_the_entry_still_rejected() {
     );
     let sink = TestSink::default();
     let mut b = f.batch(&sink, signed_cfg());
-    b.build(&["sig1".to_owned(), "sig2".to_owned()]);
+    land_sig1(&f);
+    b.build(&["sig2".to_owned()]);
     assert_eq!(b.unwritten_reasons(), ["sig2".to_owned()]);
     assert!(f.origin_ref("refs/heads/queue-rejected/sig2").is_some());
 }

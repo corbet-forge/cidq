@@ -1350,7 +1350,17 @@ impl<'a> QueueRun<'a> {
                 .hold_max
                 .is_some_and(|budget| budget > 0 && held >= budget);
         if refs.is_empty() || !(spent || self.state.runners_dead) {
-            return self.process_inner(refs);
+            let mut later = Vec::new();
+            let mut out = self.process_inner(refs, &mut later);
+            // What conflicts with an entry of that batch: whether that one landed is known now.
+            if !later.is_empty() {
+                self.say_line(&format!(
+                    "queue: {} did not fit beside the batch before; tried on main now",
+                    later.join(" ")
+                ));
+                out.fold(self.process(&later));
+            }
+            return out;
         }
         println!(
             "queue: {} not tried any more in this run: {}",
@@ -1454,7 +1464,8 @@ impl<'a> QueueRun<'a> {
         self.process(refs_in).ok()
     }
 
-    fn process_inner(&mut self, refs_in: &[String]) -> RoundOutcome {
+    /// `later` takes the entries which are left out of the batch for another entry in it.
+    fn process_inner(&mut self, refs_in: &[String], later: &mut Vec<String>) -> RoundOutcome {
         let mut out = RoundOutcome::default();
         if refs_in.is_empty() {
             return out;
@@ -1486,6 +1497,7 @@ impl<'a> QueueRun<'a> {
             return out;
         }
         let kept = self.batch.build(&refs);
+        *later = self.batch.take_later();
         self.state.kept = kept.clone();
         // One refused rejection (the forge refused its rename, so it stays queued)
         // must not abort the kept entries: they are checked and landed, and the

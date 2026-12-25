@@ -137,6 +137,8 @@ pub struct Batch<'a> {
     unwritten: Vec<String>,
     /// The entries of the last [`Batch::build`] whose rejection the forge refused.
     refused: Vec<String>,
+    /// The entries the last [`Batch::build`] left out because they conflict with an entry before them.
+    later: Vec<String>,
 }
 
 impl<'a> Batch<'a> {
@@ -150,6 +152,7 @@ impl<'a> Batch<'a> {
             cfg,
             unwritten: Vec::new(),
             refused: Vec::new(),
+            later: Vec::new(),
             stderr_sink: Box::new(|line| {
                 let _ = writeln!(std::io::stderr(), "{line}");
             }),
@@ -174,6 +177,7 @@ impl<'a> Batch<'a> {
             cfg,
             unwritten: Vec::new(),
             refused: Vec::new(),
+            later: Vec::new(),
             stderr_sink: Box::new(gone),
         }
     }
@@ -607,6 +611,22 @@ impl<'a> Batch<'a> {
         &self.refused
     }
 
+    /// The entries the last build left out: they conflict with an entry which is in the batch, which says nothing
+    /// about them while that one has not landed. They wait for a batch of their own.
+    pub fn take_later(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.later)
+    }
+
+    /// `entry` cannot be put on what the batch holds. With nothing `kept` before it that is main itself, and it is
+    /// rejected; else it is left for later, when fewer are before it.
+    fn does_not_fit(&mut self, entry: &str, kept: &[String], reason: &cidn::Reason) {
+        if !kept.is_empty() {
+            self.later.push(entry.to_owned());
+        } else if !self.reject(entry, reason) {
+            self.refuse(entry);
+        }
+    }
+
     /// Record a rejection the forge refused during a build.
     fn refuse(&mut self, entry: &str) {
         if !self.refused.iter().any(|e| e == entry) {
@@ -615,10 +635,12 @@ impl<'a> Batch<'a> {
     }
 
     /// `build REF...`: the batch on branch `batch`, signed refs first. Returns the kept refs in batch
-    /// order. Conflicting refs are rejected; a ref main already holds is dropped. A rejection the
+    /// order. Refs which conflict with main are rejected, those which conflict with a ref before them are
+    /// handed up through [`Batch::take_later`]; a ref main already holds is dropped. A rejection the
     /// forge refuses is handed up through [`Batch::build_refused`].
     pub fn build(&mut self, refs: &[String]) -> Vec<String> {
         self.refused.clear();
+        self.later.clear();
         let _ = self
             .git
             .run(&["checkout", "-q", "-B", "batch", "origin/main"]);
@@ -663,13 +685,9 @@ impl<'a> Batch<'a> {
                     && self.git.run_silent(&["merge", "-q", "--ff-only", &target]) == 0;
                 if ff {
                     kept.push(r.clone());
-                } else if !self.reject(
-                    r,
-                    &cidn::Reason::SignedPaths {
-                        paths: self.cfg.signed_paths.clone(),
-                    },
-                ) {
-                    self.refuse(r);
+                } else {
+                    let paths = self.cfg.signed_paths.clone();
+                    self.does_not_fit(r, &kept, &cidn::Reason::SignedPaths { paths });
                 }
                 continue;
             }
@@ -683,9 +701,7 @@ impl<'a> Batch<'a> {
             } else {
                 let _ = self.git.run_quiet(&["merge", "--abort"]);
                 self.reset_hard();
-                if !self.reject(r, &cidn::Reason::Conflict) {
-                    self.refuse(r);
-                }
+                self.does_not_fit(r, &kept, &cidn::Reason::Conflict);
             }
         }
         if !kept.is_empty() {
