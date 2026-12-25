@@ -163,6 +163,12 @@ struct Script {
     runs_unreadable: bool,
     /// Run ids whose jobs listing answers 500.
     jobs_unreadable: Vec<u64>,
+    /// Branch heads a `branch_head` read answers with (keyed by branch name); a branch absent here has no head.
+    branch_heads: BTreeMap<String, String>,
+    /// Commit statuses of the batch commit: (context, description) pairs the `statuses` read answers with.
+    statuses: Vec<(String, String)>,
+    /// The statuses listing answers 500.
+    statuses_unreadable: bool,
 }
 
 struct Scripted {
@@ -236,13 +242,52 @@ impl cidf::http::Http for ScriptedHttp {
         let mut state = self.inner.lock().unwrap();
         let _ = &state;
         // repos/{owner}/{name}/actions/...
+        let owned_branch = if seg.len() >= 5 && seg[0] == "repos" && seg[3] == "branches" {
+            seg[4..].join("/")
+        } else {
+            String::new()
+        };
         let rest: &[&str] = if seg.len() >= 5 && seg[0] == "repos" && seg[3] == "actions" {
             &seg[4..]
+        } else if seg.len() >= 6 && seg[0] == "repos" && seg[3] == "commits" && seg[5] == "statuses"
+        {
+            &["statuses", seg[4]]
+        } else if !owned_branch.is_empty() {
+            &["branch", owned_branch.as_str()]
         } else {
             &[]
         };
         let post = request.method == Method::Post;
         match (post, rest) {
+            (false, ["branch", name]) => match state.branch_heads.get(*name) {
+                Some(head) => Ok(answer(
+                    request,
+                    200,
+                    json!({"name": name, "commit": {"id": head}}),
+                )),
+                None => Ok(not_found(request, "branch")),
+            },
+            (false, ["statuses", _sha]) => {
+                if state.statuses_unreadable {
+                    return Ok(answer(
+                        request,
+                        500,
+                        json!({"message": "unreadable on purpose"}),
+                    ));
+                }
+                let items: Vec<Value> = state
+                    .statuses
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (context, description))| {
+                        json!({
+                            "id": (i + 1) as i64, "state": "pending", "context": context,
+                            "description": description, "created_at": "2026-01-01T00:00:00Z",
+                        })
+                    })
+                    .collect();
+                Ok(answer(request, 200, json!(items)))
+            }
             (false, ["runs"]) => {
                 let (list, total) = if let Some(status) = q.get("status") {
                     if status == "running" && state.running_unreadable {
@@ -382,6 +427,15 @@ fn hr(id: u64, workflow: &str, status: &str, prettyref: &str) -> Value {
     json!({"id": id, "workflow_id": workflow, "status": status, "prettyref": prettyref, "commit_sha": SHA})
 }
 
+/// One run as the queue's own dispatch leaves it: dispatched event, the full batch ref in the payload.
+fn dispatched(id: u64, workflow: &str, prettyref: &str) -> Value {
+    json!({
+        "id": id, "workflow_id": workflow, "status": "running", "prettyref": prettyref,
+        "commit_sha": SHA, "event": "workflow_dispatch",
+        "event_payload": json!({"ref": format!("refs/heads/{prettyref}")}).to_string(),
+    })
+}
+
 fn o(
     id: u64,
     workflow: &str,
@@ -492,9 +546,15 @@ fn stalled_needs_two_consecutive_polls() {
 fn case_2_a_failed_job_is_red_at_once_and_cancels_only_the_batch_run() {
     let mut script = Script::default();
     script.runs = vec![
-        hr(7, "ci.yml", "running", "queue-batch/9-1"),
+        dispatched(7, "ci.yml", "queue-batch/9-1"),
         hr(8, "ci.yml", "running", "hold/demo/x"),
     ];
+    script
+        .branch_heads
+        .insert("queue-batch/9-1".to_owned(), SHA.to_owned());
+    script
+        .statuses
+        .push(("queue".to_owned(), "in batch queue-batch/9-1".to_owned()));
     script.jobs.insert(
         7,
         vec![
@@ -608,6 +668,76 @@ fn case_2_a_failed_job_is_red_at_once_and_cancels_only_the_batch_run() {
         &mut said3.sink(),
     );
     assert_eq!(outcome.code(), 1);
+    assert!(forge.with(|s| s.cancelled.clone()).is_empty());
+}
+
+/// Only the queue's own dispatch on the full batch ref is verified as the batch's run and
+/// cancelled: a tag of the same short name, an unrelated push, a payload naming another ref,
+/// a batch ref which is not the queue's (no branch head, no `in batch` record), and a record
+/// that cannot be read all keep their runs.
+#[test]
+fn only_a_verified_dispatched_batch_run_is_cancelled() {
+    let batch = "queue-batch/9-1";
+    let mut push = dispatched(7, "ci.yml", batch);
+    push["event"] = json!("push");
+    let mut tag_run = dispatched(8, "ci.yml", batch);
+    tag_run["event_payload"] = json!(json!({"ref": "refs/tags/queue-batch/9-1"}).to_string());
+    let mut short_payload = dispatched(9, "ci.yml", batch);
+    short_payload["event_payload"] = json!(json!({"ref": batch}).to_string());
+    let mut other_ref = dispatched(10, "ci.yml", batch);
+    other_ref["event_payload"] = json!(json!({"ref": "refs/heads/other"}).to_string());
+    let mut missing_payload = dispatched(11, "ci.yml", batch);
+    missing_payload["event_payload"] = json!(json!({}).to_string());
+    let mut script = Script::default();
+    script.runs = vec![
+        dispatched(1, "ci.yml", batch),
+        push,
+        tag_run,
+        short_payload,
+        other_ref,
+        missing_payload,
+    ];
+    script.branch_heads.insert(batch.to_owned(), SHA.to_owned());
+    script
+        .statuses
+        .push(("queue".to_owned(), format!("in batch {batch}")));
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    assert!(cancel_runs(&*api, &repo(), SHA, batch).len() == 1);
+    assert_eq!(forge.with(|s| s.cancelled.clone()), vec![1]);
+
+    // The batch ref is not ours: no branch head names the commit and no record names the batch.
+    forge.with(|s| {
+        s.cancelled.clear();
+        s.branch_heads.clear();
+        s.statuses.clear();
+    });
+    assert!(cancel_runs(&*api, &repo(), SHA, batch).is_empty());
+    assert!(forge.with(|s| s.cancelled.clone()).is_empty());
+
+    // Only the branch head: the record the queue wrote is missing.
+    forge.with(|s| {
+        s.branch_heads.insert(batch.to_owned(), SHA.to_owned());
+    });
+    assert!(cancel_runs(&*api, &repo(), SHA, batch).is_empty());
+    assert!(forge.with(|s| s.cancelled.clone()).is_empty());
+
+    // Only the record: the branch head moved to another commit.
+    forge.with(|s| {
+        s.branch_heads
+            .insert(batch.to_owned(), SHA_OTHER.to_owned());
+        s.statuses
+            .push(("queue".to_owned(), format!("in batch {batch}")));
+    });
+    assert!(cancel_runs(&*api, &repo(), SHA, batch).is_empty());
+    assert!(forge.with(|s| s.cancelled.clone()).is_empty());
+
+    // The record cannot be read: nothing verifies.
+    forge.with(|s| {
+        s.branch_heads.insert(batch.to_owned(), SHA.to_owned());
+        s.statuses_unreadable = true;
+    });
+    assert!(cancel_runs(&*api, &repo(), SHA, batch).is_empty());
     assert!(forge.with(|s| s.cancelled.clone()).is_empty());
 }
 

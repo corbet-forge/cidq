@@ -248,6 +248,16 @@ struct Script {
     /// Sequence per (sha,ref) listing: answers consumed in order, last repeats. Used for transient-then-green.
     run_seq: BTreeMap<String, Vec<Vec<Value>>>,
     run_seq_at: BTreeMap<String, usize>,
+    /// Branch heads a `branch_head` read answers with (keyed by branch name); absent is 404.
+    branch_heads: BTreeMap<String, String>,
+    /// Commit statuses of a sha: (context, description) pairs the `statuses` read answers with.
+    by_sha_statuses: BTreeMap<String, Vec<(String, String)>>,
+    /// The statuses listing answers 500.
+    statuses_unreadable: bool,
+    /// The runs listing for a sha answers 500 (used for a dead batch's unreadable listing).
+    runs_unreadable_sha: Option<String>,
+    /// Run ids whose jobs listing answers 500.
+    jobs_unreadable: Vec<u64>,
 }
 
 struct ScriptedForge {
@@ -305,6 +315,15 @@ fn run_json(id: u64, workflow: &str, status: &str, prettyref: &str, sha: &str) -
     json!({"id": id, "workflow_id": workflow, "status": status, "prettyref": prettyref, "commit_sha": sha, "event": "push"})
 }
 
+/// One run as the queue's own dispatch leaves it: dispatched event, the full batch ref in the payload.
+fn dispatched_json(id: u64, workflow: &str, status: &str, prettyref: &str, sha: &str) -> Value {
+    json!({
+        "id": id, "workflow_id": workflow, "status": status, "prettyref": prettyref,
+        "commit_sha": sha, "event": "workflow_dispatch",
+        "event_payload": json!({"ref": format!("refs/heads/{prettyref}")}).to_string(),
+    })
+}
+
 fn job_json(id: u64, run_id: u64, name: &str, status: &str) -> Value {
     json!({"id": id, "name": name, "status": status, "run_id": run_id})
 }
@@ -335,17 +354,68 @@ impl cidf::http::Http for ForgeHttp {
             q.insert(k.to_owned(), v.to_owned());
         }
         let seg: Vec<&str> = path.trim_matches('/').split('/').collect();
+        let owned_branch = if seg.len() >= 5 && seg[0] == "repos" && seg[3] == "branches" {
+            seg[4..].join("/")
+        } else {
+            String::new()
+        };
         let rest: &[&str] = if seg.len() >= 5 && seg[0] == "repos" && seg[3] == "actions" {
             &seg[4..]
+        } else if seg.len() >= 6 && seg[0] == "repos" && seg[3] == "commits" && seg[5] == "statuses"
+        {
+            &["statuses", seg[4]]
         } else if seg.len() >= 4 && seg[0] == "repos" && seg[3] == "statuses" {
             &["statuses", seg[4]]
+        } else if !owned_branch.is_empty() {
+            &["branch", owned_branch.as_str()]
         } else {
             &[]
         };
         let mut state = self.inner.lock().unwrap();
         let post = request.method == Method::Post;
         match (post, rest) {
+            (false, ["branch", name]) => match state.branch_heads.get(*name) {
+                Some(head) => Ok(answer(
+                    request,
+                    200,
+                    json!({"name": name, "commit": {"id": head}}),
+                )),
+                None => Ok(not_found(request, "branch")),
+            },
+            (false, ["statuses", sha]) => {
+                if state.statuses_unreadable {
+                    return Ok(answer(
+                        request,
+                        500,
+                        json!({"message": "unreadable on purpose"}),
+                    ));
+                }
+                let items: Vec<Value> = state
+                    .by_sha_statuses
+                    .get(*sha)
+                    .cloned()
+                    .unwrap_or_default()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (context, description))| {
+                        json!({
+                            "id": (i + 1) as i64, "state": "pending", "context": context,
+                            "description": description, "created_at": "2026-01-01T00:00:00Z",
+                        })
+                    })
+                    .collect();
+                Ok(answer(request, 200, json!(items)))
+            }
             (false, ["runs"]) => {
+                if state.runs_unreadable_sha.is_some()
+                    && state.runs_unreadable_sha.as_deref() == q.get("head_sha").map(String::as_str)
+                {
+                    return Ok(answer(
+                        request,
+                        500,
+                        json!({"message": "unreadable on purpose"}),
+                    ));
+                }
                 // Narrow by head_sha and (when the caller narrowed by status) by that status word.
                 let status_q = q.get("status").cloned();
                 let all: Vec<Value> = if let Some(sha) = q.get("head_sha") {
@@ -413,6 +483,13 @@ impl cidf::http::Http for ForgeHttp {
                 let Some(run_id) = id.parse::<u64>().ok() else {
                     return Ok(not_found(request, "run"));
                 };
+                if state.jobs_unreadable.contains(&run_id) {
+                    return Ok(answer(
+                        request,
+                        500,
+                        json!({"message": "unreadable on purpose"}),
+                    ));
+                }
                 let jobs = state.jobs.get(&run_id).cloned().unwrap_or_default();
                 Ok(answer(request, 200, json!(jobs)))
             }
@@ -1824,8 +1901,13 @@ fn a_rejected_single_ref_is_told_every_reason() {
     let mut script = Script::default();
     script.runs = vec![
         run_json(7, "fleet.yml", "failure", &bref(1), &tip),
-        run_json(8, "gate.yml", "running", &bref(1), &tip),
+        dispatched_json(8, "gate.yml", "running", &bref(1), &tip),
     ];
+    script.branch_heads.insert(bref(1), tip.clone());
+    script.by_sha_statuses.insert(
+        tip.clone(),
+        vec![("queue".to_owned(), format!("in batch {}", bref(1)))],
+    );
     script
         .jobs
         .insert(7, vec![job_json(71, 7, "fleet", "failure")]);
@@ -2028,13 +2110,21 @@ fn the_checks_of_a_batch_whose_queue_run_is_gone_are_cancelled_and_no_others() {
     }
     let mut script = Script::default();
     for (id, r) in [(11, "100-1"), (12, "200-1"), (13, "300-1"), (14, "by-hand")] {
-        script.runs.push(run_json(
+        script.runs.push(dispatched_json(
             id,
             "ci.yml",
             "running",
             &format!("queue-batch/{r}"),
             &tip,
         ));
+        script
+            .branch_heads
+            .insert(format!("queue-batch/{r}"), tip.clone());
+        script
+            .by_sha_statuses
+            .entry(tip.clone())
+            .or_default()
+            .push(("queue".to_owned(), format!("in batch queue-batch/{r}")));
     }
     script
         .runs
@@ -2079,10 +2169,23 @@ fn a_refused_cancel_keeps_the_dead_batch_for_another_try() {
     }
     let mut script = Script::default();
     script.runs = vec![
-        run_json(11, "ci.yml", "running", "queue-batch/100-1", &tip),
+        dispatched_json(11, "ci.yml", "running", "queue-batch/100-1", &tip),
         run_json(13, "queue.yml", "running", "queue-batch/100-3", &tip),
         run_json(15, "ci.yml", "success", &bref(1), &tip),
     ];
+    script
+        .branch_heads
+        .insert("queue-batch/100-1".to_owned(), tip.clone());
+    script
+        .branch_heads
+        .insert("queue-batch/100-3".to_owned(), tip.clone());
+    script.by_sha_statuses.insert(
+        tip.clone(),
+        vec![
+            ("queue".to_owned(), "in batch queue-batch/100-1".to_owned()),
+            ("queue".to_owned(), "in batch queue-batch/100-3".to_owned()),
+        ],
+    );
     script.cancel_refused = vec![11];
     script.run_by_id.insert(
         100,

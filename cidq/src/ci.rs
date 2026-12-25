@@ -804,16 +804,51 @@ pub fn runs_of_api(
     })
 }
 
+/// The record the queue itself wrote for a batch: the `in batch <batch_ref>` `queue` status
+/// on the batch commit, set when the batch was made ([`cidn::Notice::InBatch`]). `None` when
+/// it cannot be read (missing evidence is never proof) or no such record stands there.
+fn ours(api: &dyn Api, repo: &RepoId, sha: &str, batch_ref: &str) -> bool {
+    let Ok(statuses) = api.statuses(repo, sha) else {
+        return false;
+    };
+    let want = format!("in batch {batch_ref}");
+    statuses
+        .iter()
+        .any(|s| s.context == cidn::CONTEXT && s.description == want)
+}
+
+/// Whether the branch `batch_ref` still heads on the forge at exactly `sha`.
+fn branch_at(api: &dyn Api, repo: &RepoId, sha: &str, batch_ref: &str) -> bool {
+    matches!(api.branch_head(repo, batch_ref), Ok(Some(head)) if head == sha)
+}
+
+/// Whether `run` is verified as a run the queue dispatched for `batch_ref` on `sha`:
+/// a dispatch event (`workflow_dispatch`, nothing an unrelated push starts), the full batch
+/// ref in the payload (`refs/heads/<batch_ref>`; a tag of the same name or a short name is
+/// not the batch branch), the short name the forge prints for that branch, and the commit.
+fn verified_dispatched(run: &Run, sha: &str, batch_ref: &str) -> bool {
+    run.event == "workflow_dispatch"
+        && run.commit == sha
+        && run.git_ref == batch_ref
+        && run.payload_ref().as_deref() == Some(full_ref(batch_ref).as_str())
+}
+
+fn full_ref(batch_ref: &str) -> String {
+    format!("refs/heads/{batch_ref}")
+}
+
 /// Cancel the batch's remaining runs on `sha`: every run of `batch_ref` that still goes (not success, failure,
-/// error, cancelled or skipped) and is verified as that batch's run: the dispatched workflow is a gating
-/// workflow for the batch (never the queue's own `queue.yml`), the run's commit is `sha`, and its ref is
-/// the full batch ref. A refused cancel is only said, as its [`cidn::Notice`]. With no batch ref
-/// nothing is cancelled. Returns the notices said.
+/// error, cancelled or skipped) and is verified as that batch's run: the queue dispatched that workflow
+/// (`workflow_dispatch` on the full batch ref, never the queue's own `queue.yml` or a gating list which
+/// names it), the run's commit is `sha`, the branch still heads at `sha`, and the record the queue itself
+/// wrote (`in batch <batch_ref>`) stands on that commit. A refused cancel is only said, as its
+/// [`cidn::Notice`]. With no batch ref nothing is cancelled. Returns the notices said.
 pub fn cancel_runs(api: &dyn Api, repo: &RepoId, sha: &str, batch_ref: &str) -> Vec<cidn::Notice> {
     cancel_runs_workflows(api, repo, sha, batch_ref, &[])
 }
 
-/// [`cancel_runs`] narrowed to runs of one of `workflows` (empty: every workflow but `queue.yml`).
+/// [`cancel_runs`] narrowed to runs of one of `workflows` (empty: every workflow but `queue.yml`). The
+/// queue's own workflow is never a batch check to cancel, listed or not.
 pub fn cancel_runs_workflows(
     api: &dyn Api,
     repo: &RepoId,
@@ -828,11 +863,14 @@ pub fn cancel_runs_workflows(
     let Some(runs) = runs_on(api, repo, sha) else {
         return said;
     };
+    if !branch_at(api, repo, sha, batch_ref) || !ours(api, repo, sha, batch_ref) {
+        return said;
+    }
     for run in runs_of(&runs, batch_ref, workflows) {
         if is_finished(&run.status) {
             continue;
         }
-        if run.commit != sha || run.git_ref != batch_ref || run.workflow == "queue.yml" {
+        if run.workflow == "queue.yml" || !verified_dispatched(run, sha, batch_ref) {
             continue;
         }
         match api.cancel_run(repo, run.id) {

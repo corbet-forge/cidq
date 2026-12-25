@@ -557,16 +557,22 @@ impl<'a> QueueRun<'a> {
                 self.say_notice(&notice);
             }
             // A still-going run on the ref which is not a verified batch check (the queue's
-            // own workflow, another commit, a short ref) keeps the ref: it was never this
-            // batch's to cancel, and deleting under it would lose it without a cancel.
-            let unverified_left = ci::runs_on(&*self.api, &self.repo, sha).is_some_and(|runs| {
-                runs.iter().any(|r| {
+            // own workflow, another commit, a short ref, a tag of the same name, an unrelated
+            // push) keeps the ref: it was never this batch's to cancel, and deleting under it
+            // would lose it without a cancel. A listing that cannot be read keeps it too.
+            let still_there = match ci::runs_on(&*self.api, &self.repo, sha) {
+                Some(runs) => runs.iter().any(|r| {
                     r.git_ref == *batch_ref
                         && !ci::is_finished(&r.status)
                         && (r.workflow == QUEUE_WORKFLOW
-                            || !self.cfg.ci_list().contains(&r.workflow))
-                })
-            });
+                            || !self.cfg.ci_list().contains(&r.workflow)
+                            || r.event != "workflow_dispatch"
+                            || r.payload_ref().as_deref()
+                                != Some(format!("refs/heads/{batch_ref}").as_str()))
+                }),
+                None => true,
+            };
+            let unverified_left = still_there;
             if failed || unverified_left {
                 // A cancel the forge refused is kept for another try: the ref stays, so the
                 // next round cancels again instead of losing the runs under a deleted ref.
