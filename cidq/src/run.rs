@@ -1770,23 +1770,22 @@ impl LockRun for QueueRun<'_> {
     }
 
     fn say_unreadable_holder(&mut self, unreadable: &crate::lock::UnreadableLock) {
+        // The command is built from the ref that was read: the per-id ref
+        // for a per-id lock, the shared ref for the shared one.
+        let refname = &unreadable.refname;
         let commit = &unreadable.commit;
         if commit.is_empty() {
-            // A per-id lock: no commit was read for it, so the message
-            // names the run whose lock it is, from the reason.
             println!(
                 "queue: {why} (its end is not proven), so it stays; \
                  if you have proven yourself that its run stopped, delete it by its lease: \
-                 git push origin --force-with-lease=refs/meta/queue-lock:<its-commit> :refs/meta/queue-lock",
+                 git push origin --force-with-lease={refname}:<its-commit> :{refname}",
                 why = unreadable.why
             );
         } else {
-            // The message always holds the full commit, for the shared lock
-            // and for a held one alike.
             println!(
-                "queue: the lock (commit {commit}) cannot be read ({why}; its end is not proven), so it stays; \
+                "queue: the lock {refname} (commit {commit}) cannot be read ({why}; its end is not proven), so it stays; \
                  if you have proven yourself that its holder stopped, delete it by its lease: \
-                 git push origin --force-with-lease=refs/meta/queue-lock:{commit} :refs/meta/queue-lock",
+                 git push origin --force-with-lease={refname}:{commit} :{refname}",
                 why = unreadable.why
             );
         }

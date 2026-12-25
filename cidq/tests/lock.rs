@@ -1,10 +1,13 @@
 //! `cidq::lock` against a real local bare origin: the cases of `queue-lock.test.sh` (25 `ok` checks) ported one
 //! Rust test each, plus the named scenarios of the cq6 brief. Every test names its outcome: the return code, the
 //! lines said, and which lock refs exist afterwards.
+mod common;
+
 use cidq::gitproc::Git;
 use cidq::lock::{
     acquire_race, lock_acquire, lock_refs, lock_release, queue_drain, Gitq, Run, UnreadableLock,
 };
+use common::exec_file;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -404,16 +407,18 @@ impl Run for Stub {
     }
 
     fn say_unreadable_holder(&mut self, unreadable: &UnreadableLock) {
+        // Built from the ref that was read, as in `run.rs`.
+        let refname = &unreadable.refname;
         let sha = &unreadable.commit;
         if sha.is_empty() {
             self.said.push(format!(
-                "{why}: delete it by its lease: git push origin --force-with-lease=refs/meta/queue-lock:<its-commit> :refs/meta/queue-lock",
+                "{why}: delete it by its lease: git push origin --force-with-lease={refname}:<its-commit> :{refname}",
                 why = unreadable.why
             ));
         } else {
             self.said.push(format!(
-                "the lock (commit {sha}: {why}) cannot be read, so it stays; delete it by its lease: \
-                 git push origin --force-with-lease=refs/meta/queue-lock:{sha} :refs/meta/queue-lock",
+                "the lock {refname} (commit {sha}: {why}) cannot be read, so it stays; delete it by its lease: \
+                 git push origin --force-with-lease={refname}:{sha} :{refname}",
                 why = unreadable.why
             ));
         }
@@ -469,6 +474,36 @@ fn a_stale_lock_is_taken_over_and_the_old_holder_removed() {
     assert_eq!(
         run.said,
         vec!["removing the stale lock of run 20".to_owned()]
+    );
+}
+
+/// After a failed delete of a stale shared lock, the lock is read again
+/// and only a fresh Free creates: still standing (the delete refused),
+/// it is busy and nothing is created over it.
+#[test]
+fn the_lock_after_a_failed_delete_is_busy() {
+    let f = Fixture::new();
+    // A stale shared lock: holder 20, whose run has ended (not active).
+    let mut run = Stub::new(&["30"], &[]);
+    assert!(lock_acquire(&mut run, &f.gitq(), "20"));
+    lock_release(&f.gitq(), "20");
+    // Re-create it as 20 from this checkout, then make its delete fail.
+    let mut first = Stub::new(&["20"], &[]);
+    assert!(lock_acquire(&mut first, &f.gitq(), "20"));
+    exec_file(
+        &f.origin.join("hooks/pre-receive"),
+        "#!/bin/sh\nwhile read -r _old _new ref; do case \"$ref\" in *refs/meta/queue-lock*) exit 1;; esac; done\nexit 0\n",
+    );
+    let mut run2 = Stub::new(&["30"], &[]);
+    assert!(
+        !lock_acquire(&mut run2, &f.gitq(), "30"),
+        "a failed delete is busy: {:?}",
+        run2.said
+    );
+    assert_eq!(
+        f.holders(),
+        "20 ",
+        "the stale lock still stands, nothing created over it"
     );
 }
 
