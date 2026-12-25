@@ -4,6 +4,9 @@
 #[allow(dead_code)]
 mod fakeforge;
 
+mod common;
+
+use common::exec_file;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -151,8 +154,7 @@ impl Fixture {
         let dir = self.origin.join("hooks");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        exec_file(&path, &format!("#!/bin/sh\n{body}\n"));
     }
 
     fn scratch_leftovers(&self) -> Vec<String> {
@@ -598,18 +600,16 @@ fn a_verdict_ref_that_moves_between_reads_supplies_no_green_tree() {
     // that commit while the listing named the green one.
     let counter = fx.origin.join("verdict-moves");
     let wrap = fx.root.join("wrap.sh");
-    std::fs::write(
+    exec_file(
         &wrap,
-        format!(
+        &format!(
             "#!/bin/sh\nc=$(cat {counter} 2>/dev/null || echo 0); c=$((c+1)); echo $c > {counter}\nif [ $c -eq 3 ]; then git --git-dir={origin} update-ref refs/verdicts/{tree} {other} 2>/dev/null || true; fi\nexec git-upload-pack {origin}\n",
             counter = counter.display(),
             origin = fx.origin.display(),
             tree = fx.tree_b2,
             other = other,
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrap, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    );
     let url = format!("ext::{}", wrap.display());
     let forge = start(
         &fx,
@@ -832,15 +832,13 @@ fn a_terminated_land_removes_its_scratch_directory_and_exits_with_128_plus_the_s
     let bin = fx.root.join("bin");
     std::fs::create_dir(&bin).unwrap();
     let ssh = bin.join("ssh");
-    std::fs::write(
+    exec_file(
         &ssh,
-        format!(
+        &format!(
             "#!/bin/sh\necho $$ > {0}/ssh.pid\nexec sleep 60\n",
             fx.root.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let mut child = Command::new(env!("CARGO_BIN_EXE_cidq"))
         .args(["land", &fx.b1])
@@ -986,15 +984,13 @@ fn a_redirect_from_the_forge_is_not_followed_and_the_verdict_is_unreadable() {
 /// A fake service manager: it records `start <unit>` and then does `body`, then ends with `rc`.
 fn systemctl(fx: &Fixture, body: &str, rc: i32) -> PathBuf {
     let path = fx.root.join("systemctl");
-    std::fs::write(
+    exec_file(
         &path,
-        format!(
+        &format!(
             "#!/bin/sh\necho \"$@\" >> {}/systemctl.calls\n{body}\nexit {rc}\n",
             fx.root.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     path
 }
 
@@ -1217,15 +1213,13 @@ impl Ruled {
         let bin = fx.root.join("bin");
         std::fs::create_dir(&bin).unwrap();
         let stub = bin.join("verifysig");
-        std::fs::write(
+        exec_file(
             &stub,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"$1 $2 $4 $6\" > {}\ncat \"$5\" >> {0}\ngrep -q refuse \"$5\" && exit 1\na=${{6%..*}}; [ \"$a\" = \"${{6#*..}}\" ] && exit 0\n! grep -q deny \"$5\"\n",
                 fx.root.join("verifysig.log").display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
         let key = fx.root.join("signer");
         let keys = Arc::new(Mutex::new(("200 OK", keygen(&key))));

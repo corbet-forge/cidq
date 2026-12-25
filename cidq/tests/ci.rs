@@ -17,8 +17,8 @@ use cidf::testing::FakeForgejo;
 use cidf::{connect, Api, Forge, Kind, RepoId, Token};
 use cidq::ci::{
     cancel_orphans, cancel_snapshot_runs, did_not_run_log, failed_job, fault_jobs, own_red,
-    own_red_api, red_jobs, red_transient, runs_on, settle_faults, stalled_red, transient_log,
-    verdict, wait_ci, BatchSnapshot, CiConfig, Clock, RedLogs, SettleOutcome, SystemClock,
+    own_red_api, red_jobs, red_transient, settle_faults, stalled_red, transient_log, verdict,
+    wait_ci, BatchRecord, BatchSnapshot, CiConfig, Clock, RedLogs, SettleOutcome, SystemClock,
     WaitOutcome,
 };
 use serde_json::{json, Value};
@@ -602,15 +602,22 @@ fn case_2_a_failed_job_is_red_at_once_and_cancels_only_the_batch_run() {
     let mut cfg9 = config(&["ci.yml"], 4, 1);
     cfg9.snapshot = Some({
         // The fresh reading the wait cancels from: this test's own forge,
-        // made through the one reading function, never by hand.
+        // made through the one reading function over the forge interface,
+        // never by hand from parts.
         let api2 = forge.api();
+        let repo2 = repo();
         Arc::new(move || {
             BatchSnapshot::read(
+                &*api2,
+                &repo2,
                 "queue-batch/9-1".to_owned(),
+                Some(BatchRecord {
+                    commit: "r".repeat(40),
+                    sha: SHA.to_owned(),
+                    branch: "queue-batch/9-1".to_owned(),
+                    entries: Vec::new(),
+                }),
                 Some(SHA.to_owned()),
-                None,
-                Some(SHA.to_owned()),
-                runs_on(&*api2, &repo(), SHA),
             )
         })
     });
@@ -713,11 +720,16 @@ fn only_a_verified_dispatched_batch_run_is_cancelled() {
     let api = forge.api();
     let snap = |recorded: Option<&str>, head: Option<&str>| {
         BatchSnapshot::read(
+            &*api,
+            &repo(),
             batch.to_owned(),
-            recorded.map(str::to_owned),
-            None,
+            recorded.map(|sha| BatchRecord {
+                commit: "r".repeat(40),
+                sha: sha.to_owned(),
+                branch: batch.to_owned(),
+                entries: Vec::new(),
+            }),
             head.map(str::to_owned),
-            runs_on(&*api, &repo(), SHA),
         )
     };
     let wf = vec!["ci.yml".to_owned()];
@@ -1917,7 +1929,7 @@ fn case_1_through_fake_forgejo_drives_the_real_api() {
     let _ = cancel_snapshot_runs(
         &*api,
         &repo(),
-        &BatchSnapshot::read(String::new(), None, None, None, None),
+        &BatchSnapshot::read(&*api, &repo(), String::new(), None, None),
         &[],
     );
 }

@@ -699,7 +699,6 @@ fn cfg_for(_f: &Fixture, lander: &str) -> Config {
         run_id: RUN_ID.to_owned(),
         attempt: 1,
         hold_max: None,
-        batch_max_age: 21600,
         git_name: "t".to_owned(),
         git_email: "t@invalid".to_owned(),
         automation_trailer: "Queue-Automation: test".to_owned(),
@@ -742,7 +741,7 @@ fn bref(n: u32) -> String {
 /// `record_commit` in `run.rs` writes it. Returns the record commit.
 fn push_record(f: &Fixture, batch_ref: &str, sha: &str) -> String {
     let tree = git_in(&f.work, &["rev-parse", &format!("{sha}^{{tree}}")]);
-    let message = format!("{sha}\nentries:");
+    let message = format!("{sha}\nbranch: {batch_ref}\nentries:");
     let record = git_in(
         &f.work,
         &[
@@ -790,7 +789,6 @@ fn config_needs_the_four_and_defaults_the_rest() {
     assert_eq!(c.ci_wait, 3600);
     assert_eq!(c.attempt, 1);
     assert_eq!(c.hold_max, None);
-    assert_eq!(c.batch_max_age, 21600);
     assert!(!c.run_id.is_empty(), "a local id by default");
     // Locally (no forge run id handed in) the id cannot repeat: it names this
     // process and the moment it started, never a bare pid another run can reuse.
@@ -1519,7 +1517,7 @@ fn a_refused_rejection_in_a_mixed_batch_does_not_abort_the_kept_entries() {
 }
 
 #[test]
-fn prune_stale_batches_deletes_only_old_inactive() {
+fn cleanup_deletes_only_finished_inactive_batches() {
     let f = Fixture::new();
     // Two stale batch refs: old commit (2024-01-01) with no runs, and an old one whose verdict is running.
     git_in(&f.work, &["checkout", "-q", "-B", "old1", "main"]);
@@ -1560,27 +1558,28 @@ fn prune_stale_batches_deletes_only_old_inactive() {
     }
     let lander = f.lander("ok");
     let mut script = Script::default();
-    // 222-1 still running on old1; 111-1 has no run (verdict none, prunable).
+    // 111-1's queue run is finished and it has no run left; 222-1's queue
+    // run still goes (and a run on its ref is still going too).
     script.runs = vec![run_json(9, "ci.yml", "running", "queue-batch/222-1", &old1)];
+    script.run_by_id.insert(
+        111,
+        run_json(111, "queue.yml", "cancelled", "queue/a", &old1),
+    );
+    script
+        .run_by_id
+        .insert(222, run_json(222, "queue.yml", "running", "queue/b", &old1));
     let sink = TestSink::default();
     let clock = FakeClock::new();
-    let mut cfg = cfg_for(&f, &lander);
-    cfg.batch_max_age = 100;
+    let cfg = cfg_for(&f, &lander);
     let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg);
-    q.prune_stale_batches();
+    q.cleanup_batches(None);
     assert!(
         f.origin_ref("refs/heads/queue-batch/111-1").is_none(),
-        "stale+inactive pruned"
+        "finished+inactive cleaned up"
     );
     assert!(
         f.origin_ref("refs/heads/queue-batch/222-1").is_some(),
         "active kept"
-    );
-    assert!(
-        sink.joined()
-            .contains("pruned the stale batch ref queue-batch/111-1"),
-        "{}",
-        sink.joined()
     );
 }
 
@@ -2527,12 +2526,15 @@ fn an_unreadable_listing_keeps_a_stale_batch_from_pruning() {
     let lander = f.lander("ok");
     let mut script = Script::default();
     script.runs_unreadable_sha = Some(old1.clone());
+    script.run_by_id.insert(
+        111,
+        run_json(111, "queue.yml", "cancelled", "queue/a", &old1),
+    );
     let sink = TestSink::default();
     let clock = FakeClock::new();
-    let mut cfg = cfg_for(&f, &lander);
-    cfg.batch_max_age = 100;
+    let cfg = cfg_for(&f, &lander);
     let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg);
-    q.prune_stale_batches();
+    q.cleanup_batches(None);
     assert!(
         f.origin_ref("refs/heads/queue-batch/111-1").is_some(),
         "an unreadable listing is no proof the batch ended: {:?}",
@@ -3024,10 +3026,14 @@ fn a_stale_foreign_batch_without_the_queues_record_is_kept() {
     let lander = f.lander("ok");
     let sink = TestSink::default();
     let clock = FakeClock::new();
-    let mut cfg = cfg_for(&f, &lander);
-    cfg.batch_max_age = 100;
-    let (q, _forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
-    q.prune_stale_batches();
+    let cfg = cfg_for(&f, &lander);
+    let mut script = Script::default();
+    script.run_by_id.insert(
+        222,
+        run_json(222, "queue.yml", "cancelled", "queue/b", &old1),
+    );
+    let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg);
+    q.cleanup_batches(None);
     assert!(
         f.origin_ref("refs/heads/queue-batch/111-1").is_some(),
         "a stale batch with no record of the queue's is kept: {:?}",
@@ -3046,7 +3052,7 @@ fn a_stale_foreign_batch_without_the_queues_record_is_kept() {
     );
 }
 
-/// The one deletion function is the only place in `src/` that pushes the
+/// The one deletion helper is the only place in `src/` that pushes the
 /// ref-deletion form for a batch head or its record.
 #[test]
 fn no_other_code_deletes_a_batch_ref() {
@@ -3077,14 +3083,14 @@ fn no_other_code_deletes_a_batch_ref() {
     // allowed. Filter its lines out by their owning file + the function name.
     let run_rs = src.join("run.rs");
     let text = std::fs::read_to_string(&run_rs).unwrap();
-    let fn_start = text.find("fn delete_batch_ref").unwrap_or(usize::MAX);
+    let fn_start = text.find("fn delete_ref").unwrap_or(usize::MAX);
     let kept: Vec<String> = offenders
         .into_iter()
         .filter(|o| {
             if !o.starts_with(&run_rs.to_string_lossy().to_string()) {
                 return true;
             }
-            // Inside delete_batch_ref: allowed. Outside it: an offender.
+            // Inside delete_ref: allowed. Outside it: an offender.
             let line_no: usize = o
                 .split(':')
                 .nth(1)
@@ -3100,182 +3106,158 @@ fn no_other_code_deletes_a_batch_ref() {
         .collect();
     assert!(
         kept.is_empty(),
-        "batch-ref deletions outside delete_batch_ref:\n{}",
+        "batch-ref deletions outside delete_ref:\n{}",
         kept.join("\n")
     );
 }
 
-/// The proof succeeds only when EVERY run on the ref in the snapshot is
-/// finished, and refuses an empty batch ref, a missing or empty record,
-/// a missing or moved head, and an unreadable runs listing — whatever
-/// the going run is (verified or not, any workflow, any event). Snapshots
-/// are made only through the one reading function; its fields are
-/// private, so none is built by hand here either.
+/// The record reader checks the branch the record names: a record
+/// written for this batch reads back with its own commit, its merged
+/// commit and its entries; one naming another branch still reads, and
+/// the clean-up's branch question is what keeps the batch.
 #[test]
-fn the_proof_refuses_every_missing_part_of_the_snapshot() {
-    use cidq::run::ProvenDead;
-    let sha = "a".repeat(40);
-    let other = "b".repeat(40);
-    let batch = "queue-batch/100-1";
-    let run = |id: u64, workflow: &str, status: &str, event: &str, commit: &str, payload: &str| {
-        cidf::Run {
-            id,
-            workflow: workflow.to_owned(),
-            status: cidf::RunStatus::from_word(status),
-            git_ref: batch.to_owned(),
-            commit: commit.to_owned(),
-            event: event.to_owned(),
-            number: 0,
-            title: String::new(),
-            web_url: String::new(),
-            created: String::new(),
-            updated: String::new(),
-            event_payload: format!(r#"{{"ref":"{payload}"}}"#),
-        }
-    };
-    let snap = |batch_ref: &str,
-                recorded: Option<String>,
-                head: Option<String>,
-                runs: Option<Vec<cidf::Run>>| {
-        cidq::ci::BatchSnapshot::read(batch_ref.to_owned(), recorded, None, head, runs)
-    };
-    let going = vec![run(
-        11,
-        "ci.yml",
-        "running",
-        "workflow_dispatch",
-        &sha,
-        &format!("refs/heads/{batch}"),
-    )];
-    let done = vec![run(
-        11,
-        "ci.yml",
-        "success",
-        "workflow_dispatch",
-        &sha,
-        &format!("refs/heads/{batch}"),
-    )];
-    // Everything finished: the one case that proves it.
-    assert!(
-        ProvenDead::from_snapshot(&snap(
-            batch,
-            Some(sha.clone()),
-            Some(sha.clone()),
-            Some(done.clone())
-        ))
-        .is_ok(),
-        "every run finished proves it"
-    );
-    // No runs at all is finished too.
-    assert!(ProvenDead::from_snapshot(&snap(
-        batch,
-        Some(sha.clone()),
-        Some(sha.clone()),
-        Some(Vec::new())
-    ))
-    .is_ok());
-    let mut cases: Vec<(&str, cidq::ci::BatchSnapshot)> = vec![
-        (
-            "batch ref empty",
-            snap("", Some(sha.clone()), Some(sha.clone()), Some(done.clone())),
-        ),
-        (
-            "record missing",
-            snap(batch, None, Some(sha.clone()), Some(done.clone())),
-        ),
-        (
-            "record empty",
-            snap(
-                batch,
-                Some(String::new()),
-                Some(String::new()),
-                Some(done.clone()),
-            ),
-        ),
-        (
-            "head missing",
-            snap(batch, Some(sha.clone()), None, Some(done.clone())),
-        ),
-        (
-            "head moved",
-            snap(
-                batch,
-                Some(sha.clone()),
-                Some(other.clone()),
-                Some(done.clone()),
-            ),
-        ),
-        (
-            "record moved off head",
-            snap(
-                batch,
-                Some(other.clone()),
-                Some(sha.clone()),
-                Some(done.clone()),
-            ),
-        ),
-        (
-            "runs unreadable",
-            snap(batch, Some(sha.clone()), Some(sha.clone()), None),
-        ),
-        (
-            "verified run still going",
-            snap(
-                batch,
-                Some(sha.clone()),
-                Some(sha.clone()),
-                Some(going.clone()),
-            ),
-        ),
-    ];
-    for (workflow, event, commit, payload) in [
-        (
-            "queue.yml",
-            "workflow_dispatch",
-            sha.as_str(),
-            format!("refs/heads/{batch}").as_str(),
-        ),
-        (
-            "other.yml",
-            "workflow_dispatch",
-            sha.as_str(),
-            format!("refs/heads/{batch}").as_str(),
-        ),
-        (
-            "ci.yml",
+fn a_record_of_another_branch_keeps_the_batch() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    git_in(
+        &f.work,
+        &[
             "push",
-            sha.as_str(),
-            format!("refs/heads/{batch}").as_str(),
-        ),
-        (
-            "ci.yml",
-            "workflow_dispatch",
-            other.as_str(),
-            format!("refs/heads/{batch}").as_str(),
-        ),
-        (
-            "ci.yml",
-            "workflow_dispatch",
-            sha.as_str(),
-            "refs/tags/queue-batch/100-1",
-        ),
-    ] {
-        cases.push((
-            "any going run refuses",
-            snap(
-                batch,
-                Some(sha.clone()),
-                Some(sha.clone()),
-                Some(vec![run(11, workflow, "running", event, commit, payload)]),
-            ),
-        ));
-    }
-    for (why, snapshot) in cases {
-        assert!(
-            ProvenDead::from_snapshot(&snapshot).is_err(),
-            "{why} must refuse"
-        );
-    }
+            "-q",
+            "origin",
+            &format!("{tip}:refs/heads/queue-batch/100-1"),
+        ],
+    );
+    // A well-formed record under 100-1's record ref, but naming 100-2.
+    let tree = git_in(&f.work, &["rev-parse", &format!("{tip}^{{tree}}")]);
+    let other_record = git_in(
+        &f.work,
+        &[
+            "-c",
+            "user.name=queue-record",
+            "-c",
+            "user.email=queue-record@invalid",
+            "commit-tree",
+            &tree,
+            "-m",
+            &format!("{tip}\nbranch: queue-batch/100-2\nentries: a {tip}"),
+        ],
+    );
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{other_record}:refs/queue-batches/queue-batch/100-1"),
+        ],
+    );
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut script = Script::default();
+    script.run_by_id.insert(
+        100,
+        run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
+    );
+    let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    q.cleanup_batches(None);
+    assert!(
+        f.origin_ref("refs/heads/queue-batch/100-1").is_some(),
+        "a record of another branch keeps the batch: {:?}",
+        f.origin_refs()
+    );
+    assert_eq!(
+        f.origin_ref("refs/queue-batches/queue-batch/100-1"),
+        Some(other_record.clone()),
+        "its record stays too: {:?}",
+        f.origin_refs()
+    );
+}
+
+/// A head without a record stays, with the exact leased delete for an
+/// operator whenever the head is known.
+#[test]
+fn a_head_without_a_record_stays_with_the_delete_command() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{tip}:refs/heads/queue-batch/100-1"),
+        ],
+    );
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut script = Script::default();
+    script.run_by_id.insert(
+        100,
+        run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
+    );
+    let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    q.cleanup_batches(None);
+    assert!(
+        f.origin_ref("refs/heads/queue-batch/100-1").is_some(),
+        "the head stays: {:?}",
+        f.origin_refs()
+    );
+}
+
+/// When the one listing of heads and records fails, nothing is deleted.
+#[test]
+fn a_failed_listing_deletes_nothing() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{tip}:refs/heads/queue-batch/100-1"),
+        ],
+    );
+    push_record(&f, "queue-batch/100-1", &tip);
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut script = Script::default();
+    script.run_by_id.insert(
+        100,
+        run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
+    );
+    let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    // Break the listing only: point origin at a missing repository, run
+    // the clean-up, then point it back and check both refs stand.
+    git_in(
+        &f.work,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("{}/gone.git", f.root.display()),
+        ],
+    );
+    q.cleanup_batches(None);
+    git_in(
+        &f.work,
+        &["remote", "set-url", "origin", f.origin.to_str().unwrap()],
+    );
+    assert!(
+        f.origin_ref("refs/heads/queue-batch/100-1").is_some(),
+        "nothing deleted on a failed listing: {:?}",
+        f.origin_refs()
+    );
+    assert!(
+        f.origin_ref("refs/queue-batches/queue-batch/100-1")
+            .is_some(),
+        "the record stands too: {:?}",
+        f.origin_refs()
+    );
 }
 
 /// A failed record push starts nothing: the batch is not dispatched and
@@ -3356,7 +3338,7 @@ fn a_moved_record_is_not_deleted() {
             "commit-tree",
             &git_in(&f.work, &["rev-parse", &format!("{other}^{{tree}}")]),
             "-m",
-            &format!("{other}\nentries:"),
+            &format!("{other}\nbranch: queue-batch/100-1\nentries:"),
         ],
     );
     assert_ne!(moved, record);
@@ -3372,11 +3354,14 @@ fn a_moved_record_is_not_deleted() {
     );
     let sink = TestSink::default();
     let clock = FakeClock::new();
-    let mut cfg = cfg_for(&f, &lander);
-    cfg.batch_max_age = 100;
-    // Make the batch old enough to prune: its commit is 2024, already stale.
-    let (q, _forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
-    q.prune_stale_batches();
+    let cfg = cfg_for(&f, &lander);
+    let mut script = Script::default();
+    script.run_by_id.insert(
+        100,
+        run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
+    );
+    let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg);
+    q.cleanup_batches(None);
     assert!(
         f.origin_ref("refs/heads/queue-batch/100-1").is_some(),
         "a moved record keeps its head: {:?}",
@@ -3487,5 +3472,121 @@ fn a_refused_set_aside_does_not_give_up_the_mixed_batch() {
     assert!(
         f.origin_ref("refs/heads/queue/good").is_none(),
         "the good entry landed"
+    );
+}
+
+#[test]
+fn a_fresh_clone_without_the_record_commit_cleans_a_finished_batch() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{tip}:refs/heads/queue-batch/100-1"),
+        ],
+    );
+    push_record(&f, "queue-batch/100-1", &tip);
+    // A fresh clone over file:// (no hardlinked objects): it holds no
+    // object for the record commit until it fetches exactly that commit.
+    git_in(
+        &f.root,
+        &[
+            "clone",
+            "-q",
+            &format!("file://{}", f.origin.display()),
+            "w2",
+        ],
+    );
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut script = Script::default();
+    script.run_by_id.insert(
+        100,
+        run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
+    );
+    let forge = ScriptedForge::new(script);
+    let http = forge.http();
+    let q = QueueRun::new(
+        &f.root.join("w2"),
+        cfg_for(&f, &lander),
+        forge.api(),
+        http,
+        RepoId::parse(REPO).unwrap(),
+        &sink,
+        &clock,
+    );
+    q.cleanup_batches(None);
+    assert!(
+        f.origin_ref("refs/heads/queue-batch/100-1").is_none(),
+        "fresh clone cleans: {:?}",
+        f.origin_refs()
+    );
+}
+
+#[test]
+fn a_fast_forward_batch_of_an_old_commit_whose_run_has_just_started_survives() {
+    let f = Fixture::new();
+    git_in(&f.work, &["checkout", "-q", "-B", "old1", "main"]);
+    write(&f.work.join("old1.txt"), "x\n");
+    git_in(&f.work, &["add", "-A"]);
+    git_in_env(
+        &f.work,
+        &["commit", "-q", "-m", "old1"],
+        &[
+            ("GIT_AUTHOR_DATE", "2024-01-01T00:00:00 +0000"),
+            ("GIT_COMMITTER_DATE", "2024-01-01T00:00:00 +0000"),
+        ],
+    );
+    let old1 = git_in(&f.work, &["rev-parse", "HEAD"]);
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{old1}:refs/heads/queue-batch/100-1"),
+        ],
+    );
+    push_record(&f, "queue-batch/100-1", &old1);
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut script = Script::default();
+    script
+        .run_by_id
+        .insert(100, run_json(100, "queue.yml", "running", "queue/a", &old1));
+    let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    q.cleanup_batches(None);
+    assert!(
+        f.origin_ref("refs/heads/queue-batch/100-1").is_some(),
+        "going run's old batch survives: {:?}",
+        f.origin_refs()
+    );
+}
+
+#[test]
+fn a_living_batch_between_its_record_push_and_its_head_push_survives() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    push_record(&f, "queue-batch/100-1", &tip);
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut script = Script::default();
+    script
+        .run_by_id
+        .insert(100, run_json(100, "queue.yml", "running", "queue/a", &tip));
+    let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    q.cleanup_batches(None);
+    assert!(
+        f.origin_ref("refs/queue-batches/queue-batch/100-1")
+            .is_some(),
+        "living batch's record survives: {:?}",
+        f.origin_refs()
     );
 }

@@ -146,7 +146,7 @@ string with arguments works.
 | `QUEUE_RUN_ID` | optional on a forge run: this run's id (the lock and batch refs), set by the workflow to the forge's own run id, so it cannot repeat — required where the queue runs on the forge; `GITHUB_RUN_ID` is read when `QUEUE_RUN_ID` is unset. Without either (a local run) the id names this process and when it started, since a bare pid can be reused by another run |
 | `QUEUE_ATTEMPT` | optional: the attempt number the give-up path reads; default `1` |
 | `QUEUE_HOLD_MAX` | optional: the hold budget in seconds; unset, empty, `0` or negative is no budget |
-| `QUEUE_BATCH_MAX_AGE` | optional: seconds after which a stale batch ref is pruned; default `21600` |
+| `QUEUE_BATCH_MAX_AGE` | ignored: batch clean-up no longer looks at a commit's age; a batch is cleaned up once its queue run is known finished and every run on it has ended |
 | `QUEUE_GIT_NAME`, `QUEUE_GIT_EMAIL` | required: the identity of the queue's commits; there is no default, and a missing one is exit `2` |
 | `QUEUE_AUTOMATION_TRAILER` | optional: the trailer `batch` stamps on its merge commits; default from `cidq::batch` |
 

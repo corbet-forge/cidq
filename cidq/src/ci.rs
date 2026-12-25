@@ -838,48 +838,68 @@ pub fn runs_of_api(
     })
 }
 
+/// The queue's own record of a batch, read out of the record commit
+/// (`refs/queue-batches/<batch_ref>`): the commit that record ref stands
+/// at (`commit`, the lease a delete of the record is made on), the merged
+/// batch commit it names (`sha`), the batch branch it names, and the
+/// entries the batch was built from. A missing or unreadable record is
+/// no `BatchRecord` at all (`None` in a snapshot), never an empty field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchRecord {
+    pub commit: String,
+    pub sha: String,
+    pub branch: String,
+    pub entries: Vec<String>,
+}
+
 /// The one snapshot of a batch on the forge: its own record
-/// (`refs/queue-batches/<batch_ref>` → the merged batch commit, written
-/// where the batch is built), the present commit of its head ref, every run
-/// on that commit, and the jobs of every still-going run on the batch ref.
-/// One reading decides cancelling and deleting alike; no part is asked
-/// twice over two readings, and a missing, unreadable, empty-where-expected,
-/// moved or still-alive part is no proof — each is `None` here and refusal
-/// in the constructor that takes this snapshot.
+/// ([`BatchRecord`], written where the batch is built), the present
+/// commit of its head ref, and every run on the recorded commit. One
+/// reading decides cancelling and deleting alike; no part is asked
+/// twice over two readings, and a missing, unreadable or moved part is
+/// no proof — each is `None` here and a refusal where the snapshot is
+/// acted on.
 #[derive(Debug, Clone)]
 pub struct BatchSnapshot {
     pub batch_ref: String,
-    recorded: Option<String>,
+    record: Option<BatchRecord>,
     head: Option<String>,
     runs: Option<Vec<Run>>,
-    record_commit: Option<String>,
 }
 
 impl BatchSnapshot {
-    /// The one reading: the record the queue wrote (its merged commit and
-    /// the commit the record ref stands at), the head the forge lists, and
-    /// every run on the recorded commit. The fields are private, so the
-    /// compiler enforces that no snapshot is built by hand anywhere.
+    /// The one reading, over the forge interface: the record and the head
+    /// the caller read from the forge, and every run on the recorded
+    /// commit, read here from `api`. The private fields mean no code
+    /// elsewhere assembles a snapshot from parts of its own; the one
+    /// reader is in `run`, over git for the record and head and over
+    /// this interface for the runs.
     pub fn read(
+        api: &dyn Api,
+        repo: &RepoId,
         batch_ref: String,
-        recorded: Option<String>,
-        record_commit: Option<String>,
+        record: Option<BatchRecord>,
         head: Option<String>,
-        runs: Option<Vec<Run>>,
     ) -> Self {
+        let runs = record.as_ref().and_then(|r| runs_on(api, repo, &r.sha));
         Self {
             batch_ref,
-            recorded,
+            record,
             head,
             runs,
-            record_commit,
         }
     }
 
     /// The recorded commit the snapshot was taken over: the batch commit the
     /// queue built. `None` when the record is missing or unreadable.
     pub fn recorded(&self) -> Option<&str> {
-        self.recorded.as_deref()
+        self.record.as_ref().map(|r| r.sha.as_str())
+    }
+
+    /// The record the snapshot was taken over, with the commit it stands
+    /// at. `None` when the record is missing or unreadable.
+    pub fn record(&self) -> Option<&BatchRecord> {
+        self.record.as_ref()
     }
 
     /// The commit the batch head ref names now. `None`: not listed there.
@@ -890,11 +910,6 @@ impl BatchSnapshot {
     /// Every run on the recorded commit. `None`: could not be read.
     pub fn runs(&self) -> Option<&[Run]> {
         self.runs.as_deref()
-    }
-
-    /// The commit the record ref itself stands at.
-    pub fn record_commit(&self) -> Option<&str> {
-        self.record_commit.as_deref()
     }
 }
 
@@ -931,7 +946,10 @@ pub fn cancel_snapshot_runs(
     let (Some(sha), Some(runs)) = (snap.recorded(), snap.runs()) else {
         return said;
     };
-    if snap.batch_ref.is_empty() || snap.head() != Some(sha) {
+    // A head that moved off the recorded commit is not ours to cancel
+    // for; a head that is gone cancels verified runs of the record all
+    // the same (the runs match the record, not the absent head).
+    if snap.batch_ref.is_empty() || snap.head().is_some_and(|h| h != sha) {
         return said;
     }
     let sha = sha.to_owned();
