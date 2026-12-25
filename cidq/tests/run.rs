@@ -5792,8 +5792,8 @@ fn a_main_which_turns_red_during_a_batch_ends_the_halving() {
 }
 
 /// 50 broken entries wait with the repair, two of them older, and every push brings one more. Each push tries that one and
-/// the oldest which had no turn, says so to everybody, and rejects nobody; the third reaches the repair, and the rest lands
-/// behind it.
+/// the oldest which had no turn, says so to everybody, and rejects nobody. A repair behind n older entries is reached by
+/// run n + 1, here the third, and the rest lands behind it.
 #[test]
 fn a_repair_among_51_entries_gets_its_turn_though_every_push_brings_a_new_one() {
     for max_batch in [1, 20] {
@@ -5857,7 +5857,7 @@ fn a_repair_among_51_entries_gets_its_turn_though_every_push_brings_a_new_one() 
 }
 
 /// Main's last run is green, but old, and something outside breaks every check. Main is checked once more, and nobody is
-/// rejected for it; the next run knows that main is red.
+/// rejected for it; the next run looks at main once, finds it red still, and tries what waits.
 #[test]
 fn entries_which_are_all_red_are_not_rejected_when_main_is_red_by_now_too() {
     let f = Fixture::new();
@@ -5882,7 +5882,50 @@ fn entries_which_are_all_red_are_not_rejected_when_main_is_red_by_now_too() {
     f.add_queue("c", "c.txt", 3);
     let mut q = next_run(&f, &forge, &sink, &clock, 7, 20);
     assert_eq!(drain(&mut q, &f, None), 0);
-    assert_eq!(batches(&sink)[4..], ["c", "a b c"]);
+    assert_eq!(batches(&sink)[4..], ["main", "c", "a b c"]);
+    // An entry which comes while that run goes on: one look at main was enough for it.
+    f.add_queue("d", "d.txt", 4);
+    assert_eq!(drain(&mut q, &f, None), 0);
+    assert_eq!(batches(&sink)[7..], ["d", "a b c d"]);
+}
+
+/// The check of main fails too, for a lost connection. The next run, which follows by itself, checks main once more, and so
+/// does every later one until it is green: then the queue goes on as on any green main.
+#[test]
+fn a_main_only_the_queue_found_red_is_checked_again_by_the_next_run() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    f.add_queue("b", "b.txt", 2);
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut script = Script::default();
+    script.runs.push(main_run(&f, 8, "success"));
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+    let healed = Arc::new(Mutex::new(false));
+    let well = healed.clone();
+    answer_by_entries(&sink, &forge, move |entries| {
+        match (*well.lock().unwrap(), entries) {
+            (true, _) => "green",
+            (false, "main") => TRANSIENT_LOG,
+            (false, _) => REAL_FAIL,
+        }
+    });
+    assert_eq!(drain(&mut q, &f, None), 0);
+    assert_eq!(batches(&sink), ["a b", "a", "b", "main"]);
+    assert!(queued(&f, "a") && queued(&f, "b"), "{}", sink.joined());
+    assert_eq!(follow_ups(&forge), ["2"]);
+
+    // Still no verdict on main: that is no green one.
+    let mut q = next_run(&f, &forge, &sink, &clock, 7, 20);
+    q.cfg.attempt = 2;
+    assert_eq!(drain(&mut q, &f, None), 0);
+    assert_eq!(batches(&sink)[4..], ["main"], "{}", sink.joined());
+
+    *healed.lock().unwrap() = true;
+    let mut q = next_run(&f, &forge, &sink, &clock, 8, 20);
+    assert_eq!(drain(&mut q, &f, None), 0);
+    assert_eq!(batches(&sink)[5..], ["main", "a b"], "{}", sink.joined());
+    assert!(landed(&f, "a") && landed(&f, "b"), "{}", sink.joined());
 }
 
 /// Main is green at the second look: each of them is bad itself. When that look judges nothing, nobody is rejected.

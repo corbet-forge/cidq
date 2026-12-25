@@ -305,6 +305,8 @@ pub struct RunState {
     pub reds: Vec<Red>,
     /// The checks of a batch of this round were green.
     pub checks_work: bool,
+    /// The commit of main this run checked itself last ([`QueueRun::check_main_again`]).
+    pub main_checked: String,
     /// The last read of the queue failed, also at the last try.
     pub blind: bool,
     /// The tips which got no verdict in this drain for a reason outside them, and none since: the other
@@ -2036,6 +2038,10 @@ impl<'a> QueueRun<'a> {
     pub fn round(&mut self, refs: &[String]) -> RoundOutcome {
         let mut out = RoundOutcome::default();
         let mut red = self.main_red_now();
+        // What an earlier run found may be over, or was a lost connection, and nothing else would ever take it back.
+        if red && self.only_the_queue_says_red() {
+            red = self.check_main_again() != Some(false);
+        }
         if !red {
             out = self.isolate_and_process(refs);
             out.fold(self.reject_reds());
@@ -2148,16 +2154,24 @@ impl<'a> QueueRun<'a> {
         out
     }
 
+    /// Whether main is red only by a check of the queue's own, made in an earlier run: main's own runs are not.
+    fn only_the_queue_says_red(&mut self) -> bool {
+        self.main_tip().is_some_and(|main| {
+            main != self.state.main_checked && self.verdict_of(&main, "main") != CiVerdict::Failure
+        })
+    }
+
     /// Check the commit main is at once more, on a batch branch of its own. `None`: no verdict.
     fn check_main_again(&mut self) -> Option<bool> {
         let main = self.main_tip()?;
         if let Some(why) = self.no_more(&[]) {
             self.say_line(&format!(
-                "queue: every entry was red alone, and main is not checked again in this run: {why}; nobody is rejected"
+                "queue: main is not checked again in this run: {why}; nobody is rejected"
             ));
             return None;
         }
-        self.say_line("queue: every entry was red alone: main itself is checked once more before anybody is rejected");
+        self.say_line("queue: main itself is checked once more before anybody is rejected");
+        self.state.main_checked.clone_from(&main);
         self.state.seq += 1;
         let batch_ref = format!("queue-batch/{}-{}", self.cfg.run_id, self.state.seq);
         self.say_notice(&cidn::Notice::BatchMade {
