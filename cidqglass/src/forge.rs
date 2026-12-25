@@ -3,9 +3,6 @@
 use serde_json::{json, Value};
 use std::time::Duration;
 
-/// The default forge address.
-pub const DEFAULT_FORGE: &str = "https://forge.corbet.ch";
-
 /// One exchange with the forge failed: the curl-flavoured code and line the shell script printed, so a failure
 /// reads the same as it did.
 #[derive(Debug, Clone)]

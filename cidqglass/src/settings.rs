@@ -6,7 +6,6 @@
 //!
 //! The declared file is one JSON object with the keys `forge`, `repo`, `user`, `token_sops`, `log`; absent is
 //! fine, unreadable or invalid is exit 2.
-use crate::forge::DEFAULT_FORGE;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -82,14 +81,13 @@ pub fn default_config_path(get: &dyn Fn(&str) -> Option<String>) -> Option<PathB
     crate::gitproc::home_dir(get).map(|h| h.join(".config").join(DEFAULT_CONFIG_NAME))
 }
 
-/// Resolve one setting: flag, then environment, then the declared file, then the default.
+/// Resolve one setting: flag, then environment, then the declared file.
 pub fn resolve(
     flag: Option<String>,
     env_name: &str,
     declared: &Declared,
     key: &str,
     get: &dyn Fn(&str) -> Option<String>,
-    default: Option<String>,
 ) -> Option<String> {
     if let Some(v) = flag.filter(|v| !v.is_empty()) {
         return Some(v);
@@ -97,10 +95,7 @@ pub fn resolve(
     if let Some(v) = get(env_name).filter(|v| !v.is_empty()) {
         return Some(v);
     }
-    if let Some(v) = declared.pick(key).filter(|v| !v.is_empty()) {
-        return Some(v);
-    }
-    default
+    declared.pick(key).filter(|v| !v.is_empty())
 }
 
 /// The fully resolved settings, before derivation of repo/user from git and the forge.
@@ -129,6 +124,7 @@ pub enum SettingsError {
     BadConfig(String),
     NoTokenSops,
     NoLog,
+    NoForge,
 }
 
 impl SettingsError {
@@ -152,6 +148,10 @@ impl SettingsError {
             ),
             SettingsError::NoLog => format!(
                 "{}: no log file: name it with --log FILE, QUEUE_BREAK_LOG, or the log key of the declared file",
+                crate::notice::NAME
+            ),
+            SettingsError::NoForge => format!(
+                "{}: no forge: name its web address with --forge URL, QUEUE_FORGE, or the forge key of the declared file",
                 crate::notice::NAME
             ),
         }
@@ -246,22 +246,13 @@ pub fn load(
         Some(ref p) => read_declared(p).map_err(SettingsError::BadConfig)?,
         None => Declared::empty(),
     };
-    let forge = resolve(
-        flags.forge.clone(),
-        "QUEUE_FORGE",
-        &declared,
-        "forge",
-        get,
-        Some(DEFAULT_FORGE.to_owned()),
-    )
-    .unwrap_or_else(|| DEFAULT_FORGE.to_owned());
+    let forge = resolve(flags.forge.clone(), "QUEUE_FORGE", &declared, "forge", get);
     let repo_flag = resolve(
         flags.repo.clone(),
         "QUEUE_BREAK_REPO",
         &declared,
         "repo",
         get,
-        None,
     );
     let user_flag = resolve(
         flags.user.clone(),
@@ -269,7 +260,6 @@ pub fn load(
         &declared,
         "user",
         get,
-        None,
     );
     let token_sops = resolve(
         flags.token_sops.clone(),
@@ -277,24 +267,19 @@ pub fn load(
         &declared,
         "token_sops",
         get,
-        None,
     )
     .map(PathBuf::from);
     if token_sops.is_none() {
         return Err(SettingsError::NoTokenSops);
     }
-    let log = resolve(
-        flags.log.clone(),
-        "QUEUE_BREAK_LOG",
-        &declared,
-        "log",
-        get,
-        None,
-    )
-    .map(PathBuf::from);
+    let log =
+        resolve(flags.log.clone(), "QUEUE_BREAK_LOG", &declared, "log", get).map(PathBuf::from);
     if log.is_none() {
         return Err(SettingsError::NoLog);
     }
+    let Some(forge) = forge else {
+        return Err(SettingsError::NoForge);
+    };
     Ok(Settings {
         forge,
         repo_flag,
@@ -361,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn precedence_is_flag_then_env_then_declared_then_default() {
+    fn precedence_is_flag_then_env_then_declared() {
         let map = env(&[("QUEUE_FORGE", "https://env.example"), ("HOME", "/h")]);
         let get = |n: &str| map.get(n).cloned();
         let declared = Declared {
@@ -374,33 +359,24 @@ mod tests {
                 "QUEUE_FORGE",
                 &declared,
                 "forge",
-                &get,
-                None
+                &get
             )
             .as_deref(),
             Some("https://flag.example")
         );
         assert_eq!(
-            resolve(None, "QUEUE_FORGE", &declared, "forge", &get, None).as_deref(),
+            resolve(None, "QUEUE_FORGE", &declared, "forge", &get).as_deref(),
             Some("https://env.example")
         );
         let empty = env(&[("HOME", "/h")]);
         let get2 = |n: &str| empty.get(n).cloned();
         assert_eq!(
-            resolve(None, "QUEUE_FORGE", &declared, "forge", &get2, None).as_deref(),
+            resolve(None, "QUEUE_FORGE", &declared, "forge", &get2).as_deref(),
             Some("https://declared.example")
         );
         assert_eq!(
-            resolve(
-                None,
-                "QUEUE_FORGE",
-                &Declared::empty(),
-                "forge",
-                &get2,
-                Some(DEFAULT_FORGE.into())
-            )
-            .as_deref(),
-            Some(DEFAULT_FORGE)
+            resolve(None, "QUEUE_FORGE", &Declared::empty(), "forge", &get2),
+            None
         );
     }
 
@@ -439,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn no_token_path_and_no_log_path_are_exit_two_naming_the_flag_and_the_key() {
+    fn no_token_path_no_log_path_and_no_forge_are_exit_two_naming_the_flag_and_the_key() {
         let map = env(&[("HOME", "/h")]);
         let get = |n: &str| map.get(n).cloned();
         let flags = Flags {
@@ -459,13 +435,29 @@ mod tests {
         assert_eq!(err.code(), 2);
         assert!(err.line().contains("--log"), "{}", err.line());
         assert!(err.line().contains("log"), "{}", err.line());
+
+        let map = env(&[
+            ("HOME", "/h"),
+            ("QUEUE_BREAK_TOKEN_SOPS", "/t"),
+            ("QUEUE_BREAK_LOG", "/l"),
+        ]);
+        let get = |n: &str| map.get(n).cloned();
+        let err = load(&flags, &get).unwrap_err();
+        assert_eq!(err, SettingsError::NoForge);
+        assert_eq!(err.code(), 2);
+        assert!(err.line().contains("--forge"), "{}", err.line());
+        assert!(err.line().contains("the forge key"), "{}", err.line());
     }
 
     #[test]
     fn the_log_flag_overrides_the_declared_file() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("c.json");
-        std::fs::write(&config, r#"{"token_sops":"/t","log":"/declared.log"}"#).unwrap();
+        std::fs::write(
+            &config,
+            r#"{"forge":"https://x","token_sops":"/t","log":"/declared.log"}"#,
+        )
+        .unwrap();
         let map = env(&[("HOME", "/h")]);
         let get = |n: &str| map.get(n).cloned();
         let flags = Flags {

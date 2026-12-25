@@ -316,8 +316,8 @@ whitelist; the release profile keeps `panic = "unwind"` for it). One line is log
 No environment variable is required. Each setting is read from the flag, then the environment variable,
 then a declared JSON file (`--config FILE`, default `$XDG_CONFIG_HOME/queue-break-glass.json` or
 `~/.config/queue-break-glass.json`, keys `forge`, `repo`, `user`, `token_sops`, `log`; absent is fine,
-unreadable or invalid is exit 2), then derivation or a built-in default. The token file and the log have
-no built-in default: a host declares them (flag, variable or declared file), and a missing one is exit 2
+unreadable or invalid is exit 2), then derivation. The forge, the token file and the log are neither
+derived nor built in: a host declares them (flag, variable or declared file), and a missing one is exit 2
 with one line naming the flag and the key, before the forge is asked anything, so a misconfigured host
 never leaves main open.
 
@@ -325,6 +325,7 @@ An example declared file (placeholder paths; write your own):
 
 ```json
 {
+  "forge": "https://forge.example",
   "token_sops": "/path/to/token.sops.yml",
   "log": "/path/to/break-glass.log"
 }
@@ -332,7 +333,7 @@ An example declared file (placeholder paths; write your own):
 
 | Setting | Flag | Variable | Default / derivation / where it comes from |
 |---|---|---|---|
-| forge | `--forge` | `QUEUE_FORGE` | `https://forge.corbet.ch` (the forge default the code already carries) |
+| forge | `--forge` | `QUEUE_FORGE` | the forge's web address; no default: only the flag, the variable or the `forge` key of the declared file; none of them is exit 2 naming `--forge` and `forge` |
 | repo | `--repo` | `QUEUE_BREAK_REPO` | derived from `git remote get-url origin` (https, `ssh://` and scp forms; last two path parts, `.git` removed); nothing derivable is exit 2 naming `--repo` |
 | user | `--user` | `QUEUE_BREAK_USER` | the token's own login, `GET /api/v1/user`; a failure is exit 1 before anything is opened |
 | token file | `--token-sops` | `QUEUE_BREAK_TOKEN_SOPS` | no default: only the flag, the variable or the `token_sops` key of the declared file; none of them is exit 2 naming `--token-sops` and `token_sops`. The token is `sops --decrypt --extract '["api_token"]' <file>` run as a process, never on a command line |
