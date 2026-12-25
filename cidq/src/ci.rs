@@ -88,10 +88,11 @@ pub struct CiConfig {
     pub poll: Duration,
     /// The credential a hand-built [`rerun_job`] step carries; `None` sends no header.
     pub token: Option<cidf::Token>,
-    /// The queue's own record of the batch being waited on
-    /// (`refs/queue-batches/<batch_ref>` → its commit). `None`
-    /// (the default) cancels nothing: ownership is never guessed.
-    pub recorded: Option<String>,
+    /// Reads a fresh snapshot of the batch being waited on from the forge
+    /// (its record and head as they stand now), for the cancel after a
+    /// gating job failed. `None` (the default) cancels nothing: ownership
+    /// is never guessed, and no snapshot is built by hand.
+    pub snapshot: Option<std::sync::Arc<dyn Fn() -> BatchSnapshot + Send + Sync>>,
 }
 
 impl std::fmt::Debug for CiConfig {
@@ -102,7 +103,7 @@ impl std::fmt::Debug for CiConfig {
             .field("ci_wait", &self.ci_wait)
             .field("poll", &self.poll)
             .field("token", &self.token)
-            .field("recorded", &self.recorded)
+            .field("snapshot", &self.snapshot.is_some())
             .finish()
     }
 }
@@ -113,7 +114,7 @@ impl CiConfig {
         Self {
             workflows: workflows.to_vec(),
             token: None,
-            recorded: None,
+            snapshot: None,
             wait_all: false,
             ci_wait: Duration::from_secs(3600),
             poll: Duration::from_secs(15),
@@ -1060,19 +1061,15 @@ pub fn wait_ci(
             say(cidn::Notice::GatingJobFailed {
                 sha: sha.to_owned(),
             });
-            // Cancelling rides on the queue's own record of this batch, the
-            // same one the deletion below is leased on; with none recorded
-            // nothing is cancelled.
-            if cfg.recorded.as_deref() == Some(sha) && !batch_ref.is_empty() {
-                let snap = BatchSnapshot::read(
-                    batch_ref.to_owned(),
-                    cfg.recorded.clone(),
-                    None,
-                    Some(sha.to_owned()),
-                    Some(runs.clone()),
-                );
-                for notice in cancel_snapshot_runs(api, repo, &snap, &cfg.workflows) {
-                    say(notice);
+            // Cancelling rides on a fresh snapshot read from the forge
+            // (record and head as they stand now); with none supplied
+            // nothing is cancelled, and no snapshot is built by hand here.
+            if let Some(read) = &cfg.snapshot {
+                let snap = read();
+                if snap.batch_ref == batch_ref {
+                    for notice in cancel_snapshot_runs(api, repo, &snap, &cfg.workflows) {
+                        say(notice);
+                    }
                 }
             }
             return WaitOutcome::Red;

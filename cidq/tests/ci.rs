@@ -125,7 +125,7 @@ fn repo() -> RepoId {
 fn config(workflows: &[&str], wait_secs: u64, poll_secs: u64) -> CiConfig {
     CiConfig {
         token: None,
-        recorded: None,
+        snapshot: None,
         workflows: workflows.iter().map(|s| s.to_string()).collect(),
         ci_wait: Duration::from_secs(wait_secs),
         poll: Duration::from_secs(poll_secs),
@@ -600,7 +600,20 @@ fn case_2_a_failed_job_is_red_at_once_and_cancels_only_the_batch_run() {
     let clock = FakeClock::new();
     let mut said = new_said();
     let mut cfg9 = config(&["ci.yml"], 4, 1);
-    cfg9.recorded = Some(SHA.to_owned());
+    cfg9.snapshot = Some({
+        // The fresh reading the wait cancels from: this test's own forge,
+        // made through the one reading function, never by hand.
+        let api2 = forge.api();
+        Arc::new(move || {
+            BatchSnapshot::read(
+                "queue-batch/9-1".to_owned(),
+                Some(SHA.to_owned()),
+                None,
+                Some(SHA.to_owned()),
+                runs_on(&*api2, &repo(), SHA),
+            )
+        })
+    });
     let outcome = wait_ci(
         &*api,
         &repo(),

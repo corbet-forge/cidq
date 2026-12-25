@@ -3112,7 +3112,9 @@ fn no_other_code_deletes_a_batch_ref() {
 /// The proof succeeds only when EVERY run on the ref in the snapshot is
 /// finished, and refuses an empty batch ref, a missing or empty record,
 /// a missing or moved head, and an unreadable runs listing — whatever
-/// the going run is (verified or not, any workflow, any event).
+/// the going run is (verified or not, any workflow, any event). Snapshots
+/// are made only through the one reading function; its fields are
+/// private, so none is built by hand here either.
 #[test]
 fn the_proof_refuses_every_missing_part_of_the_snapshot() {
     use cidq::run::ProvenDead;

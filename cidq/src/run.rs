@@ -274,7 +274,7 @@ impl Config {
             ci_wait: Duration::from_secs(self.ci_wait),
             poll: Duration::from_secs(self.poll),
             token: Some(Token::new(self.token.clone())),
-            recorded: None,
+            snapshot: None,
             wait_all: false,
         }
     }
@@ -579,9 +579,11 @@ impl<'a> QueueRun<'a> {
         }
     }
 
-    /// Read the one snapshot of `batch_ref` on the forge: its own record,
-    /// its head's present commit (from `heads`), every run on the recorded
-    /// commit, and the jobs of every still-going run on the batch ref.
+    /// Read the one snapshot of `batch_ref` from the forge: its own
+    /// record, its head as the forge lists it, and every run on the
+    /// recorded commit. The only place a snapshot is made; its fields are
+    /// private outside the reading function, so no other code can build
+    /// one by hand.
     fn batch_snapshot(&self, batch_ref: &str) -> ci::BatchSnapshot {
         let record_name = format!("{BATCHES_REFS}/{batch_ref}");
         let record_commit = self.ls_remote_one(&record_name);
@@ -668,7 +670,6 @@ impl<'a> QueueRun<'a> {
         println!("queue: the batch ref {batch_ref} stays: {why}");
         if snap.recorded().is_some() && snap.head().is_some() && snap.head() == snap.recorded() {
             if let Some(commit) = snap.recorded() {
-                let commit = commit.to_owned();
                 println!(
                     "queue: if you have proven yourself that no run of {batch_ref} matters any more, delete it by its lease: \
                      git push origin --force-with-lease=refs/heads/{batch_ref}:{commit} :refs/heads/{batch_ref}"
@@ -678,10 +679,10 @@ impl<'a> QueueRun<'a> {
     }
 
     /// Delete the batch this very run just built and checked, again only
-    /// through [`ProvenDead`]: the snapshot is read now, so with
-    /// everything finished it deletes; after a time-out or a refused
-    /// cancellation a run is still going and the ref stays for the next
-    /// pass.
+    /// through [`ProvenDead`]: the snapshot is read now, over the record
+    /// and head read from the forge, so with everything finished it
+    /// deletes; after a time-out or a refused cancellation a run is
+    /// still going and the ref stays for the next pass.
     fn delete_own_batch(&self, batch_ref: &str) {
         let snap = self.batch_snapshot(batch_ref);
         match ProvenDead::from_snapshot(&snap) {
@@ -700,7 +701,7 @@ impl<'a> QueueRun<'a> {
     /// `queue-batch/<...>` and its record `refs/queue-batches/<...>`. It
     /// takes a [`ProvenDead`] — proof made once, from one snapshot, by its
     /// only constructor — and deletes leased on exactly those commits, the
-    /// record only after the head is gone. Returns whether the head went.
+    /// record only after the head is gone. Returns whether both went.
     fn delete_batch_ref(&self, dead: &ProvenDead) -> bool {
         if !dead.commit.is_empty() {
             let head = format!(":refs/heads/{}", dead.batch_ref);
@@ -746,7 +747,7 @@ impl<'a> QueueRun<'a> {
         }
         for line in out.lines() {
             let mut parts = line.split_whitespace();
-            let (Some(short), Some(sha), Some(ts)) = (parts.next(), parts.next(), parts.next())
+            let (Some(short), Some(_sha), Some(ts)) = (parts.next(), parts.next(), parts.next())
             else {
                 continue;
             };
@@ -756,7 +757,6 @@ impl<'a> QueueRun<'a> {
             }
             // `%(refname:short)` of a remote-tracking ref is `origin/queue-batch/...`; the batch ref drops it.
             let batch_ref = short.strip_prefix("origin/").unwrap_or(short).to_owned();
-            let _ = sha;
             let snap = self.batch_snapshot(&batch_ref);
             let dead = match ProvenDead::from_snapshot(&snap) {
                 Ok(d) => d,
@@ -1179,11 +1179,10 @@ impl<'a> QueueRun<'a> {
                         batch_ref: batch_ref.clone(),
                     });
                     let snap = self.batch_snapshot(&batch_ref);
-                    match ProvenDead::from_snapshot(&snap) {
-                        Ok(dead) => {
-                            self.delete_batch_ref(&dead);
-                        }
-                        Err(why) => self.say_batch_stays(&snap, why),
+                    if let Ok(dead) = ProvenDead::from_snapshot(&snap) {
+                        self.delete_batch_ref(&dead);
+                    } else if let Err(why) = ProvenDead::from_snapshot(&snap) {
+                        self.say_batch_stays(&snap, why);
                     }
                     self.state.fault = true;
                     out.fault = true;
@@ -1192,7 +1191,61 @@ impl<'a> QueueRun<'a> {
             }
             let mut ci_cfg = self.cfg.ci_config();
             ci_cfg.wait_all = kept.len() == 1;
-            ci_cfg.recorded = Some(sha.clone());
+            ci_cfg.snapshot = Some({
+                // A fresh reading, through a client of one's own over the
+                // same forge and transport: the closure owns it, so it can
+                // be called whenever the wait cancels.
+                let batch_ref = batch_ref.clone();
+                let git = self.git.clone();
+                let repo = self.repo.clone();
+                let api = connect(
+                    self.api.forge().clone(),
+                    self.http.clone(),
+                    Some(Token::new(self.cfg.token.clone())),
+                );
+                let token = self.cfg.token.clone();
+                Arc::new(move || {
+                    let record_name = format!("{BATCHES_REFS}/{batch_ref}");
+                    let head_name = format!("refs/heads/{batch_ref}");
+                    let mut g = git.clone();
+                    if token.is_empty() {
+                        g = g
+                            .env("GIT_CONFIG_COUNT", "0")
+                            .env("GIT_CONFIG_SYSTEM", "/dev/null");
+                    } else {
+                        g = g
+                            .env("GIT_CONFIG_COUNT", "1")
+                            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+                            .env(
+                                "GIT_CONFIG_VALUE_0",
+                                &format!("Authorization: token {token}"),
+                            );
+                    }
+                    let one = |refname: &str| -> Option<String> {
+                        let (code, out) = g.capture(&["ls-remote", "origin", refname]);
+                        if code != 0 {
+                            return None;
+                        }
+                        out.lines().find_map(|l| {
+                            let mut f = l.split_whitespace();
+                            match (f.next(), f.next()) {
+                                (Some(sha), Some(r)) if r == refname && !sha.is_empty() => {
+                                    Some(sha.to_owned())
+                                }
+                                _ => None,
+                            }
+                        })
+                    };
+                    let record_commit = one(&record_name);
+                    let recorded = record_commit.as_deref().and_then(|c| recorded_of(&git, c));
+                    let head = one(&head_name);
+                    let runs = recorded
+                        .as_deref()
+                        .and_then(|s| ci::runs_on(&*api, &repo, s));
+                    ci::BatchSnapshot::read(batch_ref.clone(), recorded, record_commit, head, runs)
+                })
+            });
             let sink: &dyn cidn::Sink = self.sink;
             let mut say = |n: cidn::Notice| {
                 let _ = cidn::announce(sink, &n, None);
