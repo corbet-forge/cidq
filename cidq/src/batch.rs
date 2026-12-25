@@ -53,6 +53,11 @@ pub const BATCHES_REFS: &str = "refs/queue-batches";
 pub(crate) const TRIED: &str = "refs/tried";
 /// Where a fetch puts [`TRIED`].
 pub(crate) const TRIED_HERE: &str = "refs/remotes/tried";
+/// `<UNENDED>/<tip>/<n>`: the last `n` batches with this tip had checks which did not end in time. Only `cidq run`
+/// reads it, and only for the order of its tries.
+pub(crate) const UNENDED: &str = "refs/queue-unended";
+/// Where a fetch puts [`UNENDED`].
+pub(crate) const UNENDED_HERE: &str = "refs/remotes/queue-unended";
 
 /// The one word of [`REASONS`] which lies in the change itself; every other says where main or the queue stood,
 /// or (`generator`) leaves open which of them failed.
@@ -188,7 +193,8 @@ impl<'a> Batch<'a> {
         }
     }
 
-    /// The shell's `fetch`: prune, and mirror every head to its remote-tracking ref; the marks of [`TRIED`] too.
+    /// The shell's `fetch`: prune, and mirror every head to its remote-tracking ref; the marks of [`TRIED`] and
+    /// [`UNENDED`] too.
     pub fn fetch(&self) -> i32 {
         self.git.run(&[
             "fetch",
@@ -197,6 +203,7 @@ impl<'a> Batch<'a> {
             "origin",
             "+refs/heads/*:refs/remotes/origin/*",
             &format!("+{TRIED}/*:{TRIED_HERE}/*"),
+            &format!("+{UNENDED}/*:{UNENDED_HERE}/*"),
         ])
     }
 
@@ -208,15 +215,12 @@ impl<'a> Batch<'a> {
 
     /// [`Batch::waiting`], `None` when the listing failed.
     pub fn try_waiting(&self) -> Option<Vec<String>> {
-        self.try_waiting_after(&Default::default())
+        self.try_waiting_by(|_| ())
     }
 
-    /// [`Batch::try_waiting`] with every entry whose tip is in `behind` after all others, before the batch is cut to
-    /// its size.
-    pub fn try_waiting_after(
-        &self,
-        behind: &std::collections::HashSet<String>,
-    ) -> Option<Vec<String>> {
+    /// [`Batch::try_waiting`], sorted by the `place` of each tip before the batch is cut to its size; the oldest first
+    /// where that is the same.
+    pub fn try_waiting_by<K: Ord>(&self, place: impl Fn(&str) -> K) -> Option<Vec<String>> {
         let fmt = "%(objectname) %(refname:strip=4)";
         let (code, out) = self.git.capture(&[
             "for-each-ref",
@@ -228,7 +232,7 @@ impl<'a> Batch<'a> {
             return None;
         }
         let mut tips: Vec<(&str, &str)> = out.lines().filter_map(|l| l.split_once(' ')).collect();
-        tips.sort_by_key(|(sha, _)| behind.contains(*sha));
+        tips.sort_by_key(|(sha, _)| place(sha));
         let mut refs: Vec<String> = tips.into_iter().map(|(_, name)| name.to_owned()).collect();
         refs.truncate(self.cfg.max_batch);
         Some(refs)

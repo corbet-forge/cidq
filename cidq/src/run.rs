@@ -11,7 +11,7 @@
 //! or a rejection whose reason the forge did not take.
 //! The lander is `$QUEUE_LAND_CMD`, invoked as `sh -c '<cmd> "$1"' -- <sha>` so an arbitrary command string with
 //! arguments works exactly as the shell's `$QUEUE_LAND_CMD "$sha"`.
-use crate::batch::{Batch, BatchConfig, BATCHES_REFS, TRIED, TRIED_HERE};
+use crate::batch::{Batch, BatchConfig, BATCHES_REFS, TRIED, TRIED_HERE, UNENDED, UNENDED_HERE};
 use crate::ci::{self, CiVerdict, Clock, SettleOutcome, SystemClock, WaitOutcome};
 use crate::gitproc::Git;
 use crate::http::connect;
@@ -294,6 +294,8 @@ pub struct RunState {
     pub retried: HashSet<String>,
     /// Tips whose batch ran into its time limit and was not judged since (`refs/queue-timeouts/*`).
     pub timed_out: std::collections::HashMap<String, usize>,
+    /// What this run changed of the marks of [`UNENDED`]: the number, 0 where the mark is gone.
+    pub unended: std::collections::HashMap<String, usize>,
     /// A batch without a verdict is being halved.
     pub halving: bool,
     /// Main is red in this round: nobody is rejected, and there is nothing to run again by itself.
@@ -756,6 +758,7 @@ impl<'a> QueueRun<'a> {
             "origin",
             &reasons,
             &format!("{TIMEOUT_REFS}/*"),
+            &format!("{UNENDED}/*"),
             "refs/heads/queue/*",
             "refs/heads/queue-rejected/*",
         ]);
@@ -776,6 +779,7 @@ impl<'a> QueueRun<'a> {
                     .and_then(|rest| rest.split('/').next())
                     .or_else(|| {
                         name.strip_prefix(TIMEOUT_REFS)
+                            .or_else(|| name.strip_prefix(UNENDED))
                             .and_then(|rest| rest.strip_prefix('/'))
                             .and_then(|rest| rest.split('/').next())
                     })
@@ -1299,7 +1303,29 @@ impl<'a> QueueRun<'a> {
     }
 
     /// `isolate_and_process REF...`: refs known red on their own tip go each alone after the batch.
+    ///
+    /// Entries of batches whose checks did not end in time ([`UNENDED`]) come after all others, those with the fewest
+    /// such batches first, and never in a batch as large as that again: each run gets nearer to the one which hangs.
     pub fn isolate_and_process(&mut self, refs: &[String]) -> RoundOutcome {
+        let unended = self.unended();
+        let mut groups: BTreeMap<usize, Vec<String>> = Default::default();
+        for r in refs {
+            let tip = self.batch.queue_sha(r);
+            let n = tip.and_then(|t| unended.get(&t).copied()).unwrap_or(0);
+            groups.entry(n).or_default().push(r.clone());
+        }
+        let mut out = RoundOutcome::default();
+        for (n, group) in groups {
+            out.fold(match group.len() {
+                _ if n == 0 => self.isolate_and_process_ended(&group),
+                1 => self.process(&group),
+                _ => self.halve(&group),
+            });
+        }
+        out
+    }
+
+    fn isolate_and_process_ended(&mut self, refs: &[String]) -> RoundOutcome {
         let mut out = RoundOutcome::default();
         // Entries under suspicion of not finishing are batched apart, by how far the halving of each came, after the
         // others: a new entry neither waits for them nor starts their search again.
@@ -1741,6 +1767,7 @@ impl<'a> QueueRun<'a> {
 
         if outcome == WaitOutcome::Green {
             self.clear_time_marks(&kept);
+            self.clear_unended(&built);
             let lrc = land(&self.cfg.land_cmd, &sha, &batch_ref);
             self.delete_own_batch(&batch_ref, &record_commit, &sha);
             if lrc == 0 {
@@ -1781,6 +1808,9 @@ impl<'a> QueueRun<'a> {
                 sha: sha.clone(),
                 seconds: self.cfg.ci_wait,
             });
+            if !unstarted || kept.len() == 1 {
+                self.mark_unended(&built);
+            }
             out.fold(if unstarted {
                 self.nothing_started(&kept, &sha)
             } else {
@@ -1863,6 +1893,7 @@ impl<'a> QueueRun<'a> {
             return out;
         }
         self.clear_time_marks(&kept);
+        self.clear_unended(&built);
         for entry in &kept {
             if let Some(sha) = self.batch.queue_sha(entry) {
                 self.state.lost.remove(&sha);
@@ -2071,6 +2102,7 @@ impl<'a> QueueRun<'a> {
     /// Main is red. An entry may repair it, alone or together with others, so at most two batches are made: the newest
     /// entry which was not tried alone on this commit of main, then the oldest such, so that new ones never keep an old
     /// one from its turn. Where only one is left or none, all of them together, unless just these were red on it before.
+    /// Entries whose checks did not end before ([`UNENDED`]) are none of these; each is tried alone when a batch is left.
     /// Nothing is rejected, and the next push begins again.
     fn on_a_red_main(&mut self, refs: &[String]) -> RoundOutcome {
         let mut out = RoundOutcome::default();
@@ -2080,37 +2112,65 @@ impl<'a> QueueRun<'a> {
         let (_, newest_first) = self.git.capture(&[
             "for-each-ref",
             "--sort=-committerdate",
-            "--format=%(refname:strip=4)",
+            "--format=%(objectname) %(refname:strip=4)",
             "refs/remotes/origin/queue/",
         ]);
-        let mut waiting: VecDeque<&str> = newest_first.lines().collect();
-        for newest in [true, false] {
-            let made = self.state.tried.len();
-            while out.kept.is_empty() && self.state.tried.len() == made {
-                let next = if newest {
-                    waiting.pop_front()
-                } else {
-                    waiting.pop_back()
-                };
-                let Some(entry) = next else {
-                    break;
-                };
-                let one = self.process_batch(&[entry.to_owned()]);
-                let stopped = one.fault && self.state.tried.len() == made;
-                out.fold(one);
-                // No time left, or the forge does not answer: the next entry would fare no better.
-                if stopped {
-                    self.state.red_main_tries = None;
-                    return out;
-                }
+        // Those whose checks did not end before come last here too: the repair may stand between them, or need all
+        // the others together.
+        let unended = self.unended();
+        let mut waiting: VecDeque<String> = VecDeque::new();
+        let mut hanging: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+        for (tip, name) in newest_first.lines().filter_map(|l| l.split_once(' ')) {
+            match unended.get(tip) {
+                None | Some(0) => waiting.push_back(name.to_owned()),
+                Some(n) => hanging.entry(*n).or_default().push(name.to_owned()),
             }
         }
-        if out.kept.is_empty() && refs.len() > 1 {
-            out.fold(self.process_batch(refs));
+        let together: Vec<String> = refs
+            .iter()
+            .filter(|r| waiting.contains(r))
+            .cloned()
+            .collect();
+        let mut hanging: VecDeque<String> = hanging.into_values().flatten().collect();
+        let mut stopped = self.try_alone(&mut waiting, true, &mut out)
+            || self.try_alone(&mut waiting, false, &mut out);
+        if !stopped && out.kept.is_empty() && together.len() > 1 {
+            out.fold(self.process_batch(&together));
+        }
+        while !stopped && self.state.red_main_tries > Some(0) && !hanging.is_empty() {
+            stopped = !out.kept.is_empty() || self.try_alone(&mut hanging, true, &mut out);
         }
         self.state.red_main_tries = None;
         out.fault |= out.kept.is_empty();
         out
+    }
+
+    /// The next of `waiting` which was not red alone on this main yet, from the front or the back. `true`: no batch
+    /// can be made now (no time left, or the forge does not answer), and the next entry would fare no better.
+    fn try_alone(
+        &mut self,
+        waiting: &mut VecDeque<String>,
+        front: bool,
+        out: &mut RoundOutcome,
+    ) -> bool {
+        let made = self.state.tried.len();
+        while out.kept.is_empty() && self.state.tried.len() == made {
+            let next = if front {
+                waiting.pop_front()
+            } else {
+                waiting.pop_back()
+            };
+            let Some(entry) = next else {
+                break;
+            };
+            let one = self.process_batch(&[entry]);
+            let stopped = one.fault && self.state.tried.len() == made;
+            out.fold(one);
+            if stopped {
+                return true;
+            }
+        }
+        false
     }
 
     /// Reject the entries which were red alone in this round. Where several were and no batch was green, the reason may
@@ -2616,6 +2676,59 @@ impl<'a> QueueRun<'a> {
         }
     }
 
+    /// The marks of [`UNENDED`], by this run or an earlier one: how many batches with a tip did not end in time.
+    fn unended(&self) -> std::collections::HashMap<String, usize> {
+        let (_, out) =
+            self.git
+                .capture(&["for-each-ref", "--format=%(refname:strip=3)", UNENDED_HERE]);
+        let mut marks = std::collections::HashMap::new();
+        for (tip, n) in out.lines().filter_map(|l| l.split_once('/')) {
+            let at = marks.entry(tip.to_owned()).or_insert(0);
+            *at = n.parse().unwrap_or(0).max(*at);
+        }
+        marks.extend(self.state.unended.clone());
+        marks
+    }
+
+    /// The checks of a batch with these tips did not end in time.
+    fn mark_unended(&mut self, tips: &[Option<String>]) {
+        self.change_unended(tips, |n| n + 1);
+    }
+
+    /// The checks of a batch with these tips ended with a verdict.
+    fn clear_unended(&mut self, tips: &[Option<String>]) {
+        self.change_unended(tips, |_| 0);
+    }
+
+    fn change_unended(&mut self, tips: &[Option<String>], change: impl Fn(usize) -> usize) {
+        let marks = self.unended();
+        let mut specs = Vec::new();
+        for tip in tips.iter().flatten() {
+            let before = marks.get(tip).copied().unwrap_or(0);
+            let now = change(before);
+            if now == before {
+                continue;
+            }
+            if now > 0 {
+                specs.push(format!("+{tip}:{UNENDED}/{tip}/{now}"));
+            }
+            if before > 0 {
+                specs.push(format!(":{UNENDED}/{tip}/{before}"));
+            }
+            self.state.unended.insert(tip.clone(), now);
+        }
+        if specs.is_empty() {
+            return;
+        }
+        let mut push = vec!["push", "-q", "origin"];
+        push.extend(specs.iter().map(String::as_str));
+        if self.gitq_quiet(&push) != 0 {
+            self.say_line(&format!(
+                "queue: the marks under {UNENDED} cannot be changed: the next run may try the entries in another order"
+            ));
+        }
+    }
+
     fn drop_time_mark(&mut self, tip: &str, n: usize) {
         self.state.timed_out.remove(tip);
         let spec = format!(":{TIMEOUT_REFS}/{tip}/{n}");
@@ -2738,9 +2851,9 @@ impl LockRun for QueueRun<'_> {
         self.read_fresh(|run| {
             run.forget_lost_after_a_new_main();
             run.note_waiting();
-            let mut behind = run.state.lost.clone();
-            behind.extend(run.state.unstarted.keys().cloned());
-            run.batch.try_waiting_after(&behind)
+            let unended = run.unended();
+            run.batch
+                .try_waiting_by(|tip| (run.unjudged(tip), unended.get(tip).copied()))
         })
         .unwrap_or_default()
     }

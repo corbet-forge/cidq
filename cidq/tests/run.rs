@@ -6401,3 +6401,157 @@ fn a_tree_which_only_a_pull_request_found_green_is_checked_again() {
         }
     }
 }
+
+// ---------- checks which never end ----------
+
+fn unended_marks(f: &Fixture) -> Vec<String> {
+    let all = f.origin_refs().into_iter();
+    all.filter(|r| r.contains("queue-unended")).collect()
+}
+
+/// A queue whose workflow leaves room for two waits of 20 seconds, or one of 40.
+fn one_minute(f: &Fixture) {
+    write(
+        &f.work.join(".forgejo/workflows/queue.yml"),
+        "jobs:\n  queue:\n    timeout-minutes: 1\n    steps: []\n",
+    );
+    git_in(&f.work, &["add", "-A"]);
+    git_in(&f.work, &["commit", "-q", "-m", "queue workflow"]);
+    git_in(&f.work, &["push", "-q", "origin", "HEAD:main"]);
+    git_in(&f.work, &["fetch", "-q", "origin"]);
+}
+
+/// Runs `runs` queue runs one after another, none of which remembers the last; the checks of a batch with an entry of
+/// `hangs` never end, all others are green. What each run tried.
+fn runs_with_hanging(
+    f: &Fixture,
+    forge: &ScriptedForge,
+    clock: &FakeClock,
+    waits: i64,
+    ids: std::ops::Range<u32>,
+    max_batch: usize,
+    hangs: &'static [&'static str],
+) -> Vec<Vec<String>> {
+    let mut said = Vec::new();
+    for id in ids {
+        let sink = TestSink::default();
+        forge.with(|s| s.said = sink.lines.clone());
+        let mut q = next_run(f, forge, &sink, clock, 5000 + id, max_batch);
+        q.cfg.ci_wait = if waits == 1 { 40 } else { 20 };
+        q.cfg.attempt = 1 + id % 2;
+        answer_by_entries(&sink, forge, |e| {
+            if e.split(' ').any(|e| hangs.contains(&e)) {
+                "running"
+            } else {
+                "green"
+            }
+        });
+        drain(&mut q, f, None);
+        said.push(batches(&sink));
+    }
+    said
+}
+
+/// One entry whose checks never end stands before others: they land in later runs, also where a run has only time to
+/// wait once, and where the batch holds one entry.
+#[test]
+fn an_entry_whose_checks_never_end_does_not_hold_up_those_behind_it() {
+    for (waits, max_batch) in [(2, 20), (1, 20), (2, 1), (1, 1)] {
+        let f = Fixture::new();
+        one_minute(&f);
+        for (at, name) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            f.add_queue(name, &format!("{name}.txt"), at as u32 + 1);
+        }
+        let clock = FakeClock::new();
+        let sink = TestSink::default();
+        let (_, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg_for(&f, "true"));
+        let said = runs_with_hanging(&f, &forge, &clock, waits, 0..4, max_batch, &["a"]);
+        for name in ["b", "c", "d"] {
+            assert!(landed(&f, name), "{name}, {waits}, {max_batch}: {said:?}");
+        }
+        assert!(queued(&f, "a"), "the wait ran out, which judges nobody");
+        assert_eq!(unended_marks(&f).len(), 1, "{:?}", unended_marks(&f));
+
+        // a new one goes before it, and when its own checks end it lands and the mark goes
+        f.add_queue("new", "new.txt", 9);
+        let said = runs_with_hanging(&f, &forge, &clock, waits, 4..5, max_batch, &["a"]);
+        assert_eq!(said[0][0], "new", "{said:?}");
+        let said = runs_with_hanging(&f, &forge, &clock, waits, 5..6, max_batch, &[]);
+        assert!(landed(&f, "a"), "{said:?}");
+        assert!(unended_marks(&f).is_empty(), "{:?}", unended_marks(&f));
+    }
+}
+
+/// Of several which did not end, the one tried least often comes first: none is tried over and over before another.
+#[test]
+fn those_whose_checks_did_not_end_take_turns() {
+    let f = Fixture::new();
+    one_minute(&f);
+    for (at, name) in ["a", "b", "c"].into_iter().enumerate() {
+        f.add_queue(name, &format!("{name}.txt"), at as u32 + 1);
+    }
+    let clock = FakeClock::new();
+    let sink = TestSink::default();
+    let (_, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg_for(&f, "true"));
+    let all = &["a", "b", "c"];
+    runs_with_hanging(&f, &forge, &clock, 1, 0..6, 1, all);
+    let said = runs_with_hanging(&f, &forge, &clock, 1, 6..9, 1, all);
+    let mut tried: Vec<String> = said.concat();
+    tried.sort();
+    tried.dedup();
+    assert_eq!(tried, *all, "{said:?}");
+}
+
+/// A mark goes with its entry.
+#[test]
+fn a_mark_of_checks_which_did_not_end_goes_with_its_entry() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let gone =
+        "refs/queue-unended/".to_owned() + &git_in(&f.work, &["rev-parse", "origin/main"]) + "/2";
+    let stays = format!("refs/queue-unended/{tip}/1");
+    for name in [&gone, &stays] {
+        git_in(&f.work, &["push", "-q", "origin", &format!("{tip}:{name}")]);
+    }
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (q, _) = queue_run(&f, Script::default(), &sink, &clock, cfg_for(&f, "true"));
+    q.prune_stale_reasons();
+    assert_eq!(f.origin_ref(&gone), None);
+    assert_eq!(f.origin_ref(&stays), Some(tip));
+}
+
+/// On a red main the newest and the oldest entry never end: the repair between them is tried in the next run. So is a
+/// repair in two parts, which only lands together.
+#[test]
+fn hanging_entries_do_not_keep_a_repair_from_a_red_main() {
+    for parts in [vec!["repair"], vec!["part1", "part2"]] {
+        let f = Fixture::new();
+        f.add_queue("old", "a.txt", 1);
+        for (at, name) in parts.iter().enumerate() {
+            f.add_queue(name, &format!("{name}.txt"), at as u32 + 2);
+        }
+        f.add_queue("new", "c.txt", 9);
+        let clock = FakeClock::new();
+        let sink = TestSink::default();
+        let mut script = Script::default();
+        script.runs.push(main_run(&f, 8, "failure"));
+        let (_, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, "true"));
+        let mut said = Vec::new();
+        for run in 0..4 {
+            let sink = TestSink::default();
+            forge.with(|s| s.said = sink.lines.clone());
+            let mut q = next_run(&f, &forge, &sink, &clock, 5000 + run, 20);
+            answer_by_entries(&sink, &forge, |e| match e {
+                "repair" | "part1 part2" => "green",
+                "part1" | "part2" => REAL_FAIL,
+                _ => "running",
+            });
+            drain(&mut q, &f, None);
+            said.push(batches(&sink));
+        }
+        for name in parts {
+            assert!(landed(&f, name), "{said:?}");
+        }
+    }
+}
