@@ -307,6 +307,8 @@ pub struct RunState {
     pub checks_work: bool,
     /// The commit of main this run checked itself last ([`QueueRun::check_main_again`]).
     pub main_checked: String,
+    /// Trees which were red in this run while an older green of them could not be deleted.
+    pub still_green: HashSet<String>,
     /// The last read of the queue failed, also at the last try.
     pub blind: bool,
     /// The tips which got no verdict in this drain for a reason outside them, and none since: the other
@@ -731,7 +733,8 @@ impl<'a> QueueRun<'a> {
         // itself was checked before, as this tree.
         let landed_green = || {
             self.verdict_ref(&self.tree_of(base))
-                .is_some_and(|sha| self.verdict_of(&sha, "") == CiVerdict::Success)
+                .and_then(|sha| ci::runs_on(&*self.api, &self.repo, &sha))
+                .is_some_and(|runs| ci::batch_green(&runs, &list))
         };
         let ended = |workflow: &String| {
             let mut of = runs.iter().filter(|r| r.workflow == *workflow).peekable();
@@ -1623,7 +1626,10 @@ impl<'a> QueueRun<'a> {
             return out;
         }
         let tree = self.tree_of(&sha);
-        let vref = self.verdict_ref(&tree);
+        let vref = match self.state.still_green.contains(&tree) {
+            true => None,
+            false => self.verdict_ref(&tree),
+        };
         if let Some(left) = self.state.red_main_tries {
             // What was red on this very main is red on it still.
             if self.tried_ref(&tree).is_some_and(|v| self.batch_red(&v)) {
@@ -1862,6 +1868,11 @@ impl<'a> QueueRun<'a> {
                 self.state.lost.remove(&sha);
             }
         }
+        if !self.mark_red(&tree, &sha) {
+            self.state.fault = true;
+            out.fault = true;
+            return out;
+        }
         let Some(now) = self.main_tip() else {
             self.state.fault = true;
             out.fault = true;
@@ -1873,7 +1884,6 @@ impl<'a> QueueRun<'a> {
             out.fold(self.again_on_the_new_main(&kept));
             return out;
         }
-        self.mark_tried(&tree, &sha);
         let short: String = base.chars().take(7).collect();
         let alone = kept.len() == 1;
         match self.main_is_red(&base) {
@@ -2195,6 +2205,15 @@ impl<'a> QueueRun<'a> {
             WaitOutcome::Red if judged => Some(true),
             _ => None,
         };
+        let tree = self.tree_of(&main);
+        match red {
+            Some(false) => self.set_verdict_ref(&tree, &main),
+            // Nobody is rejected either way.
+            Some(true) => {
+                self.mark_red(&tree, &main);
+            }
+            None => {}
+        }
         self.say_line(match red {
             Some(false) => "queue: main is green",
             Some(true) => "queue: main itself is red now: nobody is rejected",
@@ -2248,13 +2267,34 @@ impl<'a> QueueRun<'a> {
         (code == 0).then(|| out.trim().to_owned())
     }
 
-    fn mark_tried(&self, tree: &str, sha: &str) {
-        let spec = format!("+{sha}:{TRIED}/{tree}");
-        if self.gitq_quiet(&["push", "-q", "origin", &spec]) != 0 {
-            self.say_line(&format!(
-                "queue: {TRIED}/{tree} cannot be written: on a red main the next run tries the same again"
-            ));
+    /// The checks of `sha` made this tree red: it is marked, and an older green of it goes in the same push, all or
+    /// nothing. `false`: that green is still there, or nobody can say, and nothing may be made of this red.
+    fn mark_red(&mut self, tree: &str, sha: &str) -> bool {
+        let green = format!("refs/verdicts/{tree}");
+        let mark = format!("+{sha}:{TRIED}/{tree}");
+        for attempt in 1..=DISPATCH_TRIES {
+            let (code, there) = self.gitq_capture(&["ls-remote", "origin", &green]);
+            let old = (!there.trim().is_empty()).then(|| format!(":{green}"));
+            let mut push = vec!["push", "-q", "--atomic", "origin", &mark];
+            push.extend(old.as_deref());
+            if code == 0 && self.gitq_quiet(&push) == 0 {
+                return true;
+            }
+            if code == 0 && old.is_none() {
+                self.say_line(&format!(
+                    "queue: {TRIED}/{tree} cannot be written: on a red main the next run tries the same again"
+                ));
+                return true;
+            }
+            if attempt < DISPATCH_TRIES {
+                self.clock.sleep(DISPATCH_PAUSE);
+            }
         }
+        self.say_line(&format!(
+            "queue: {sha} is red, but {green} still says that this tree is green, or cannot be read, and is not deleted: nothing is made of this red"
+        ));
+        self.state.still_green.insert(tree.to_owned());
+        false
     }
 
     /// Main moved: what was red on another commit of it says nothing any more. A mark whose batch holds this very

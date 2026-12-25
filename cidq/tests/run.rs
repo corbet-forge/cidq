@@ -5688,7 +5688,136 @@ fn a_batch_which_is_made_again_on_a_red_main_is_one_of_the_two() {
     assert!(queued(&f, "a") && queued(&f, "b"));
 }
 
-/// `refs/verdicts` only ever says green: a red tree is marked in a place of its own, and a green one loses that mark.
+/// The entry `a`, whose tree was green before under another commit, which is returned with the name of the verdict. When
+/// `unread`, the forge does not answer the first time somebody asks for the runs of that commit.
+fn green_before(f: &Fixture, script: &mut Script, unread: bool) -> (String, String) {
+    let tip = f.add_queue("a", "a.txt", 1);
+    let tree = git_in(&f.work, &["rev-parse", &format!("{tip}^{{tree}}")]);
+    let old = git_in(&f.work, &["commit-tree", &tree, "-m", "judged before"]);
+    let verdict = format!("refs/verdicts/{tree}");
+    let spec = format!("{old}:{verdict}");
+    git_in(&f.work, &["push", "-q", "origin", &spec]);
+    let run = run_json(5, "ci.yml", "success", "queue-batch/1-1", &old);
+    script.runs.push(run);
+    if unread {
+        script.runs_fail_on_call.insert(old.clone(), 1);
+    }
+    (old, verdict)
+}
+
+/// A tree which was green lands without another check. Where that could not be read, it is checked, and when it is red now
+/// the old green goes, also when the forge does not take that at once: the same content pushed again is checked again.
+#[test]
+fn an_old_green_of_a_tree_ends_with_its_red() {
+    for unread in [false, true] {
+        let f = Fixture::new();
+        let mut script = Script::default();
+        let (_, verdict) = green_before(&f, &mut script, unread);
+        exec_file(
+            &f.origin.join("hooks/update"),
+            "#!/bin/sh\ncase $1 in refs/verdicts/*) [ -e busy ] || { touch busy; exit 1; } ;; esac\n",
+        );
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+        answer_by_entries(&sink, &forge, |_| REAL_FAIL);
+        let _ = q.round(&["a".to_owned()]);
+        let checks = || forge.with(|s| s.dispatches.len());
+        if !unread {
+            assert!(landed(&f, "a"), "{}", sink.joined());
+            assert_eq!(checks(), 0);
+            continue;
+        }
+        assert!(rejected(&f, "a"), "{}", sink.joined());
+        assert_eq!(f.origin_ref(&verdict), None);
+
+        let tree = verdict.trim_start_matches("refs/verdicts/");
+        let again = git_in(&f.work, &["commit-tree", tree, "-p", "main", "-m", "again"]);
+        let spec = format!("{again}:refs/heads/queue/a2");
+        git_in(&f.work, &["push", "-q", "origin", &spec]);
+        let mut q = next_run(&f, &forge, &sink, &clock, 7, 20);
+        let _ = q.round(&["a2".to_owned()]);
+        assert_eq!(checks(), 2);
+        assert!(rejected(&f, "a2"), "{}", sink.joined());
+    }
+}
+
+/// The forge does not let the old green go. The run says so and judges nobody by this tree, and as long as it goes on it
+/// does not take that green for one.
+#[test]
+fn an_old_green_which_cannot_be_deleted_ends_the_round() {
+    let f = Fixture::new();
+    let mut script = Script::default();
+    let (old, verdict) = green_before(&f, &mut script, true);
+    // Only that ref is refused: the mark beside it has to stay out by itself.
+    exec_file(
+        &f.origin.join("hooks/update"),
+        "#!/bin/sh\ncase $1 in refs/verdicts/*) exit 1 ;; esac\n",
+    );
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+    answer_by_entries(&sink, &forge, |_| REAL_FAIL);
+    for checks in 1..=2 {
+        assert!(q.round(&["a".to_owned()]).fault);
+        assert!(q.state.fault);
+        assert!(queued(&f, "a"), "{}", sink.joined());
+        assert_eq!(forge.with(|s| s.dispatches.len()), checks);
+        assert_eq!(f.origin_ref(&verdict), Some(old.clone()));
+        assert!(tried(&f).is_empty());
+        let said = sink.joined();
+        assert!(
+            said.contains("still says that this tree is green"),
+            "{said}"
+        );
+    }
+}
+
+/// Main was pushed with a token whose pushes start nothing. The queue found it red, and green at the next look: that is
+/// main's word, and nobody waits for a run which never comes.
+#[test]
+fn a_main_which_is_green_at_the_second_look_is_not_waited_for() {
+    let f = Fixture::new();
+    write(&f.work.join(".forgejo/workflows/ci.yml"), "on: [push]\n");
+    git_in(&f.work, &["add", "-A"]);
+    git_in(&f.work, &["commit", "-q", "-m", "workflow"]);
+    git_in(&f.work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    let main = git_in(&f.work, &["rev-parse", "main"]);
+    let tree = git_in(&f.work, &["rev-parse", "main^{tree}"]);
+    let verdict = format!("refs/verdicts/{tree}");
+    let spec = format!("main:{verdict}");
+    git_in(&f.work, &["push", "-q", "origin", &spec]);
+    f.add_queue("a", "a.txt", 1);
+    f.add_queue("b", "b.txt", 2);
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut script = Script::default();
+    let green = run_json(6, "ci.yml", "success", "queue-batch/1-1", &main);
+    script.runs.push(green);
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+    let healed = Arc::new(Mutex::new(false));
+    let well = healed.clone();
+    answer_by_entries(&sink, &forge, move |entries| {
+        if entries == "main" && *well.lock().unwrap() {
+            "green"
+        } else {
+            REAL_FAIL
+        }
+    });
+    assert_eq!(drain(&mut q, &f, None), 0);
+    assert_eq!(batches(&sink), ["a b", "a", "b", "main"]);
+    assert_eq!(f.origin_ref(&verdict), None);
+
+    *healed.lock().unwrap() = true;
+    let mut q = next_run(&f, &forge, &sink, &clock, 7, 20);
+    assert_eq!(drain(&mut q, &f, None), 0);
+    assert_eq!(f.origin_ref(&verdict), Some(main));
+    for entry in ["a", "b"] {
+        assert!(rejected(&f, entry), "{}", sink.joined());
+    }
+}
+
+/// `refs/verdicts` only ever says green: a red tree is marked in a place of its own, and each of the two ends the other.
 #[test]
 fn a_red_tree_is_marked_apart_from_the_verdicts() {
     for says in ["green", REAL_FAIL] {
@@ -5713,7 +5842,7 @@ fn a_red_tree_is_marked_apart_from_the_verdicts() {
         if says == "green" {
             assert_eq!((verdict, mark), (Some(tip), None), "{}", sink.joined());
         } else {
-            assert_eq!((verdict, mark), (Some(old), Some(tip)), "{}", sink.joined());
+            assert_eq!((verdict, mark), (None, Some(tip)), "{}", sink.joined());
         }
     }
 }

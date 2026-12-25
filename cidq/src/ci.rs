@@ -824,9 +824,22 @@ pub fn own_red(runs: &[Run], workflows: &[String]) -> bool {
 /// [`own_red`] for the runs of the queue's batches and of main: whether the last one of a gating workflow on that commit
 /// failed. A later green one on main, also one somebody started by hand, takes back what a batch found.
 pub fn batch_red(runs: &[Run], workflows: &[String]) -> bool {
-    newest_red(runs, workflows, |run| {
-        of_a_batch(run) || run.git_ref == "main"
-    })
+    newest_red(runs, workflows, of_a_batch_or_main)
+}
+
+/// The other side of [`batch_red`]: the last such run of every gating workflow is a success.
+pub fn batch_green(runs: &[Run], workflows: &[String]) -> bool {
+    let newest = newest(runs, workflows, of_a_batch_or_main);
+    let green = |w: &String| {
+        newest
+            .get(w)
+            .is_some_and(|r| r.status == RunStatus::Success)
+    };
+    workflows.iter().all(green)
+}
+
+fn of_a_batch_or_main(run: &Run) -> bool {
+    of_a_batch(run) || run.git_ref == "main"
 }
 
 fn of_a_batch(run: &Run) -> bool {
@@ -834,6 +847,17 @@ fn of_a_batch(run: &Run) -> bool {
 }
 
 fn newest_red(runs: &[Run], workflows: &[String], counts: impl Fn(&Run) -> bool) -> bool {
+    newest(runs, workflows, counts)
+        .values()
+        .any(|r| matches!(r.status.as_str(), "failure" | "error"))
+}
+
+/// The newest run (greatest id) of each of the `workflows`, of those which `counts` takes.
+fn newest<'a>(
+    runs: &'a [Run],
+    workflows: &[String],
+    counts: impl Fn(&Run) -> bool,
+) -> BTreeMap<String, &'a Run> {
     let mut newest: BTreeMap<String, &Run> = BTreeMap::new();
     for run in runs {
         if !workflows.contains(&run.workflow) || !counts(run) {
@@ -848,8 +872,6 @@ fn newest_red(runs: &[Run], workflows: &[String], counts: impl Fn(&Run) -> bool)
         }
     }
     newest
-        .values()
-        .any(|r| matches!(r.status.as_str(), "failure" | "error"))
 }
 
 /// Whether an active run is an orphan the queue may cancel: its workflow is not `queue.yml`, its event is not a
@@ -1759,6 +1781,23 @@ mod tests {
         ] {
             assert!(!transient_log(line), "{line}");
         }
+    }
+
+    #[test]
+    fn a_commit_is_green_by_the_newest_run_of_every_gating_workflow() {
+        let both = wfs(&["ci.yml", "render.yml"]);
+        let mut runs = vec![
+            run(1, "ci.yml", "failure", "queue-batch/1-1"),
+            run(2, "ci.yml", "success", "queue-batch/1-2"),
+        ];
+        assert!(batch_green(&runs, &both[..1]));
+        assert!(!batch_green(&runs, &both), "render.yml has no run");
+        runs.push(run(3, "render.yml", "success", "hold/worker"));
+        assert!(!batch_green(&runs, &both), "nor one of a batch or main");
+        runs.push(run(4, "render.yml", "success", "main"));
+        assert!(batch_green(&runs, &both));
+        runs.push(run(5, "ci.yml", "failure", "main"));
+        assert!(!batch_green(&runs, &both), "the last one is red");
     }
 
     #[test]
