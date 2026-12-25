@@ -1614,3 +1614,93 @@ fn rules_of_main_which_verifysig_cannot_read_are_named_as_such() {
     assert_eq!(out.code, Some(1));
     assert!(out.stderr.contains("on an empty range"), "{}", out.stderr);
 }
+
+/// The forge moves main and the connection breaks before its answer: that is a landing, and it is said as one.
+#[test]
+fn a_landing_whose_answer_is_lost_is_a_landing() {
+    let fx = Fixture::new();
+    exec_file(
+        &fx.origin.join("hooks/reference-transaction"),
+        "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\nwhile read -r _ _ name; do [ \"$name\" = refs/heads/main ] && kill -9 $PPID; done\nexit 0\n",
+    );
+    let forge = start(&fx, &[(&fx.b1, ok_run(&fx.b1))]);
+    let out = land(&fx, &forge, &fx.b1, &[]);
+    assert_eq!(git_in(&fx.origin, &["rev-parse", "main"]), fx.b1);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let said = format!("queue-land: main is now {}\n", fx.b1);
+    assert!(out.stdout.ends_with(&said), "{}", out.stdout);
+}
+
+/// A commit is taken back from main after a batch was built on it. The batch is a fast-forward of main still, and would bring
+/// that commit back. The batch which was built on this main lands.
+#[test]
+fn a_batch_built_on_a_commit_main_no_longer_holds_is_refused_with_code_three() {
+    let fx = Fixture::new();
+    let work = fx.root.join("work");
+    let tree = format!("{}^{{tree}}", fx.b1);
+    let next = git_in(&work, &["commit-tree", &tree, "-p", &fx.b1, "-m", "next"]);
+    let record = |base: &str| git_in(&work, &["commit-tree", &tree, "-p", base, "-m", "record"]);
+    let (on_b1, on_main) = (record(&fx.b1), record(&fx.c3));
+    let push = |spec: String| {
+        git_in(
+            &work,
+            &["push", "-q", "-f", fx.origin.to_str().unwrap(), &spec],
+        )
+    };
+    push(format!("{next}:refs/heads/queue-batch/9-9"));
+    push(format!("{on_b1}:refs/queue-batches/queue-batch/9-9"));
+    let run = vec![run_json(99, "ci.yml", "success", "queue-batch/9-9", &next)];
+    let forge = start(&fx, &[(&next, run)]);
+    let out = land(&fx, &forge, &next, &[]);
+    assert_eq!(out.code, Some(3), "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        out.stderr,
+        format!("queue-land: main moved; it is not the commit {next} was built on\n")
+    );
+    assert_eq!(fx.main_tip(), fx.c3);
+
+    push(format!("{on_main}:refs/queue-batches/queue-batch/9-9"));
+    let out = land(&fx, &forge, &next, &[]);
+    assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
+    assert_eq!(fx.main_tip(), next);
+}
+
+/// The answer to the landing is lost, and main went on before the lander looked again: a landing. Main went back: none.
+#[test]
+fn a_landing_whose_answer_is_lost_is_one_only_while_main_holds_it() {
+    for back in [false, true] {
+        let fx = Fixture::new();
+        let work = fx.root.join("work");
+        let tree = format!("{}^{{tree}}", fx.b1);
+        let next = git_in(&work, &["commit-tree", &tree, "-p", &fx.b1, "-m", "next"]);
+        let origin = fx.origin.to_str().unwrap();
+        git_in(
+            &work,
+            &[
+                "push",
+                "-q",
+                origin,
+                &format!("{next}:refs/heads/elsewhere-2"),
+            ],
+        );
+        let to = if back { &fx.c3 } else { &next };
+        exec_file(
+            &fx.origin.join("hooks/reference-transaction"),
+            &format!("#!/bin/sh\n[ \"$1\" = committed ] || exit 0\nwhile read -r _ _ name; do [ \"$name\" = refs/heads/main ] && [ ! -e done ] && {{ : > done; git update-ref refs/heads/main {to}; kill -9 $PPID; }}; done\nexit 0\n"),
+        );
+        let forge = start(&fx, &[(&fx.b1, ok_run(&fx.b1))]);
+        let out = land(&fx, &forge, &fx.b1, &[]);
+        assert_eq!(&fx.main_tip(), to);
+        assert_eq!(
+            out.code,
+            Some(i32::from(back)),
+            "{}{}",
+            out.stdout,
+            out.stderr
+        );
+        if !back {
+            let said = format!("queue-land: {} is already part of main", fx.b1);
+            assert!(out.stdout.contains(&said), "{}", out.stdout);
+        }
+    }
+}

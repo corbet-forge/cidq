@@ -30,7 +30,9 @@ Fast-forward the main branch to a green queue batch. It checks, itself, and in t
    forge's Actions interface now. Runs of other refs on the same commit are not the batch's: a fast-forward batch's commit is the
    worker's own and carries the runs of the worker's hold ref. Or the same TREE was green before: `refs/verdicts/<tree>` names a
    commit with that tree whose runs are green;
-3. the main branch is an ancestor of the commit (a fast-forward, never a force).
+3. the main branch is an ancestor of the commit (a fast-forward, never a force), and it is the very commit the batch was
+   built on: `cidq run` puts each batch's record (`refs/queue-batches/<batch ref>`) on that commit. Where main went back since,
+   the batch would bring back what was taken out. A batch without such a record is held to the fast-forward alone.
 
 Then it pushes the commit to the main branch. Git is the transport (a `git` process; no library inside), with the deploy key
 alone (`IdentitiesOnly`), never a prompt, and the forge's host key either pinned (`QUEUE_KNOWN_HOSTS`) or the first one seen.
@@ -38,7 +40,7 @@ alone (`IdentitiesOnly`), never a prompt, and the forge's host key either pinned
 | Exit | Meaning |
 |---|---|
 | 0 | landed, or the commit was already part of the main branch |
-| 3 | the main branch moved: the commit is no longer a fast-forward of it (the queue rebuilds the batch) |
+| 3 | the main branch moved: the commit is no longer a fast-forward of it, or was built on another commit of it (the queue rebuilds the batch) |
 | 1 | refused (not a batch tip, not green, the push refused, a variable missing) |
 | other | a failed `git` command ends the run with git's own exit code |
 

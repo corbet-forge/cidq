@@ -809,10 +809,12 @@ impl<'a> QueueRun<'a> {
     /// The record for a batch this run just built, message first line the
     /// merged batch commit, second the batch branch it belongs to, third
     /// `entries: <entry> <tip> ...` for the entries it was built from,
-    /// each with the tip it was built from (`-` where none was read).
-    /// `None` when it cannot be made.
+    /// each with the tip it was built from (`-` where none was read). Its
+    /// parent is `base`, the main commit the batch was built on: the
+    /// lander lands on no other. `None` when it cannot be made.
     fn record_commit(
         &self,
+        base: &str,
         batch_ref: &str,
         sha: &str,
         kept: &[String],
@@ -836,6 +838,8 @@ impl<'a> QueueRun<'a> {
             "user.email=queue-record@invalid",
             "commit-tree",
             tree,
+            "-p",
+            base,
             "-m",
             &message,
         ]);
@@ -1614,7 +1618,7 @@ impl<'a> QueueRun<'a> {
         // ours (for cancelling and deleting it) only from this ref; a
         // batch built before it existed carries none. When the push
         // fails the batch is not started: a fault in the outcome.
-        let record_commit = self.record_commit(&batch_ref, &sha, &kept, &built);
+        let record_commit = self.record_commit(&base, &batch_ref, &sha, &kept, &built);
         let record_ok = record_commit.as_ref().is_some_and(|rc| {
             let spec = format!("{rc}:{BATCHES_REFS}/{batch_ref}");
             self.gitq_run(&["push", "-q", "origin", &spec]) == 0

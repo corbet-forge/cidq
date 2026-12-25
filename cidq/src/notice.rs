@@ -50,6 +50,10 @@ pub fn land_main_moved(sha: &str) -> String {
     format!("{LAND}: main moved; {sha} is not a fast-forward of it")
 }
 
+pub fn land_other_base(sha: &str) -> String {
+    format!("{LAND}: main moved; it is not the commit {sha} was built on")
+}
+
 pub fn land_main_moved_during_push() -> String {
     format!("{LAND}: main moved during the push")
 }

@@ -302,6 +302,7 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
         &env.ssh_url,
         "+refs/heads/main:refs/heads/main",
         "+refs/heads/queue-batch/*:refs/remotes/batch/*",
+        "+refs/queue-batches/queue-batch/*:refs/remotes/record/*",
     ]);
     if fetched != 0 {
         return Err(fetched);
@@ -407,6 +408,26 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
         eprintln!("{}", notice::land_main_moved(sha));
         return Ok(3);
     }
+    // Main may have gone back since the batch was built: the batch would then bring back what was taken out of main. The
+    // record of a batch stands on the main commit the batch was built on; a batch without one was not built by `cidq run`.
+    let bases: Vec<String> = batches
+        .iter()
+        .filter_map(|b| b.strip_prefix("queue-batch/"))
+        .map(|b| {
+            git.capture(&[
+                "rev-parse",
+                "-q",
+                "--verify",
+                &format!("refs/remotes/record/{b}^"),
+            ])
+        })
+        .filter(|(rc, _)| *rc == 0)
+        .map(|(_, base)| base.trim().to_owned())
+        .collect();
+    if !bases.is_empty() && !bases.contains(&checked_main) {
+        eprintln!("{}", notice::land_other_base(sha));
+        return Ok(3);
+    }
     if let Some(rules) = &env.rules {
         let looked = landcheck::signers(&client(), &rules.signer_keys_url, work)
             .map_err(landcheck::Refused::Cannot)
@@ -447,6 +468,15 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
         ]);
         if fetched != 0 {
             return Err(fetched);
+        }
+        // The forge may have moved main and only its answer got lost.
+        if git.capture(&["rev-parse", "refs/heads/main"]).1.trim() == sha {
+            println!("{}", notice::land_done(sha));
+            return Ok(0);
+        }
+        if git.succeeds(&["merge-base", "--is-ancestor", sha, "refs/heads/main"]) {
+            println!("{}", notice::land_already_part(sha));
+            return Ok(0);
         }
         if !git.succeeds(&["merge-base", "--is-ancestor", "refs/heads/main", sha]) {
             eprintln!("{}", notice::land_main_moved_during_push());
