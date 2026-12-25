@@ -21,7 +21,7 @@
 //! rejected when `queue-rejected/<lane>/<tag>` names its tip, and still waiting when
 //! `queue/<lane>/<tag>` does. A push that failed was never queued and is nobody's failure.
 
-use super::{append_text, retry, Retry};
+use super::{append_text, retry_step, Retry};
 use crate::batch::{REASONS, REASON_NO_VERDICT, REASON_RED, REASON_SIGNATURE, REASON_TIME_LIMIT};
 
 /// Words which hold their chains until an explicit retry or a changed tip: what the queue
@@ -33,6 +33,56 @@ use std::path::{Path, PathBuf};
 
 /// The weight at which a tip is set aside.
 const SET_ASIDE: u32 = 2;
+
+/// Lift the hold on `names`: clear their recorded weight in `fails` and take them out
+/// of `skip`, so the next round takes the same tip again. One bad name never blocks the
+/// others: each is named in the answer, and a name with nothing recorded is said so.
+/// Returns the line to print, or `None` when a write fails.
+pub(crate) fn lift_hold(state: &Path, names: &[&str]) -> Option<String> {
+    let fails_before = read(&state.join("fails"));
+    let skip_before = read(&state.join("skip"));
+    let fails: String = fails_before
+        .lines()
+        .filter(|line| {
+            let name = line.split('\t').next().unwrap_or("");
+            !names.contains(&name)
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let skip: String = skip_before
+        .lines()
+        .filter(|line| !line.split_whitespace().any(|w| names.contains(&w)))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    if fails != fails_before && !replace(&state.join("fails"), &fails) {
+        return None;
+    }
+    if skip != skip_before && !replace(&state.join("skip"), &skip) {
+        return None;
+    }
+    let held = |name: &str| {
+        fails_before
+            .lines()
+            .any(|l| l.split('\t').next() == Some(name))
+            || skip_before
+                .lines()
+                .any(|l| l.split_whitespace().any(|w| w == name))
+    };
+    let lifted: Vec<&str> = names.iter().filter(|n| held(n)).copied().collect();
+    let mut unheld: Vec<&str> = names.iter().filter(|n| !held(n)).copied().collect();
+    unheld.sort_unstable();
+    unheld.dedup();
+    let lifted_text = if lifted.is_empty() {
+        "nothing (no chain held)".to_owned()
+    } else {
+        lifted.join(" ")
+    };
+    let mut line = format!("queue-qbatch: retry lifted for {lifted_text}");
+    if !unheld.is_empty() {
+        line.push_str(&format!("; not held: {}", unheld.join(" ")));
+    }
+    Some(line)
+}
 
 /// Whether `tag` is one of `round`'s entries.
 pub(crate) fn tag_of_round(tag: &str, round: &str) -> bool {
@@ -229,7 +279,7 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
     }
     let git = Git::in_dir(&cfg.work);
     let (mut landed, mut rejected, mut waiting) = (HashSet::new(), Vec::new(), Vec::new());
-    if retry(&cfg.retry, || {
+    if retry_step(&cfg.retry, || {
         git.run(&[
             "fetch",
             "-q",
@@ -244,7 +294,7 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
     let queued = format!("refs/heads/queue/{}/*", cfg.lane);
     let refused = format!("refs/heads/queue-rejected/{}/*", cfg.lane);
     let reasons = format!("{REASONS}/*");
-    if retry(&cfg.retry, || {
+    if retry_step(&cfg.retry, || {
         let (code, out) =
             git.capture(&["ls-remote", "origin", &queued, QUEUED, &refused, &reasons]);
         listing = out;
@@ -349,7 +399,7 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
         }
         if git.run_silent(&["cat-file", "-e", &format!("{}^{{commit}}", row.tip)]) != 0 {
             let spec = format!("refs/heads/queue-rejected/{}/{}", cfg.lane, row.tag);
-            if retry(&cfg.retry, || git.run(&["fetch", "-q", "origin", &spec])) != 0 {
+            if retry_step(&cfg.retry, || git.run(&["fetch", "-q", "origin", &spec])) != 0 {
                 return Err((1, format!("cannot fetch {spec}")));
             }
         }
@@ -386,9 +436,9 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
     }
     // Held by word: weight two whatever the bundle, so the tip is set aside until it
     // changes. The word the queue wrote rides in the origin, so the reason is kept
-    // and printed as itself, never as "red twice". The explicit retry is the existing
-    // one for a held tip: clear its `fails` lines (and take it out of `skip`), then
-    // run a round again — no new command.
+    // and printed as itself, never as "red twice". The explicit retry for a held tip
+    // is `cidq qbatch --retry <name>…`: it clears the chain's `fails` lines and takes
+    // it out of `skip`; pushing the same tip again never lifts the hold.
     for (tag, word) in held_words {
         let chains: Vec<(String, String)> = members
             .lines()
@@ -452,7 +502,7 @@ fn blocked_by(
         return Ok(held);
     }
     let fetch = |spec: &str| -> Result<(), (i32, String)> {
-        if retry(&cfg.retry, || git.run(&["fetch", "-q", "origin", spec])) != 0 {
+        if retry_step(&cfg.retry, || git.run(&["fetch", "-q", "origin", spec])) != 0 {
             return Err((1, format!("cannot fetch {spec}")));
         }
         Ok(())
@@ -527,7 +577,7 @@ pub(crate) fn still_held(git: &Git, state: &Path, retries: &Retry) -> Result<Vec
         return Ok(Vec::new());
     }
     let mut listing = String::new();
-    if retry(retries, || {
+    if retry_step(retries, || {
         let (code, out) = git.capture(&["ls-remote", "origin", QUEUED]);
         listing = out;
         code

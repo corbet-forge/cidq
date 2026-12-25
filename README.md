@@ -16,7 +16,7 @@ This letter holds the packages of the queue, each in a directory of one Cargo wo
 
 | Package | Kind | What |
 |---|---|---|
-| `cidq` | library and binary | `cidq land <sha40>`, `cidq land-remote <sha40>`, `cidq run`, `cidq waiting`, `cidq regen [--config <path>] [--list \| --check]`, `cidq qbatch <round> [--dry-classify \| --settle]` |
+| `cidq` | library and binary | `cidq land <sha40>`, `cidq land-remote <sha40>`, `cidq run`, `cidq waiting`, `cidq regen [--config <path>] [--list \| --check]`, `cidq qbatch <round> [--dry-classify \| --settle]`, `cidq qbatch --retry <name>…` |
 | `cidqt` | library | the library behind `cidq waiting` (its waiting-ref age probe) and `cidq regen` (its declared generated-file regeneration) |
 | `cidqglass` | library and binary | `queue-break-glass` (the one manual path to main; standalone, depending on neither `cidq` nor `cidf`) |
 | `cfrgq` | library | the landing queue and read-only facts port of `cfrg` |
@@ -183,6 +183,8 @@ The check is `sh -c '<QUEUE_QBATCH_CHECK_CMD> "$1" "$2"' -- <work checkout> <tip
 `--settle` takes in the queue's verdicts on a round that was handed over: an entry is landed when its tip is on `origin/main`, rejected when `queue-rejected/<lane>/<tag>` names it, waiting when `queue/<lane>/<tag>` does. While one waits nothing changes (exit `3`). Otherwise the chains of entries that did not land leave `sent`, a rejected entry counts against its chains only when the queue wrote that the reason is in the change itself (`refs/queue-reasons/<tip>/red`; `conflict` and `signed-paths` say where main or the queue stood, `generator` does not tell whether the change or the queue failed, and an unknown word counts nobody; without any word the entry counts once, never as surely its chains' fault, unless it conflicts with main or with a queued entry), and the round is settled once.
 
 With `--dry-classify` only the candidates load and the counts line prints and logs; no checkout is created and nothing is pushed.
+
+A tip the queue set aside for a reason that lies in no judgement (`no-verdict`, `signature`, `time-limit`) is held at that tip: pushing the same tip again never lifts the hold. `cidq qbatch --retry <name>…` lifts it for the named chains — it clears their recorded weight in `fails` and takes them out of `skip`, and the next round takes the same tip again. It needs only `QUEUE_QBATCH_STATE`; a name that is not held is said so and blocks nobody. The hold message in `out` names this form.
 
 | Variable | Meaning |
 |---|---|

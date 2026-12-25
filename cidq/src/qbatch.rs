@@ -30,6 +30,41 @@ mod ledger;
 
 pub use ledger::settle;
 
+/// `cidq qbatch --retry <name>…`: lift the hold on the named chains at their tips (their
+/// `fails` weight and any `skip` record), so the next round takes the same tip again —
+/// the way a person or a caller retries a chain the queue could not judge, instead of
+/// editing the state files by hand. Needs only the state directory; a name that is not
+/// held is said so and blocks nobody.
+pub fn retry(get: &dyn Fn(&str) -> Option<String>, names: &[String]) -> i32 {
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let non_empty = |name: &str| get(name).filter(|v| !v.trim().is_empty());
+    let Some(state) = non_empty("QUEUE_QBATCH_STATE").map(PathBuf::from) else {
+        eprintln!(
+            "{}",
+            crate::notice::missing_variable("queue-qbatch", "QUEUE_QBATCH_STATE")
+        );
+        return 2;
+    };
+    if names.is_empty() {
+        eprintln!("queue-qbatch: --retry names at least one chain");
+        return 2;
+    }
+    match ledger::lift_hold(&state, &names) {
+        Some(line) => {
+            println!("{line}");
+            append_text(&state.join("log"), &format!("{line}\n"));
+            0
+        }
+        None => {
+            eprintln!(
+                "queue-qbatch: cannot write the retry in {}",
+                state.display()
+            );
+            1
+        }
+    }
+}
+
 use crate::gitproc::Git;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -58,7 +93,7 @@ impl Retry {
 }
 
 /// Run `step` until it answers `0`, at most `retry.tries` times; the last exit code.
-fn retry(retry: &Retry, mut step: impl FnMut() -> i32) -> i32 {
+fn retry_step(retry: &Retry, mut step: impl FnMut() -> i32) -> i32 {
     let mut code = step();
     for _ in 1..retry.tries {
         if code == 0 {
@@ -1008,7 +1043,7 @@ fn prepare_work(
             let _ = std::fs::create_dir_all(parent);
         }
         let target = work.to_string_lossy().into_owned();
-        if retry(retries, || Git::here().run(&["clone", "-q", &url, &target])) != 0 {
+        if retry_step(retries, || Git::here().run(&["clone", "-q", &url, &target])) != 0 {
             return Err(format!("cannot clone {url} into {}", work.display()));
         }
     }
@@ -1019,7 +1054,7 @@ fn prepare_work(
     if let Some(email) = get("QUEUE_GIT_EMAIL").filter(|v| !v.trim().is_empty()) {
         let _ = git.run_quiet(&["config", "user.email", &email]);
     }
-    if retry(retries, || git.run_quiet(&["fetch", "-q", "origin"])) != 0 {
+    if retry_step(retries, || git.run_quiet(&["fetch", "-q", "origin"])) != 0 {
         return Err(format!("cannot fetch in {}", work.display()));
     }
     drop_union(&git, &cfg.hot_suffixes);
@@ -1192,17 +1227,26 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
     for c in &aside {
         let word = ledger::failure_word(&cfg.state_dir, &c.name, &c.tip);
         if word == crate::batch::REASON_NO_VERDICT {
-            // The real reason, kept from the settle: no verdict, and the explicit
-            // retry is the existing one — push the ref again (for the queue) / clear
-            // its `fails` lines here and run a round again. No new command.
+            // The real reason, kept from the settle: no verdict. Pushing the same
+            // tip to the queue never lifts this hold; the retry is the command's
+            // own `--retry` form, which clears the recorded weight.
             left(
                 &c.name,
-                "set aside: no verdict at this tip (push it again to retry)",
+                &format!(
+                    "set aside: no verdict at this tip (retry it with cidq qbatch --retry {})",
+                    c.name
+                ),
             );
         } else if word.is_empty() {
             left(&c.name, "set aside: red twice at this tip");
         } else {
-            left(&c.name, &format!("set aside: {word} at this tip"));
+            left(
+                &c.name,
+                &format!(
+                    "set aside: {word} at this tip (retry it with cidq qbatch --retry {})",
+                    c.name
+                ),
+            );
         }
     }
 
@@ -1406,7 +1450,7 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
             eprintln!("queue-qbatch: cannot record the chains of {}", entry.tag);
             return 1;
         }
-        let rc = retry(&retries, || {
+        let rc = retry_step(&retries, || {
             sh_two(&cfg.push_cmd, &entry.tag, &entry.tip, &cfg.work_dir, get)
                 .status()
                 .map(crate::gitproc::code_of)

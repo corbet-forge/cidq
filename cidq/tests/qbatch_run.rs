@@ -357,6 +357,12 @@ impl Round {
         cidq::qbatch::settle(&self.env(), round)
     }
 
+    /// Lift the hold on `names` through the documented retry form of the command.
+    fn retry(&self, names: &[&str]) -> i32 {
+        let names: Vec<String> = names.iter().map(|s| (*s).to_owned()).collect();
+        cidq::qbatch::retry(&self.env(), &names)
+    }
+
     /// The tip the hand-over of `tag` queued.
     fn queued(&self, tag: &str) -> String {
         git(
@@ -1023,19 +1029,20 @@ fn a_held_rejection_holds_its_tip_until_it_changes() {
         // The real reason is kept and printed, never said as "red twice".
         if word == "no-verdict" {
             assert!(
-                out.contains("set aside: no verdict at this tip (push it again to retry)"),
+                out.contains(
+                    "set aside: no verdict at this tip (retry it with cidq qbatch --retry chain-a)"
+                ),
                 "{out}"
             );
             assert!(!out.contains("red twice"), "{out}");
-            // The retry is explicit: clearing the recorded weight, as removing the
-            // chain from `skip` would, takes the same tip again.
-            let fails = r.read(&r.state.join("fails"));
-            let kept: String = fails
-                .lines()
-                .filter(|l| !l.starts_with("chain-a\t"))
-                .map(|l| format!("{l}\n"))
-                .collect();
-            std::fs::write(r.state.join("fails"), kept).unwrap();
+            // The retry is the command itself, not an edit of its state files: it
+            // lifts the exclusion for the same tip and the next round takes it.
+            assert_eq!(r.retry(&["chain-a"]), 0, "{word}");
+            let kept = r.read(&r.state.join("fails"));
+            assert!(
+                !kept.lines().any(|l| l.starts_with("chain-a\t")),
+                "{word}: {kept}"
+            );
             assert_eq!(r.round("r2b"), 0);
             assert_eq!(r.names("sent"), vec!["chain-a"], "{word}");
             return;

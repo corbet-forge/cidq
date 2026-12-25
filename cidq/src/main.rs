@@ -3,7 +3,7 @@
 use cidq::land;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40> | cidq run | cidq waiting | cidq regen [--config <path>] [--list | --check] | cidq qbatch <round> [--dry-classify | --settle]";
+const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40> | cidq run | cidq waiting | cidq regen [--config <path>] [--list | --check] | cidq qbatch <round> [--dry-classify | --settle] | cidq qbatch --retry <name>…";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -32,6 +32,9 @@ fn main() -> ExitCode {
         }
         Some("qbatch") if args.len() == 3 && args[2] == "--settle" => {
             cidq::qbatch::settle(&env, &args[1])
+        }
+        Some("qbatch") if args.len() >= 2 && args[1] == "--retry" => {
+            cidq::qbatch::retry(&env, &args[2..])
         }
         Some("--version" | "-V") => {
             println!("cidq {}", env!("CARGO_PKG_VERSION"));
