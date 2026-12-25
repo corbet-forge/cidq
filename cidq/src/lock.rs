@@ -1,8 +1,9 @@
 //! The queue lock: at most one queue run works at a time, and a run that finds another one working ends at once.
 //!
-//! Port of `tools/queue/queue-lock.sh`. All state is refs on the forge: `refs/queue-lock/<run id>`, created by a
-//! (non-force) push of `HEAD`. An old shell run and a new Rust run can overlap while the queue switches, so the
-//! protocol is byte-identical: the same ref names, the same lowest-id rule, the same non-force pushes. This module
+//! Port of `tools/queue/queue-lock.sh`. All state is refs on the forge: one shared `refs/meta/queue-lock`,
+//! created atomically (a push accepted only while the ref does not exist) holding a commit whose
+//! message is the holder's run id. Per-id `refs/queue-lock/<run id>` locks from the shell protocol are
+//! still read as evidence of a holder. This module
 //! owns the lock and the holder loop ([`queue_drain`]); the callbacks of the loop are the [`Run`] trait, whose real
 //! bodies belong to the run (`fetch`/`waiting`/`queue_sha` to the batch module, `process`/`signature`/`gave_up`/
 //! `handover`/`active` to the run). One behaviour is kept on purpose and named here: in the shell `queue_waiting`
@@ -133,7 +134,86 @@ impl Gitq {
         let refspec = format!(":refs/queue-lock/{run_id}");
         let _ = self.run(&["push", "-q", "origin", &refspec]);
     }
+
+    /// Delete the shared lock, only while it still is `sha`.
+    fn push_delete_shared(&self, sha: &str) {
+        let lease = format!("--force-with-lease={SHARED_REF}:{sha}");
+        let dst = format!(":{SHARED_REF}");
+        let _ = self.run(&["push", "-q", &lease, "origin", &dst]);
+    }
+
+    /// The shared lock's `(sha, holder)` now on the origin: `None` when there is none or it cannot
+    /// be read whole. The holder is the commit message's first line.
+    fn shared_lock(&self) -> Option<(String, String)> {
+        let (code, out) = self.capture(&["ls-remote", "origin", SHARED_REF]);
+        if code != 0 {
+            return None;
+        }
+        let sha = out.lines().find_map(|l| {
+            let mut p = l.split_whitespace();
+            match (p.next(), p.next()) {
+                (Some(s), Some(name)) if name == SHARED_REF => Some(s.to_owned()),
+                _ => None,
+            }
+        })?;
+        if sha.is_empty() {
+            return None;
+        }
+        let (code, _) = self.capture(&[
+            "fetch",
+            "-q",
+            "origin",
+            &format!("{sha}:refs/queue-lock-cur"),
+        ]);
+        if code != 0 {
+            return None;
+        }
+        let (code, msg) = self.capture(&["log", "-1", "--format=%B", "refs/queue-lock-cur"]);
+        if code != 0 {
+            return None;
+        }
+        let holder = msg.lines().next().unwrap_or("").trim().to_owned();
+        if holder.is_empty() {
+            return None;
+        }
+        Some((sha, holder))
+    }
+
+    /// A commit naming `me` as holder, made in this checkout and stored under a scratch ref.
+    fn lock_commit(&self, me: &str) -> Option<String> {
+        let (code, tree) = self.capture(&["mktree"]);
+        if code != 0 {
+            return None;
+        }
+        let tree = tree.trim();
+        let (code, sha) = self.capture(&[
+            "-c",
+            "user.name=queue-lock",
+            "-c",
+            "user.email=queue-lock@invalid",
+            "commit-tree",
+            tree,
+            "-m",
+            me,
+        ]);
+        if code != 0 {
+            return None;
+        }
+        let sha = sha.trim().to_owned();
+        if sha.is_empty() {
+            return None;
+        }
+        let (code, _) = self.capture(&["update-ref", "refs/queue-lock-cur", &sha]);
+        if code == 0 {
+            Some(sha)
+        } else {
+            None
+        }
+    }
 }
+
+/// The one shared lock ref; a commit on it names its holder in its message.
+const SHARED_REF: &str = "refs/meta/queue-lock";
 
 /// The lock ids currently on the forge (`refs/queue-lock/*` with the prefix removed), in `ls-remote` order. A
 /// failing `ls-remote` gives an EMPTY list, no error: so no stale lock is removed and the push is still tried.
@@ -272,6 +352,8 @@ fn acquire_with<R: Run>(
     me: &str,
     refs: &dyn Fn(&Gitq) -> Vec<String>,
 ) -> bool {
+    // Evidence first, as before: a per-id lock of another active run is busy at once; a stale
+    // one is removed. The shared lock's holder is read from its commit.
     for other in refs(git) {
         if other == me {
             continue;
@@ -282,23 +364,37 @@ fn acquire_with<R: Run>(
         run.say(&format!("removing the stale lock of run {other}"));
         git.push_delete(&other);
     }
-    let refspec = format!("HEAD:refs/queue-lock/{me}");
-    if git.run(&["push", "-q", "origin", &refspec]) != 0 {
-        // A non-force push: never a `+`, never `--force`. The same id with another commit is refused here and the
-        // acquire is busy; the holder re-asking works only because HEAD is the same commit.
+    if let Some((sha, holder)) = git.shared_lock() {
+        if holder == me {
+            return true;
+        }
+        if run.active(&holder) {
+            return false;
+        }
+        run.say(&format!("removing the stale lock of run {holder}"));
+        git.push_delete_shared(&sha);
+    }
+    // One shared lock ref, created atomically: accepted only while it does not exist, so two
+    // readers which both saw no lock cannot both win. The holder re-asking finds its own commit.
+    let Some(commit) = git.lock_commit(me) else {
         return false;
+    };
+    let lease = format!("--force-with-lease={SHARED_REF}:");
+    let refspec = format!("{commit}:{SHARED_REF}");
+    if git.run(&["push", "-q", &lease, "origin", &refspec]) == 0 {
+        return true;
     }
-    // Two runs may have pushed their lock at the same moment: the lowest run id keeps it, the others leave.
-    if lowest_lock_id(&refs(git)).as_deref() != Some(me) {
-        git.push_delete(me);
-        false
-    } else {
-        true
-    }
+    matches!(git.shared_lock(), Some((_, holder)) if holder == me)
 }
 
 /// Release the lock of `run_id`. Swallows every error and says nothing (`2>/dev/null || true` in the shell).
+/// The shared ref goes only while it still names `run_id`; a per-id ref of the old shape goes too.
 pub fn lock_release(git: &Gitq, run_id: &str) {
+    if let Some((sha, holder)) = git.shared_lock() {
+        if holder == run_id {
+            git.push_delete_shared(&sha);
+        }
+    }
     let refspec = format!(":refs/queue-lock/{run_id}");
     let _ = git.run_quiet(&["push", "-q", "origin", &refspec]);
 }
@@ -508,9 +604,14 @@ mod tests {
 
     #[test]
     fn lock_nonnumeric_simultaneous_locks_are_won_by_the_non_numeric_name() {
-        // Two runs look while no lock exists, both push; the lowest id by `sort -n` keeps it. `abc` counts as 0
-        // and so beats 7: the contender for 7 pushes, re-reads [abc, 7], deletes its own ref and is busy.
+        // Two runs look while no lock exists and both try the one shared ref: only the create
+        // wins. `abc` holds it (its run is active), so 7 is busy and creates nothing.
         let (_dir, git) = scratch();
+        let mut holder = FakeRun {
+            active: ids(&["abc", "7"]),
+            said: Vec::new(),
+        };
+        assert!(acquire_with(&mut holder, &git, "abc", &lock_refs));
         let mut run = FakeRun {
             active: ids(&["abc", "7"]),
             said: Vec::new(),
@@ -523,10 +624,8 @@ mod tests {
                 lock_refs(g)
             }
         };
-        // The other run's lock is already on the origin (it pushed at the same moment).
-        let pushed = git.run(&["push", "-q", "origin", "HEAD:refs/queue-lock/abc"]);
-        assert_eq!(pushed, 0);
         assert!(!acquire_with(&mut run, &git, "7", &refs));
-        assert_eq!(lock_refs(&git), ids(&["abc"]));
+        assert_eq!(git.shared_lock().map(|(_, h)| h), Some("abc".to_owned()));
+        assert_eq!(lock_refs(&git), Vec::<String>::new());
     }
 }

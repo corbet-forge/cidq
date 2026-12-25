@@ -69,9 +69,25 @@ impl Fixture {
         Gitq::in_dir(&self.work, "")
     }
 
-    /// The lock ids on the origin, in `sort -n` order as the shell test's `holders` prints them.
+    /// The lock ids on the origin, in `sort -n` order as the shell test's `holders` prints them:
+    /// per-id refs plus the holder named by the one shared lock's commit.
     fn holders(&self) -> String {
         let mut ids = lock_refs(&self.gitq());
+        let shared = git_in(
+            &self.origin,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/meta/queue-lock",
+            ],
+        );
+        if !shared.is_empty() {
+            let msg = git_in(&self.origin, &["log", "-1", "--format=%B", &shared]);
+            let holder = msg.lines().next().unwrap_or("").trim().to_owned();
+            if !holder.is_empty() {
+                ids.push(holder);
+            }
+        }
         ids.sort_by(|a, b| {
             let ka = sort_key(a);
             let kb = sort_key(b);
@@ -99,6 +115,29 @@ impl Fixture {
     fn head(&self) -> String {
         git_in(&self.work, &["rev-parse", "HEAD"])
     }
+}
+
+/// Two readers both see no lock and both try to take it: the create-only push lets one win.
+#[test]
+fn two_readers_both_seeing_no_lock_only_one_wins() {
+    let f = Fixture::new();
+    let mut first = Stub::new(&["10", "20"], &[]);
+    assert!(lock_acquire(&mut first, &f.gitq(), "10"));
+    // The second run read the empty listing before the first pushed; its create is refused
+    // because the shared ref now exists, and the holder it names is active.
+    let mut second = Stub::new(&["10", "20"], &[]);
+    assert!(!lock_acquire(&mut second, &f.gitq(), "20"));
+    assert_eq!(f.holders(), "10 ");
+    // Exactly one shared lock ref exists, naming the winner.
+    let refs = git_in(
+        &f.origin,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/meta/queue-lock",
+        ],
+    );
+    assert_eq!(refs, "refs/meta/queue-lock");
 }
 
 fn origin_str(origin: &Path) -> String {
@@ -513,20 +552,16 @@ fn lock_nonnumeric_stale_removed_and_active_busy() {
 }
 
 #[test]
-fn acquire_nonforce_same_id_another_commit_busy_same_commit_taken() {
+fn acquire_shared_lock_holder_reasking_keeps_it_another_holder_is_busy() {
     let f = Fixture::new();
     let mut run = Stub::new(&["92"], &[]);
-    let first = f.head();
     assert!(lock_acquire(&mut run, &f.gitq(), "92"));
-    // Same commit again: taken (the holder re-asking).
+    // The holder re-asking: its own commit is read back, taken.
     assert!(lock_acquire(&mut run, &f.gitq(), "92"));
-    // Another commit under the same id: the non-force push is refused (busy), where a force push would
-    // have taken it. The other commit is a divergent empty commit, so the update is not a fast-forward.
+    assert_eq!(f.holders(), "92 ");
+    // Another holder's commit under the shared ref: busy, and the ref is untouched.
     let empty_tree = git_in(&f.work, &["mktree"]);
-    let other = git_in(
-        &f.work,
-        &["commit-tree", &empty_tree, "-m", "another holder"],
-    );
+    let other = git_in(&f.work, &["commit-tree", &empty_tree, "-m", "93"]);
     git_in(
         &f.work,
         &[
@@ -536,19 +571,13 @@ fn acquire_nonforce_same_id_another_commit_busy_same_commit_taken() {
             &format!("{other}:refs/heads/other-holder"),
         ],
     );
-    git_in(&f.origin, &["update-ref", "refs/queue-lock/92", &other]);
-    assert!(!lock_acquire(&mut run, &f.gitq(), "92"));
-    // And the ref still points at the other commit.
-    let refs = git_in(
-        &f.origin,
-        &[
-            "for-each-ref",
-            "--format=%(objectname)",
-            "refs/queue-lock/92",
-        ],
-    );
-    assert_eq!(refs, other);
-    let _ = first;
+    let held = git_in(&f.origin, &["rev-parse", "refs/meta/queue-lock"]);
+    git_in(&f.origin, &["update-ref", "refs/meta/queue-lock", &other]);
+    let mut run2 = Stub::new(&["93"], &[]);
+    assert!(!lock_acquire(&mut run2, &f.gitq(), "93"));
+    let now = git_in(&f.origin, &["rev-parse", "refs/meta/queue-lock"]);
+    assert_eq!(now, other);
+    let _ = held;
 }
 
 #[test]
