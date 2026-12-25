@@ -822,6 +822,17 @@ pub fn runs_on(api: &dyn Api, repo: &RepoId, sha: &str) -> Option<Vec<Run>> {
     api.all_runs(repo, &filter).ok()
 }
 
+/// Every run on `batch_ref`, whatever commit it is on: the listing is
+/// asked for with no commit filter and narrowed by the branch the forge
+/// prints for the run. `None` when the listing cannot be read.
+pub fn runs_on_branch(api: &dyn Api, repo: &RepoId, batch_ref: &str) -> Option<Vec<Run>> {
+    api.all_runs(repo, &RunFilter::default()).ok().map(|runs| {
+        runs.into_iter()
+            .filter(|r| r.git_ref == batch_ref)
+            .collect()
+    })
+}
+
 /// The runs of `batch_ref` on `sha`: [`runs_on`] narrowed by [`runs_of`]. `None` when the listing cannot be read.
 pub fn runs_of_api(
     api: &dyn Api,
@@ -842,8 +853,11 @@ pub fn runs_of_api(
 /// (`refs/queue-batches/<batch_ref>`): the commit that record ref stands
 /// at (`commit`, the lease a delete of the record is made on), the merged
 /// batch commit it names (`sha`), the batch branch it names, and the
-/// entries the batch was built from. A missing or unreadable record is
-/// no `BatchRecord` at all (`None` in a snapshot), never an empty field.
+/// entries the batch was built from. A record written before the branch
+/// line existed has `branch` empty (`legacy`): it names no branch, so
+/// it proves ownership only under the legacy rule in `run`. A missing
+/// or unreadable record is no `BatchRecord` at all (`None` in a
+/// snapshot), never an empty field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchRecord {
     pub commit: String,
@@ -852,13 +866,20 @@ pub struct BatchRecord {
     pub entries: Vec<String>,
 }
 
+impl BatchRecord {
+    /// Whether this record was written before it named its branch.
+    pub fn legacy(&self) -> bool {
+        self.branch.is_empty()
+    }
+}
+
 /// The one snapshot of a batch on the forge: its own record
 /// ([`BatchRecord`], written where the batch is built), the present
-/// commit of its head ref, and every run on the recorded commit. One
-/// reading decides cancelling and deleting alike; no part is asked
-/// twice over two readings, and a missing, unreadable or moved part is
-/// no proof — each is `None` here and a refusal where the snapshot is
-/// acted on.
+/// commit of its head ref, and every run on the batch branch, whatever
+/// commit it is on. One reading decides cancelling and deleting alike;
+/// no part is asked twice over two readings, and a missing, unreadable
+/// or moved part is no proof — each is `None` here and a refusal where
+/// the snapshot is acted on.
 #[derive(Debug, Clone)]
 pub struct BatchSnapshot {
     pub batch_ref: String,
@@ -869,11 +890,16 @@ pub struct BatchSnapshot {
 
 impl BatchSnapshot {
     /// The one assembly of a snapshot from its parts, kept private: the
-    /// record is kept only when it names `batch_ref` (a record of another
-    /// branch is no record of this batch, so no run is read for it and
-    /// nothing cancelling or deleting can act on it), and every run on
-    /// the recorded commit is read here from `api`. The one reader that
-    /// reads record and head from the forge is in `run`.
+    /// record is kept only when it names `batch_ref`, or names no
+    /// branch at all (a record written before the branch line existed:
+    /// it is the legacy record of its ref, kept whole for the legacy
+    /// rule in `run` to judge, and for nothing that trusts a branch
+    /// name). A record of another branch is no record of this batch,
+    /// so no run is read for it and nothing cancelling or deleting can
+    /// act on it. Every run on the batch branch is read here from
+    /// `api`, narrowed to the branch: a run of another sha keeps the
+    /// batch all the same. The one reader that reads record and head
+    /// from the forge is in `run`.
     pub(crate) fn assembled(
         api: &dyn Api,
         repo: &RepoId,
@@ -881,8 +907,10 @@ impl BatchSnapshot {
         record: Option<BatchRecord>,
         head: Option<String>,
     ) -> Self {
-        let record = record.filter(|r| r.branch == batch_ref);
-        let runs = record.as_ref().and_then(|r| runs_on(api, repo, &r.sha));
+        let record = record.filter(|r| r.branch == batch_ref || r.branch.is_empty());
+        let runs = record
+            .as_ref()
+            .and_then(|_| runs_on_branch(api, repo, &batch_ref));
         Self {
             batch_ref,
             record,
@@ -922,9 +950,17 @@ impl BatchSnapshot {
         self.head.as_deref()
     }
 
-    /// Every run on the recorded commit. `None`: could not be read.
+    /// Every run on the batch branch, whatever commit it is on.
+    /// `None`: could not be read.
     pub fn runs(&self) -> Option<&[Run]> {
         self.runs.as_deref()
+    }
+
+    /// Whether the record of this snapshot is a legacy one: it names
+    /// no branch, so a caller that needs a branch in the record must
+    /// not act on it (see [`BatchRecord::legacy`]).
+    pub fn legacy(&self) -> bool {
+        self.record.as_ref().is_some_and(|r| r.legacy())
     }
 }
 
@@ -961,6 +997,11 @@ pub fn cancel_snapshot_runs(
     let (Some(sha), Some(runs)) = (snap.recorded(), snap.runs()) else {
         return said;
     };
+    // A legacy record names no branch, so it verifies no run here;
+    // the branch rule in `run` keeps it from deleting either, for now.
+    if snap.legacy() {
+        return said;
+    }
     // A head that moved off the recorded commit is not ours to cancel
     // for; a head that is gone cancels verified runs of the record all
     // the same (the runs match the record, not the absent head).

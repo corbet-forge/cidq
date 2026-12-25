@@ -315,6 +315,32 @@ struct SnapshotReader {
     repo: RepoId,
 }
 
+/// How the clean-up lists batch heads and records: one `ls-remote` in
+/// production, a supplied answer in the tests, so a failed listing is
+/// injected at this seam and nowhere else.
+#[derive(Clone)]
+enum Listing {
+    /// `git ls-remote` of the heads and records patterns.
+    Real,
+    /// The answer a test supplies: the lines a clean listing prints
+    /// (valid refs first) and whether the listing then failed.
+    Broken(String),
+}
+
+impl Listing {
+    fn read(&self, git: &Git) -> (i32, String) {
+        match self {
+            Listing::Real => git.capture(&[
+                "ls-remote",
+                "origin",
+                "refs/heads/queue-batch/*",
+                &format!("{BATCHES_REFS}/*"),
+            ]),
+            Listing::Broken(out) => (1, out.clone()),
+        }
+    }
+}
+
 impl SnapshotReader {
     fn new(
         dir: &Path,
@@ -407,6 +433,7 @@ pub struct QueueRun<'a> {
     pub clock: &'a dyn Clock,
     git: Git,
     gitq: Gitq,
+    listing: Listing,
     /// The one snapshot reader, owned so the `wait_ci` closure can call
     /// it after `self` is borrowed mutably elsewhere in the round.
     reader: SnapshotReader,
@@ -430,6 +457,7 @@ impl<'a> QueueRun<'a> {
         Self {
             git: Git::in_dir(dir),
             gitq: Gitq::in_dir(dir, &cfg.token),
+            listing: Listing::Real,
             reader: SnapshotReader::new(dir, &*api, http.clone(), &repo, &cfg.token),
             cfg,
             state: RunState::new(),
@@ -473,6 +501,12 @@ impl<'a> QueueRun<'a> {
     }
 
     fn gitq_capture(&self, args: &[&str]) -> (i32, String) {
+        self.gitq_git().capture(args)
+    }
+
+    /// The git `gitq_run`/`gitq_capture`/`gitq_quiet` ride on: the
+    /// queue credential as one config env, no machine configuration.
+    fn gitq_git(&self) -> Git {
         let mut g = self.git.clone();
         if !self.cfg.token.is_empty() {
             g = g
@@ -489,7 +523,7 @@ impl<'a> QueueRun<'a> {
                 .env("GIT_CONFIG_SYSTEM", "/dev/null");
         }
         let _ = &self.gitq;
-        g.capture(args)
+        g
     }
 
     fn gitq_quiet(&self, args: &[&str]) -> i32 {
@@ -722,13 +756,10 @@ impl<'a> QueueRun<'a> {
 
     /// The owner question of a clean-up pass: the queue run that made
     /// this batch is known to the forge as finished, and it is not this
-    /// run. `own` is the same question for this run's own batch, where
-    /// the answer is in hand (this run has finished waiting on it).
-    /// `None`: a reason the batch stays, printed by the caller.
-    fn owner_finished(&self, batch_ref: &str, own: bool) -> Option<&'static str> {
-        if own {
-            return None;
-        }
+    /// run. `None`: a reason the batch stays, printed by the caller.
+    /// This run's own batch is judged in `cleanup_batch` by the record
+    /// and sha this run published, never by this question.
+    fn owner_finished(&self, batch_ref: &str) -> Option<&'static str> {
         let Some(owner) = batch_owner(batch_ref) else {
             return Some("no queue run made its name, so it is not ours to clean");
         };
@@ -747,16 +778,14 @@ impl<'a> QueueRun<'a> {
     /// heads or records. Only while this run holds the queue lock: the
     /// caller is the holder loop (or this run's own batch, finished).
     /// One `ls-remote` reads heads and records together; when it fails,
-    /// say so and do nothing at all. `only`: clean just this batch name
-    /// (this run's own), reading its head and record with the same
-    /// listing, so the questions and the deletes are the same ones.
-    pub fn cleanup_batches(&self, only: Option<&str>) {
-        let (code, out) = self.gitq_capture(&[
-            "ls-remote",
-            "origin",
-            "refs/heads/queue-batch/*",
-            &format!("{BATCHES_REFS}/*"),
-        ]);
+    /// say so and do nothing at all, however valid what it printed
+    /// already looks. The general pass is crate-private; a numbered
+    /// (`Some`) pass is this run's own batch only, and the record must
+    /// still carry the record commit and the sha this run published
+    /// for it (see `delete_own_batch`).
+    pub(crate) fn cleanup_batches(&self, only: Option<(String, String, String)>) {
+        let gitq = self.gitq_git();
+        let (code, out) = self.listing.read(&gitq);
         if code != 0 {
             self.say_line("queue: the batch refs cannot be listed, so no batch is cleaned up");
             return;
@@ -773,11 +802,17 @@ impl<'a> QueueRun<'a> {
                 listed.entry(batch_ref.to_owned()).or_default().1 = Some(sha.to_owned());
             }
         }
-        if let Some(name) = only {
+        if let Some((name, _, _)) = &only {
             listed.retain(|k, _| k == name);
         }
         for (batch_ref, (head, record_commit)) in listed {
-            self.cleanup_batch(&batch_ref, head, record_commit, only.is_some());
+            self.cleanup_batch(
+                &batch_ref,
+                head,
+                record_commit,
+                only.as_ref()
+                    .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())),
+            );
         }
     }
 
@@ -785,23 +820,32 @@ impl<'a> QueueRun<'a> {
     /// everything and is printed with its reason. Going runs are
     /// cancelled (only runs matching the record) and the batch stays
     /// for the next pass. A head without a record stays, with the
-    /// operator's leased delete whenever the head is known.
+    /// operator's leased delete whenever the head is known. `own` is
+    /// the triple this run published for its own batch,
+    /// (batch ref, record commit, sha); the batch is judged by
+    /// neither cancelling nor deleting unless the record read still
+    /// carries exactly that commit and that sha.
     fn cleanup_batch(
         &self,
         batch_ref: &str,
         head: Option<String>,
         record_commit: Option<String>,
-        own: bool,
+        own: Option<(&str, &str, &str)>,
     ) {
         // (a) The queue run that owns it is known finished; not this run.
-        if let Some(why) = self.owner_finished(batch_ref, own) {
-            self.say_batch_stays(batch_ref, why, head.as_deref());
-            return;
+        // This run's own batch needs no owner question: this run has
+        // finished waiting on it, and the guard below proves the record.
+        if own.is_none() {
+            if let Some(why) = self.owner_finished(batch_ref) {
+                self.say_batch_stays(batch_ref, why, head.as_deref());
+                return;
+            }
         }
         // (b) The record can be read, and it names this batch. The one
-        // reader drops a record naming another branch, so none of the
-        // three readers of a snapshot (clean-up, post-red cancel, the
-        // wait's closure) can act on it.
+        // reader drops a record naming another branch (a legacy record,
+        // naming no branch, is kept whole for the rule below), so none
+        // of the three readers of a snapshot (clean-up, post-red
+        // cancel, the wait's closure) can act on another branch's.
         let Some(record_commit) = record_commit else {
             self.say_batch_stays(
                 batch_ref,
@@ -827,6 +871,18 @@ impl<'a> QueueRun<'a> {
             );
             return;
         }
+        // This run's own batch: only the record this run published
+        // proves ownership. A record that moved, or that names another
+        // sha, is another batch's record now: cancel nothing, delete
+        // nothing, and say so in one line.
+        if let Some((_, published_commit, published_sha)) = own {
+            if record.commit != published_commit || record.sha != published_sha {
+                self.say_line(&format!(
+                    "queue: the batch ref {batch_ref} stays: its record is not the one this run published, so nothing is cancelled or deleted"
+                ));
+                return;
+            }
+        }
         // (c) The head is the recorded commit, or the head is absent.
         if head.as_deref().is_some_and(|h| h != record.sha) {
             self.say_batch_stays(
@@ -836,7 +892,11 @@ impl<'a> QueueRun<'a> {
             );
             return;
         }
-        // (d) Every run on the batch's ref is finished.
+        // (d) Every run on the batch's ref is finished, whatever sha it
+        // is on. A legacy record proves nothing here either: it is
+        // cleaned only when no run on the branch is unfinished and the
+        // record is older than a day (below); otherwise it stays with
+        // the operator's line, and nothing is cancelled for it.
         let Some(runs) = snap.runs() else {
             self.say_batch_stays(
                 batch_ref,
@@ -849,7 +909,20 @@ impl<'a> QueueRun<'a> {
             .iter()
             .filter(|r| r.git_ref == batch_ref && !ci::is_finished(&r.status))
             .collect();
-        if !going.is_empty() {
+        if snap.legacy() {
+            if going.is_empty() && self.record_older_than_a_day(&record.commit) {
+                // Older than a day, head and record named alike, and
+                // no run on the branch unfinished: clean it like the
+                // others, leased on the commits read.
+            } else {
+                self.say_batch_stays(
+                    batch_ref,
+                    "its record was written before it named its branch, so it stays",
+                    head.as_deref(),
+                );
+                return;
+            }
+        } else if !going.is_empty() {
             let said = ci::cancel_snapshot_runs(&*self.api, &self.repo, &snap, &self.cfg.ci_list());
             for notice in &said {
                 self.say_notice(notice);
@@ -868,7 +941,8 @@ impl<'a> QueueRun<'a> {
             return;
         }
         // Delete head, then record, each leased on the commit just read;
-        // a delete that fails is printed and leaves the rest.
+        // a delete that fails is printed and leaves the rest. A ref
+        // moved since the listing fails its lease and stays.
         if let Some(head_sha) = &head {
             if !self.delete_ref(&format!("refs/heads/{batch_ref}"), head_sha) {
                 self.say_line(&format!(
@@ -886,6 +960,30 @@ impl<'a> QueueRun<'a> {
         self.say_line(&format!("queue: cleaned up the batch refs of {batch_ref}"));
     }
 
+    /// Whether the record commit is older than 24 hours by the committer
+    /// date the forge holds for it. An unreadable date is not old.
+    fn record_older_than_a_day(&self, record_commit: &str) -> bool {
+        let (code, out) = self
+            .git
+            .capture(&["log", "-1", "--format=%ct", record_commit]);
+        if code != 0 {
+            return false;
+        }
+        let Ok(at) = out.trim().parse::<i64>() else {
+            return false;
+        };
+        crate::lock::env_now(&|n| std::env::var(n).ok()) - at > 24 * 60 * 60
+    }
+
+    /// For the tests only: make the clean-up's listing of batch heads
+    /// and records fail after printing `out` (valid refs first), so a
+    /// failed listing is chosen here and nowhere else.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn break_listing(&mut self, out: String) {
+        self.listing = Listing::Broken(out);
+    }
+
     fn delete_ref(&self, refname: &str, commit: &str) -> bool {
         let lease = format!("--force-with-lease={refname}:{commit}");
         let dst = format!(":{refname}");
@@ -893,10 +991,16 @@ impl<'a> QueueRun<'a> {
     }
 
     /// Delete the batch this very run just built and checked, through
-    /// the same clean-up for its own name: the owner question is then
-    /// "this run itself has finished waiting on it".
-    fn delete_own_batch(&self, batch_ref: &str) {
-        self.cleanup_batches(Some(batch_ref));
+    /// the same clean-up for its own name: the record commit and the
+    /// sha this run published prove ownership, so a record rewritten
+    /// since (another commit, another sha) cancels and deletes
+    /// nothing.
+    fn delete_own_batch(&self, batch_ref: &str, published_commit: &str, published_sha: &str) {
+        self.cleanup_batches(Some((
+            batch_ref.to_owned(),
+            published_commit.to_owned(),
+            published_sha.to_owned(),
+        )));
     }
 
     /// `own_red` for one entry: its exact tip's newest gating run outside the batches failed. An unreadable
@@ -1071,9 +1175,6 @@ impl<'a> QueueRun<'a> {
             return out;
         }
         self.cancel_orphans_now();
-        // While this run holds the queue lock (the holder loop drives
-        // `process`), clean up the batches left behind.
-        self.cleanup_batches(None);
         let (refs, aside_now, refusals_now, cant_look) = self.set_aside_refused(refs);
         out.aside.extend(aside_now);
         out.refusals.extend(refusals_now);
@@ -1145,7 +1246,7 @@ impl<'a> QueueRun<'a> {
         // batch built before it existed carries none. When the push
         // fails the batch is not started: a fault in the outcome.
         let record_commit = self.record_commit(&batch_ref, &sha, &kept, &built);
-        let record_ok = record_commit.is_some_and(|rc| {
+        let record_ok = record_commit.as_ref().is_some_and(|rc| {
             let spec = format!("{rc}:{BATCHES_REFS}/{batch_ref}");
             self.gitq_run(&["push", "-q", "origin", &spec]) == 0
         });
@@ -1190,7 +1291,11 @@ impl<'a> QueueRun<'a> {
                         workflow: w.clone(),
                         batch_ref: batch_ref.clone(),
                     });
-                    self.delete_own_batch(&batch_ref);
+                    self.delete_own_batch(
+                        &batch_ref,
+                        record_commit.as_deref().unwrap_or_default(),
+                        &sha,
+                    );
                     self.state.fault = true;
                     out.fault = true;
                     return out;
@@ -1249,10 +1354,26 @@ impl<'a> QueueRun<'a> {
             // verdict, and the text would name the jobs the queue cancelled itself.
             if outcome == WaitOutcome::Red && !runner_fault {
                 let snap = self.snapshot(&batch_ref, None);
-                for notice in
-                    ci::cancel_snapshot_runs(&*self.api, &self.repo, &snap, &self.cfg.ci_list())
-                {
-                    self.say_notice(&notice);
+                // The same guard as this run's own clean-up: the record
+                // must still be the one this run published. A rewritten
+                // record cancels nothing and says so in one line.
+                let published = record_commit.as_deref().unwrap_or_default();
+                match snap.record() {
+                    Some(rec) if rec.commit == published && rec.sha == sha => {
+                        for notice in ci::cancel_snapshot_runs(
+                            &*self.api,
+                            &self.repo,
+                            &snap,
+                            &self.cfg.ci_list(),
+                        ) {
+                            self.say_notice(&notice);
+                        }
+                    }
+                    _ => {
+                        self.say_line(&format!(
+                            "queue: the batch ref {batch_ref} stays: its record is not the one this run published, so nothing is cancelled or deleted"
+                        ));
+                    }
                 }
             }
             if outcome == WaitOutcome::Green {
@@ -1275,7 +1396,11 @@ impl<'a> QueueRun<'a> {
         if outcome == WaitOutcome::Green {
             self.clear_time_marks(&kept);
             let lrc = land(&self.cfg.land_cmd, &sha);
-            self.delete_own_batch(&batch_ref);
+            self.delete_own_batch(
+                &batch_ref,
+                record_commit.as_deref().unwrap_or_default(),
+                &sha,
+            );
             if lrc == 0 {
                 self.say_notice(&cidn::Notice::BatchLanded {
                     sha: sha.clone(),
@@ -1296,7 +1421,11 @@ impl<'a> QueueRun<'a> {
             return out;
         }
 
-        self.delete_own_batch(&batch_ref);
+        self.delete_own_batch(
+            &batch_ref,
+            record_commit.as_deref().unwrap_or_default(),
+            &sha,
+        );
         if runner_fault {
             // The re-run bound is spent: judged nothing, so the entry is set aside and the
             // line goes on rather than holding up what waits behind it.
@@ -1706,6 +1835,10 @@ impl LockRun for QueueRun<'_> {
         self.batch.waiting()
     }
 
+    fn cleanup(&mut self) {
+        self.cleanup_batches(None);
+    }
+
     fn process(&mut self, refs: &[String]) -> bool {
         self.state.main_red = false;
         self.state.fault = false;
@@ -1854,11 +1987,20 @@ fn recorded_of(git: &Git, record_commit: &str) -> Option<ci::BatchRecord> {
     if !is_full_sha {
         return None;
     }
-    let branch = lines.next()?.strip_prefix("branch: ")?.trim();
-    if branch.is_empty() {
-        return None;
-    }
-    let entries_line = lines.next()?.trim();
+    // Second line: `branch: <batch_ref>` in a present record, or the
+    // entries line itself in a record written before 0.2.1, which
+    // names no branch (`legacy`, branch empty).
+    let second = lines.next()?.trim();
+    let (branch, entries_line) = match second.strip_prefix("branch: ") {
+        Some(named) => {
+            let named = named.trim();
+            if named.is_empty() {
+                return None;
+            }
+            (named.to_owned(), lines.next()?.trim())
+        }
+        None => (String::new(), second),
+    };
     if !entries_line.starts_with("entries:") {
         return None;
     }

@@ -43,6 +43,10 @@ pub trait Run {
     /// Say why a holder whose end cannot be read keeps the lock, naming the holder and
     /// the exact command an operator uses after proving himself that it stopped.
     fn say_unreadable_holder(&mut self, _unreadable: &UnreadableLock) {}
+    /// Clean up what a crash left behind, once the lock is taken and
+    /// before the look for work, so an empty queue also clears it.
+    /// The default does nothing; production is the run's own clean-up.
+    fn cleanup(&mut self) {}
     /// The clock in seconds. `QUEUE_NOW` (seconds) overrides the system clock; anything unparseable is ignored.
     fn now(&mut self) -> i64 {
         env_now(&|name| std::env::var(name).ok())
@@ -429,6 +433,7 @@ pub fn queue_drain<R: Run>(run: &mut R, git: &Gitq, run_id: &str, hold_max: Opti
     if !lock_acquire(run, git, run_id) {
         return 1;
     }
+    run.cleanup();
     let mut rounds: u32 = 0;
     let mut failed_sig = String::new();
     loop {

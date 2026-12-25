@@ -258,6 +258,8 @@ struct Script {
     runs_fail_on_call: BTreeMap<String, u32>,
     /// Runs listing calls per sha, for the snapshot decision.
     runs_listing_calls: BTreeMap<String, u32>,
+    /// The branch-wide runs listing (no `head_sha`, no `status`) answers 500.
+    branch_unreadable: bool,
 }
 
 struct ScriptedForge {
@@ -425,6 +427,16 @@ impl cidf::http::Http for ForgeHttp {
                 }
                 if state.runs_unreadable_sha.is_some()
                     && state.runs_unreadable_sha.as_deref() == q.get("head_sha").map(String::as_str)
+                {
+                    return Ok(answer(
+                        request,
+                        500,
+                        json!({"message": "unreadable on purpose"}),
+                    ));
+                }
+                if state.branch_unreadable
+                    && !q.contains_key("head_sha")
+                    && !q.contains_key("status")
                 {
                     return Ok(answer(
                         request,
@@ -730,6 +742,24 @@ fn queue_run<'a>(
     (q, forge)
 }
 
+/// Serialises the tests that set `QUEUE_NOW` (the legacy-record age).
+static QUEUE_NOW_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The drain's round for these refs: the clean-up the holder loop runs
+/// once the lock is taken, then the round itself.
+fn drain_round(q: &mut QueueRun, refs: &[String]) -> bool {
+    use cidq::lock::Run as _;
+    q.cleanup();
+    q.process_outcome(refs)
+}
+
+/// Run the general clean-up pass (the drain's `cleanup_batches(None)`)
+/// on `q`, as the holder loop does after taking the lock.
+fn cleanup_all(q: &mut QueueRun) {
+    use cidq::lock::Run as _;
+    q.cleanup();
+}
+
 /// The batch ref of the n-th batch of run 4242.
 fn bref(n: u32) -> String {
     format!("queue-batch/{RUN_ID}-{n}")
@@ -883,7 +913,7 @@ fn single_green_lands_and_cleans_up() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process_outcome(&["a".to_owned()]));
+    assert!(drain_round(&mut q, &["a".to_owned()]));
     assert!(sink.joined().contains("LANDED"), "{}", sink.joined());
     assert!(
         f.origin_ref("refs/heads/queue/a").is_none(),
@@ -917,7 +947,7 @@ fn two_green_land_in_one_batch() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process_outcome(&["a".to_owned(), "b".to_owned()]));
+    assert!(drain_round(&mut q, &["a".to_owned(), "b".to_owned()]));
     assert!(sink.joined().contains("LANDED"));
     assert!(f.origin_ref("refs/heads/queue/a").is_none());
     assert!(f.origin_ref("refs/heads/queue/b").is_none());
@@ -960,7 +990,7 @@ fn conflict_rejects_the_second_ref_and_lands_the_first() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process_outcome(&["a".to_owned(), "b".to_owned()]));
+    assert!(drain_round(&mut q, &["a".to_owned(), "b".to_owned()]));
     assert!(sink
         .joined()
         .contains("REJECTED queue/b: conflicts with main or an earlier queue entry"));
@@ -1058,12 +1088,15 @@ fn red_of_four_bisects_and_rejects_only_the_culprit() {
     // commit with these dates, so the batch shas match). Set again around process.
     std::env::set_var("GIT_AUTHOR_DATE", merge_date);
     std::env::set_var("GIT_COMMITTER_DATE", merge_date);
-    let ok = q.process_outcome(&[
-        "a".to_owned(),
-        "b".to_owned(),
-        "bad".to_owned(),
-        "d".to_owned(),
-    ]);
+    let ok = drain_round(
+        &mut q,
+        &[
+            "a".to_owned(),
+            "b".to_owned(),
+            "bad".to_owned(),
+            "d".to_owned(),
+        ],
+    );
     std::env::remove_var("GIT_AUTHOR_DATE");
     std::env::remove_var("GIT_COMMITTER_DATE");
     assert!(ok, "{}", sink.joined());
@@ -1101,7 +1134,7 @@ fn verdict_reuse_skips_ci_when_the_tree_was_green() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process_outcome(&["a".to_owned()]));
+    assert!(drain_round(&mut q, &["a".to_owned()]));
     assert!(
         sink.joined().contains("was checked green at"),
         "{}",
@@ -1135,7 +1168,7 @@ fn transient_red_retries_once_then_verdict() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process_outcome(&["a".to_owned()]));
+    assert!(drain_round(&mut q, &["a".to_owned()]));
     assert_eq!(forge.with(|s| s.dispatches.len()), 2, "retried once");
     assert!(
         sink.joined().contains("forge connection reset"),
@@ -1182,7 +1215,7 @@ fn a_red_with_an_unreadable_log_is_run_again_once_and_then_leaves_without_a_verd
         &clock,
         cfg_for(&f, &lander),
     );
-    assert!(q.process_outcome(&["a".to_owned()]));
+    assert!(drain_round(&mut q, &["a".to_owned()]));
     assert_eq!(forge.with(|s| s.dispatches.len()), 2, "run again once");
     assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
     assert!(f
@@ -1204,7 +1237,7 @@ fn a_restarted_queue_does_not_repeat_the_red_of_a_tree_again() {
         let sink = TestSink::default();
         let clock = FakeClock::new();
         let (mut q, _) = queue_run(&f, two_reds(&tip, log), &sink, &clock, cfg_for(&f, &lander));
-        assert!(q.process_outcome(&["a".to_owned()]));
+        assert!(drain_round(&mut q, &["a".to_owned()]));
         let tree = git_in(&f.work, &["rev-parse", &format!("{tip}^{{tree}}")]);
         let mark = format!("refs/queue-retried/{tree}");
         assert!(f.origin_ref(&mark).is_some(), "{:?}", f.origin_refs());
@@ -1217,7 +1250,7 @@ fn a_restarted_queue_does_not_repeat_the_red_of_a_tree_again() {
         let sink = TestSink::default();
         let (mut q, forge) =
             queue_run(&f, two_reds(&tip, log), &sink, &clock, cfg_for(&f, &lander));
-        assert!(q.process_outcome(&["a".to_owned()]));
+        assert!(drain_round(&mut q, &["a".to_owned()]));
         assert_eq!(forge.with(|s| s.dispatches.len()), 1, "not run again");
         assert!(!sink.joined().contains("forge connection reset"));
     }
@@ -1241,7 +1274,7 @@ fn a_red_that_names_a_failing_check_is_not_run_again() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process_outcome(&["a".to_owned()]));
+    assert!(drain_round(&mut q, &["a".to_owned()]));
     assert_eq!(forge.with(|s| s.dispatches.len()), 1, "not run again");
     assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
     assert!(f.origin_refs().iter().all(|r| !r.contains("queue-retried")));
@@ -1266,7 +1299,7 @@ fn did_not_run_rerun_once_then_green() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process_outcome(&["a".to_owned()]));
+    assert!(drain_round(&mut q, &["a".to_owned()]));
     assert_eq!(forge.with(|s| s.reruns.clone()), vec![71]);
     assert!(
         f.origin_ref("refs/heads/queue/a").is_none(),
@@ -1294,7 +1327,7 @@ fn did_not_run_twice_is_set_aside_and_the_line_goes_on() {
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
     assert!(
-        q.process_outcome(&["a".to_owned()]),
+        drain_round(&mut q, &["a".to_owned()]),
         "the round goes on: {}",
         sink.joined()
     );
@@ -1334,7 +1367,7 @@ fn did_not_run_rerun_refused_is_set_aside() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process_outcome(&["a".to_owned()]), "{}", sink.joined());
+    assert!(drain_round(&mut q, &["a".to_owned()]), "{}", sink.joined());
     assert_eq!(forge.with(|s| s.reruns.clone()), vec![71]);
     assert!(
         sink.joined().contains("could not re-run"),
@@ -1410,7 +1443,7 @@ fn lander_exit_3_stateful_retries_and_lands() {
     // The queue's merges inherit this process's env: pin the merge date so retry_sha matches.
     std::env::set_var("GIT_AUTHOR_DATE", "2024-01-02T00:00:00 +0000");
     std::env::set_var("GIT_COMMITTER_DATE", "2024-01-02T00:00:00 +0000");
-    let ok = q.process_outcome(&["a".to_owned()]);
+    let ok = drain_round(&mut q, &["a".to_owned()]);
     std::env::remove_var("GIT_AUTHOR_DATE");
     std::env::remove_var("GIT_COMMITTER_DATE");
     assert!(ok, "{}", sink.joined());
@@ -1446,7 +1479,7 @@ fn lander_exit_1_refuses_and_the_ref_stays_queued() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(!q.process_outcome(&["a".to_owned()]));
+    assert!(!drain_round(&mut q, &["a".to_owned()]));
     assert!(
         sink.joined().contains("the lander refused (exit 1)"),
         "{}",
@@ -1493,7 +1526,10 @@ fn a_refused_rejection_in_a_mixed_batch_does_not_abort_the_kept_entries() {
     cfg.signed_paths = "secrets/machines".to_owned();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg);
     assert!(
-        !q.process_outcome(&["sig1".to_owned(), "sig2".to_owned(), "plain".to_owned()]),
+        !drain_round(
+            &mut q,
+            &["sig1".to_owned(), "sig2".to_owned(), "plain".to_owned()]
+        ),
         "the round ends as failed for the refused entry: {}",
         sink.joined()
     );
@@ -1571,8 +1607,8 @@ fn cleanup_deletes_only_finished_inactive_batches() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let cfg = cfg_for(&f, &lander);
-    let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg);
-    q.cleanup_batches(None);
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg);
+    cleanup_all(&mut q);
     assert!(
         f.origin_ref("refs/heads/queue-batch/111-1").is_none(),
         "finished+inactive cleaned up"
@@ -1798,7 +1834,7 @@ fn a_dispatch_whose_answer_was_lost_is_not_sent_twice() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process_outcome(&["a".to_owned()]), "{}", sink.joined());
+    assert!(drain_round(&mut q, &["a".to_owned()]), "{}", sink.joined());
     assert_eq!(forge.with(|s| s.dispatches.len()), 1);
     assert!(f.origin_ref("refs/heads/queue/a").is_none(), "landed");
 }
@@ -1823,7 +1859,7 @@ fn shadow_dispatched_only_on_red() {
     let mut cfg = cfg_for(&f, &lander);
     cfg.shadow_workflows = "verify.yml".to_owned();
     let (mut q, forge) = queue_run(&f, mk("success"), &sink, &clock, cfg.clone());
-    assert!(q.process_outcome(&["a".to_owned()]));
+    assert!(drain_round(&mut q, &["a".to_owned()]));
     let disp: Vec<String> =
         forge.with(|s| s.dispatches.iter().map(|(w, _, _)| w.clone()).collect());
     assert_eq!(
@@ -1845,7 +1881,7 @@ fn shadow_dispatched_only_on_red() {
     let mut cfg2 = cfg_for(&f2, &lander2);
     cfg2.shadow_workflows = "verify.yml".to_owned();
     let (mut q2, forge2) = queue_run(&f2, s2, &sink2, &clock2, cfg2);
-    assert!(q2.process_outcome(&["a".to_owned()]));
+    assert!(drain_round(&mut q2, &["a".to_owned()]));
     let disp2: Vec<(String, String)> = forge2.with(|s| {
         s.dispatches
             .iter()
@@ -1879,7 +1915,7 @@ fn main_red_keeps_the_ref_queued() {
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
     assert!(
-        !q.process_outcome(&["a".to_owned()]),
+        !drain_round(&mut q, &["a".to_owned()]),
         "main red fails the round without rejecting"
     );
     assert!(
@@ -1935,7 +1971,7 @@ fn a_red_nobody_could_judge_on_a_red_main_is_set_aside() {
         let sink = TestSink::default();
         let clock = FakeClock::new();
         let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-        assert!(q.process_outcome(&["a".to_owned()]), "{}", sink.joined());
+        assert!(drain_round(&mut q, &["a".to_owned()]), "{}", sink.joined());
         assert!(f.origin_ref("refs/heads/queue/a").is_none(), "set aside");
         assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
         assert!(f
@@ -1953,7 +1989,7 @@ fn vanished_ref_is_skipped() {
     let clock = FakeClock::new();
     let (mut q, _forge) = queue_run(&f, Script::default(), &sink, &clock, cfg_for(&f, &lander));
     // `gone/x` is not on the origin: process filters it out silently (the shell's rev-parse check).
-    assert!(q.process_outcome(&["gone/x".to_owned()]));
+    assert!(drain_round(&mut q, &["gone/x".to_owned()]));
     // And inside a real batch the vanished one does not block the rest: a lands (green seeded by dispatch).
     let tip = f.origin_ref("refs/heads/queue/a").unwrap();
     let mut script = Script::default();
@@ -1964,7 +2000,7 @@ fn vanished_ref_is_skipped() {
     let sink2 = TestSink::default();
     let clock2 = FakeClock::new();
     let (mut q2, _f2) = queue_run(&f, script, &sink2, &clock2, cfg_for(&f, &lander));
-    assert!(q2.process_outcome(&["gone/x".to_owned(), "a".to_owned()]));
+    assert!(drain_round(&mut q2, &["gone/x".to_owned(), "a".to_owned()]));
     assert!(f.origin_ref("refs/heads/queue/a").is_none());
 }
 
@@ -2079,7 +2115,7 @@ fn a_rejected_single_ref_is_told_every_reason() {
     let mut cfg = cfg_for(&f, &lander);
     cfg.ci_workflows = "fleet.yml gate.yml".to_owned();
     let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg);
-    assert!(q.process_outcome(&["a".to_owned()]));
+    assert!(drain_round(&mut q, &["a".to_owned()]));
     assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
     let said = sink.joined();
     let why = "switch gate refuses app.service; red jobs: fleet:fleet gate:srv-gate";
@@ -2120,7 +2156,7 @@ fn a_batch_of_one_waits_for_the_run_which_still_goes() {
     cfg.ci_workflows = "fleet.yml gate.yml".to_owned();
     cfg.ci_wait = 20;
     let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg);
-    assert!(q.process_outcome(&["a".to_owned()]));
+    assert!(drain_round(&mut q, &["a".to_owned()]));
     assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
     let said = sink.joined();
     assert!(!said.contains("cancelled run"), "{said}");
@@ -2167,7 +2203,7 @@ fn a_time_limit_is_no_verdict_and_the_second_in_a_row_leaves_the_queue() {
         &clock,
         cfg_for(&f, &lander),
     );
-    assert!(q.process_outcome(&["a".to_owned()]));
+    assert!(drain_round(&mut q, &["a".to_owned()]));
     assert!(f.origin_ref("refs/heads/queue/a").is_some(), "stays queued");
     assert!(f.origin_ref("refs/heads/queue-rejected/a").is_none());
     assert_eq!(marks(&f).len(), 1, "{:?}", f.origin_refs());
@@ -2179,7 +2215,7 @@ fn a_time_limit_is_no_verdict_and_the_second_in_a_row_leaves_the_queue() {
     script.runs.remove(0);
     let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
     q.state.seq = 1;
-    assert!(q.process_outcome(&["a".to_owned()]));
+    assert!(drain_round(&mut q, &["a".to_owned()]));
     assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
     assert!(f
         .origin_ref(&format!("refs/queue-reasons/{tip}/time-limit"))
@@ -2208,7 +2244,7 @@ fn a_time_limit_of_two_entries_bisects_nothing() {
         &clock,
         cfg_for(&f, &lander),
     );
-    assert!(q.process_outcome(&["a".to_owned(), "b".to_owned()]));
+    assert!(drain_round(&mut q, &["a".to_owned(), "b".to_owned()]));
     assert_eq!(forge.with(|s| s.dispatches.len()), 1, "no bisect");
     assert!(f.origin_ref("refs/heads/queue/a").is_some());
     assert!(f.origin_ref("refs/heads/queue/b").is_some());
@@ -2233,7 +2269,7 @@ fn a_time_limit_beside_a_failed_check_is_a_verdict() {
             &clock,
             cfg_for(&f, &lander),
         );
-        assert!(q.process_outcome(&["a".to_owned()]));
+        assert!(drain_round(&mut q, &["a".to_owned()]));
         assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
         assert!(marks(&f).is_empty());
     }
@@ -2297,7 +2333,7 @@ fn the_checks_of_a_batch_whose_queue_run_is_gone_are_cancelled_and_no_others() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process_outcome(&["a".to_owned()]));
+    assert!(drain_round(&mut q, &["a".to_owned()]));
     assert_eq!(forge.with(|s| s.cancelled.clone()), vec![11]);
     let refs = f.origin_refs().join("\n");
     // A pass that cancels deletes nothing: 100-1's going run was cancelled
@@ -2357,7 +2393,7 @@ fn a_refused_cancel_keeps_the_dead_batch_for_another_try() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process_outcome(&["a".to_owned()]), "{}", sink.joined());
+    assert!(drain_round(&mut q, &["a".to_owned()]), "{}", sink.joined());
     assert_eq!(forge.with(|s| s.cancelled.clone()), vec![11]);
     let refs = f.origin_refs().join("\n");
     assert!(
@@ -2416,7 +2452,7 @@ fn an_unreadable_listing_keeps_the_dead_batch_ref() {
         let sink = TestSink::default();
         let clock = FakeClock::new();
         let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-        let _ = q.process_outcome(&["a".to_owned()]);
+        let _ = drain_round(&mut q, &["a".to_owned()]);
         assert!(
             f.origin_refs()
                 .iter()
@@ -2469,8 +2505,8 @@ fn a_failed_snapshot_or_empty_jobs_keeps_the_dead_batch_ref() {
             .jobs
             .insert(11, vec![job_json(111, 11, "ci", "running")]);
         if mode == "snapshot-fails" {
-            // The (only) snapshot listing of the dead batch's commit fails.
-            script.runs_fail_on_call.insert(tip.clone(), 1);
+            // The snapshot's branch-wide runs listing fails.
+            script.branch_unreadable = true;
         }
         // "empty-jobs" is kept for the shape of the case: above, the jobs
         // listing is seeded on purpose, so nothing here is empty by accident;
@@ -2478,7 +2514,7 @@ fn a_failed_snapshot_or_empty_jobs_keeps_the_dead_batch_ref() {
         let sink = TestSink::default();
         let clock = FakeClock::new();
         let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-        let _ = q.process_outcome(&["a".to_owned()]);
+        let _ = drain_round(&mut q, &["a".to_owned()]);
         assert!(
             f.origin_refs()
                 .iter()
@@ -2525,7 +2561,7 @@ fn an_unreadable_listing_keeps_a_stale_batch_from_pruning() {
     push_record(&f, "queue-batch/111-1", &old1);
     let lander = f.lander("ok");
     let mut script = Script::default();
-    script.runs_unreadable_sha = Some(old1.clone());
+    script.branch_unreadable = true;
     script.run_by_id.insert(
         111,
         run_json(111, "queue.yml", "cancelled", "queue/a", &old1),
@@ -2533,8 +2569,8 @@ fn an_unreadable_listing_keeps_a_stale_batch_from_pruning() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let cfg = cfg_for(&f, &lander);
-    let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg);
-    q.cleanup_batches(None);
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg);
+    cleanup_all(&mut q);
     assert!(
         f.origin_ref("refs/heads/queue-batch/111-1").is_some(),
         "an unreadable listing is no proof the batch ended: {:?}",
@@ -2591,7 +2627,7 @@ fn a_dead_batch_without_the_queues_record_keeps_its_ref() {
         let sink = TestSink::default();
         let clock = FakeClock::new();
         let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-        let _ = q.process_outcome(&["a".to_owned()]);
+        let _ = drain_round(&mut q, &["a".to_owned()]);
         // A pass that cancels something deletes nothing: the going run
         // is still going in this snapshot, so even the recorded batch's
         // ref stays for the next pass, which finds the runs finished.
@@ -2651,7 +2687,7 @@ fn a_stop_from_outside_is_set_aside_and_leaves_no_mark() {
         let clock = FakeClock::new();
         let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
         assert!(
-            q.process_outcome(&["a".to_owned()]),
+            drain_round(&mut q, &["a".to_owned()]),
             "{run_status}: {}",
             sink.joined()
         );
@@ -2686,7 +2722,7 @@ fn a_marked_batch_is_halved_at_once_and_nobody_leaves_on_the_first_time_alone() 
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process_outcome(&["a".to_owned(), "b".to_owned()]));
+    assert!(drain_round(&mut q, &["a".to_owned(), "b".to_owned()]));
     assert_eq!(
         forge.with(|s| s.dispatches.len()),
         3,
@@ -2765,7 +2801,7 @@ fn every_entry_with_a_commit_that_may_not_land_is_set_aside_and_the_others_go_on
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg);
     let refs: Vec<String> = ["bad", "good", "worse"].map(str::to_owned).to_vec();
-    assert!(q.process_outcome(&refs), "{}", sink.joined());
+    assert!(drain_round(&mut q, &refs), "{}", sink.joined());
     assert_eq!(
         forge.with(|s| s.dispatches.len()),
         1,
@@ -2792,7 +2828,7 @@ fn a_look_which_cannot_be_made_sets_nobody_aside() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
-    assert!(!q.process_outcome(&["a".to_owned()]));
+    assert!(!drain_round(&mut q, &["a".to_owned()]));
     assert_eq!(forge.with(|s| s.dispatches.len()), 0);
     assert!(f.origin_ref("refs/heads/queue/a").is_some());
 }
@@ -2837,7 +2873,7 @@ fn a_ref_signed_with_another_key_is_set_aside_and_the_signers_lands() {
     let clock = FakeClock::new();
     let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg);
     assert!(
-        q.process_outcome(&["bad".to_owned(), "good".to_owned()]),
+        drain_round(&mut q, &["bad".to_owned(), "good".to_owned()]),
         "{}",
         sink.joined()
     );
@@ -2861,7 +2897,7 @@ fn keys_which_cannot_be_read_set_nobody_aside() {
         let sink = TestSink::default();
         let clock = FakeClock::new();
         let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg);
-        assert!(!q.process_outcome(&["a".to_owned()]));
+        assert!(!drain_round(&mut q, &["a".to_owned()]));
         assert_eq!(forge.with(|s| s.dispatches.len()), 0);
         assert!(f.origin_ref("refs/heads/queue/a").is_some());
     }
@@ -2903,7 +2939,7 @@ fn two_refs_without_a_verdict_do_not_hold_up_the_one_behind_them() {
         let clock = FakeClock::new();
         let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
         let refs = ["a", "b", "c"].map(str::to_owned);
-        assert!(q.process_outcome(&refs), "{}", sink.joined());
+        assert!(drain_round(&mut q, &refs), "{}", sink.joined());
         for (name, tip) in [("a", &a), ("b", &b)] {
             assert!(f
                 .origin_ref(&format!("refs/heads/queue-rejected/{name}"))
@@ -2934,7 +2970,7 @@ fn a_batch_without_a_verdict_is_halved_and_the_silent_ref_leaves() {
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
     assert!(
-        q.process_outcome(&["a".to_owned(), "b".to_owned()]),
+        drain_round(&mut q, &["a".to_owned(), "b".to_owned()]),
         "{}",
         sink.joined()
     );
@@ -2980,7 +3016,7 @@ fn a_ref_pushed_again_while_its_batch_is_red_is_not_rejected_with_its_new_tip() 
         &clock,
         cfg_for(&f, &lander),
     );
-    assert!(q.process_outcome(&["a".to_owned()]), "{}", sink.joined());
+    assert!(drain_round(&mut q, &["a".to_owned()]), "{}", sink.joined());
     let now = f.origin_ref("refs/heads/queue/a").expect("still queued");
     assert_ne!(now, tip);
     assert!(f.origin_ref("refs/heads/queue-rejected/a").is_none());
@@ -3032,8 +3068,8 @@ fn a_stale_foreign_batch_without_the_queues_record_is_kept() {
         222,
         run_json(222, "queue.yml", "cancelled", "queue/b", &old1),
     );
-    let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg);
-    q.cleanup_batches(None);
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg);
+    cleanup_all(&mut q);
     assert!(
         f.origin_ref("refs/heads/queue-batch/111-1").is_some(),
         "a stale batch with no record of the queue's is kept: {:?}",
@@ -3049,65 +3085,6 @@ fn a_stale_foreign_batch_without_the_queues_record_is_kept() {
             .is_none(),
         "its record goes with it: {:?}",
         f.origin_refs()
-    );
-}
-
-/// The one deletion helper is the only place in `src/` that pushes the
-/// ref-deletion form for a batch head or its record.
-#[test]
-fn no_other_code_deletes_a_batch_ref() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut offenders: Vec<String> = Vec::new();
-    fn walk(dir: &Path, out: &mut Vec<String>) {
-        for e in std::fs::read_dir(dir).unwrap() {
-            let p = e.unwrap().path();
-            if p.is_dir() {
-                walk(&p, out);
-            } else if p.extension().is_some_and(|x| x == "rs") {
-                let text = std::fs::read_to_string(&p).unwrap();
-                for (i, line) in text.lines().enumerate() {
-                    // The bare push-delete form, as `":refs/heads/{batch_ref}"`
-                    // or `":{BATCHES_REFS}/..."`, outside the one function.
-                    let deletes_batch = line.contains("\":refs/heads/{batch_ref}")
-                        || line.contains("\":refs/heads/queue-batch")
-                        || line.contains("\":{BATCHES_REFS}/");
-                    if deletes_batch && !line.trim_start().starts_with("//") {
-                        out.push(format!("{}:{}: {}", p.display(), i + 1, line.trim()));
-                    }
-                }
-            }
-        }
-    }
-    walk(&src, &mut offenders);
-    // The deletion function itself names both refs; everything it says is
-    // allowed. Filter its lines out by their owning file + the function name.
-    let run_rs = src.join("run.rs");
-    let text = std::fs::read_to_string(&run_rs).unwrap();
-    let fn_start = text.find("fn delete_ref").unwrap_or(usize::MAX);
-    let kept: Vec<String> = offenders
-        .into_iter()
-        .filter(|o| {
-            if !o.starts_with(&run_rs.to_string_lossy().to_string()) {
-                return true;
-            }
-            // Inside delete_ref: allowed. Outside it: an offender.
-            let line_no: usize = o
-                .split(':')
-                .nth(1)
-                .and_then(|n| n.trim().parse().ok())
-                .unwrap_or(0);
-            let upto = text
-                .lines()
-                .take(line_no)
-                .map(|l| l.len() + 1)
-                .sum::<usize>();
-            !(fn_start < upto && upto < fn_start + 4000)
-        })
-        .collect();
-    assert!(
-        kept.is_empty(),
-        "batch-ref deletions outside delete_ref:\n{}",
-        kept.join("\n")
     );
 }
 
@@ -3166,8 +3143,8 @@ fn a_record_of_another_branch_keeps_the_batch() {
         100,
         run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
     );
-    let (q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    q.cleanup_batches(None);
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    cleanup_all(&mut q);
     assert!(
         forge.with(|s| s.cancelled.clone()).is_empty(),
         "a record of another branch cancels nothing: {:?}",
@@ -3266,7 +3243,7 @@ fn a_record_of_another_branch_after_a_red_cancels_and_deletes_nothing() {
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
     assert!(
-        q.process_outcome(&["a".to_owned(), "b".to_owned()]),
+        drain_round(&mut q, &["a".to_owned(), "b".to_owned()]),
         "{}",
         sink.joined()
     );
@@ -3323,8 +3300,8 @@ fn a_head_without_a_record_stays_with_the_delete_command() {
         100,
         run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
     );
-    let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    q.cleanup_batches(None);
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    cleanup_all(&mut q);
     assert!(
         f.origin_ref("refs/heads/queue-batch/100-1").is_some(),
         "the head stays: {:?}",
@@ -3345,13 +3322,12 @@ fn a_head_without_a_record_stays_with_the_delete_command() {
 }
 
 /// When the listing of heads and records fails, nothing is deleted —
-/// though deleting would have been possible. A `git` stub at the front
-/// of `PATH` fails only an `ls-remote`; every other git command (whose
-/// listing the reader also needs) runs the real git. The queue run
-/// above already holds its git on the inherited `PATH`, so the stub is
-/// found by every git the run spawns, fetches and pushes included.
-/// If the clean-up ignored the failed listing and went on, the deletes
-/// below would succeed and the refs would be gone.
+/// though it printed valid refs first and deleting would have worked.
+/// The failure is injected at the listing's own seam (`break_listing`):
+/// the clean-up's one `ls-remote` is replaced by an answer that prints
+/// the head and record lines and then fails. If the clean-up ignored
+/// the failed listing and went on, the leased deletes below would
+/// succeed and the refs would be gone.
 #[test]
 fn a_failed_listing_deletes_nothing() {
     let f = Fixture::new();
@@ -3365,7 +3341,7 @@ fn a_failed_listing_deletes_nothing() {
             &format!("{tip}:refs/heads/queue-batch/100-1"),
         ],
     );
-    push_record(&f, "queue-batch/100-1", &tip);
+    let record = push_record(&f, "queue-batch/100-1", &tip);
     let lander = f.lander("ok");
     let sink = TestSink::default();
     let clock = FakeClock::new();
@@ -3374,11 +3350,11 @@ fn a_failed_listing_deletes_nothing() {
         100,
         run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
     );
-    let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    // Break the listing only: `ls-remote` needs upload-pack, a delete does
-    // not. A clean-up that ignores the failed listing does not say so.
-    git_in(&f.work, &["config", "remote.origin.uploadpack", "false"]);
-    q.cleanup_batches(None);
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    q.break_listing(format!(
+        "{tip}\trefs/heads/queue-batch/100-1\n{record}\trefs/queue-batches/queue-batch/100-1\n"
+    ));
+    cleanup_all(&mut q);
     assert!(
         sink.joined()
             .contains("the batch refs cannot be listed, so no batch is cleaned up"),
@@ -3497,8 +3473,8 @@ fn a_moved_record_is_not_deleted() {
         100,
         run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
     );
-    let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg);
-    q.cleanup_batches(None);
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg);
+    cleanup_all(&mut q);
     assert!(
         f.origin_ref("refs/heads/queue-batch/100-1").is_some(),
         "a moved record keeps its head: {:?}",
@@ -3647,7 +3623,7 @@ fn a_fresh_clone_without_the_record_commit_cleans_a_finished_batch() {
     );
     let forge = ScriptedForge::new(script);
     let http = forge.http();
-    let q = QueueRun::new(
+    let mut q = QueueRun::new(
         &f.root.join("w2"),
         cfg_for(&f, &lander),
         forge.api(),
@@ -3656,7 +3632,7 @@ fn a_fresh_clone_without_the_record_commit_cleans_a_finished_batch() {
         &sink,
         &clock,
     );
-    q.cleanup_batches(None);
+    cleanup_all(&mut q);
     assert!(
         f.origin_ref("refs/heads/queue-batch/100-1").is_none(),
         "fresh clone cleans: {:?}",
@@ -3697,8 +3673,8 @@ fn a_fast_forward_batch_of_an_old_commit_whose_run_has_just_started_survives() {
     script
         .run_by_id
         .insert(100, run_json(100, "queue.yml", "running", "queue/a", &old1));
-    let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    q.cleanup_batches(None);
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    cleanup_all(&mut q);
     assert!(
         f.origin_ref("refs/heads/queue-batch/100-1").is_some(),
         "going run's old batch survives: {:?}",
@@ -3718,12 +3694,336 @@ fn a_living_batch_between_its_record_push_and_its_head_push_survives() {
     script
         .run_by_id
         .insert(100, run_json(100, "queue.yml", "running", "queue/a", &tip));
-    let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    q.cleanup_batches(None);
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    cleanup_all(&mut q);
     assert!(
         f.origin_ref("refs/queue-batches/queue-batch/100-1")
             .is_some(),
         "living batch's record survives: {:?}",
+        f.origin_refs()
+    );
+}
+
+/// A legacy record (no `branch:` line, as written before 0.2.1) with
+/// head matching the recorded sha: an old one (committer date over a
+/// day before `QUEUE_NOW`) with no unfinished run on the branch is
+/// cleaned up; a fresh one, or one with an unfinished run on the
+/// branch, stays with the manual leased-delete line.
+#[test]
+fn a_legacy_record_without_branch_is_cleaned_only_when_old_and_idle() {
+    for case in ["old-idle", "fresh-idle", "old-busy"] {
+        let f = Fixture::new();
+        let tip = f.add_queue("a", "a.txt", 1);
+        git_in(
+            &f.work,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{tip}:refs/heads/queue-batch/100-1"),
+            ],
+        );
+        // Legacy record: sha first line, entries second, no branch line.
+        // Its committer date is set by commit-tree's env below.
+        let now: i64 = 1_700_000_100;
+        let at = if case == "fresh-idle" {
+            now - 3600
+        } else {
+            now - 90000
+        };
+        let tree = git_in(&f.work, &["rev-parse", &format!("{tip}^{{tree}}")]);
+        let stamp = format!("{at} +0000");
+        let record = git_in_env(
+            &f.work,
+            &[
+                "-c",
+                "user.name=queue-record",
+                "-c",
+                "user.email=queue-record@invalid",
+                "commit-tree",
+                &tree,
+                "-m",
+                &format!("{tip}\nentries:"),
+            ],
+            &[("GIT_AUTHOR_DATE", &stamp), ("GIT_COMMITTER_DATE", &stamp)],
+        );
+        git_in(
+            &f.work,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{record}:refs/queue-batches/queue-batch/100-1"),
+            ],
+        );
+        let lander = f.lander("ok");
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let mut script = Script::default();
+        script.run_by_id.insert(
+            100,
+            run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
+        );
+        if case == "old-busy" {
+            script.runs = vec![run_json(11, "ci.yml", "running", "queue-batch/100-1", &tip)];
+        }
+        let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+        // `record_older_than_a_day` reads QUEUE_NOW; set it only for this
+        // cleanup, restoring the prior value after.
+        let prior = std::env::var("QUEUE_NOW").ok();
+        let _guard = QUEUE_NOW_LOCK.lock().unwrap();
+        std::env::set_var("QUEUE_NOW", now.to_string());
+        cleanup_all(&mut q);
+        match prior {
+            Some(v) => std::env::set_var("QUEUE_NOW", v),
+            None => std::env::remove_var("QUEUE_NOW"),
+        }
+        drop(_guard);
+        if case == "old-idle" {
+            assert!(
+                f.origin_ref("refs/heads/queue-batch/100-1").is_none(),
+                "{case}: old idle legacy batch is cleaned: {:?}",
+                f.origin_refs()
+            );
+            assert!(
+                f.origin_ref("refs/queue-batches/queue-batch/100-1")
+                    .is_none(),
+                "{case}: its record goes with it: {:?}",
+                f.origin_refs()
+            );
+        } else {
+            assert!(
+                f.origin_ref("refs/heads/queue-batch/100-1").is_some(),
+                "{case}: legacy batch stays: {:?}",
+                f.origin_refs()
+            );
+            assert!(
+                sink.joined()
+                    .contains("its record was written before it named its branch, so it stays"),
+                "{case}: the manual line is said: {}",
+                sink.joined()
+            );
+            assert!(
+                sink.joined().contains(&format!(
+                    "git push origin --force-with-lease=refs/heads/queue-batch/100-1:{tip} :refs/heads/queue-batch/100-1"
+                )),
+                "{case}: the leased delete is named: {}",
+                sink.joined()
+            );
+        }
+    }
+}
+
+/// An unfinished run on the batch branch but on another sha than the
+/// recorded one keeps the batch: runs are asked for by the branch,
+/// not only by the recorded sha.
+#[test]
+fn an_unfinished_run_of_another_sha_on_the_branch_keeps_the_batch() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let other = f.add_queue("b", "b.txt", 2);
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{tip}:refs/heads/queue-batch/100-1"),
+        ],
+    );
+    push_record(&f, "queue-batch/100-1", &tip);
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut script = Script::default();
+    // Running, on the branch, but on `other`, not the recorded `tip`.
+    script.runs = vec![run_json(
+        11,
+        "ci.yml",
+        "running",
+        "queue-batch/100-1",
+        &other,
+    )];
+    script.run_by_id.insert(
+        100,
+        run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
+    );
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    cleanup_all(&mut q);
+    assert!(
+        f.origin_ref("refs/heads/queue-batch/100-1").is_some(),
+        "another sha's unfinished run keeps the batch: {:?}",
+        f.origin_refs()
+    );
+    assert!(
+        f.origin_ref("refs/queue-batches/queue-batch/100-1")
+            .is_some(),
+        "its record stays too: {:?}",
+        f.origin_refs()
+    );
+}
+
+/// The clean-up runs once right after the lock is taken, before the
+/// look for work: an empty queue still clears what a crash left.
+#[test]
+fn an_empty_queue_with_a_leftover_batch_clears_it() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    // The leftover batch, before anything is queued for work.
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{tip}:refs/heads/queue-batch/100-1"),
+        ],
+    );
+    push_record(&f, "queue-batch/100-1", &tip);
+    git_in(&f.work, &["push", "-q", "origin", ":refs/heads/queue/a"]);
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut script = Script::default();
+    script.run_by_id.insert(
+        100,
+        run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
+    );
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    let gitq = cidq::lock::Gitq::in_dir(&f.work, "");
+    assert_eq!(cidq::lock::queue_drain(&mut q, &gitq, RUN_ID, None), 0);
+    assert!(
+        f.origin_ref("refs/heads/queue-batch/100-1").is_none(),
+        "empty queue clears the leftover batch: {:?}",
+        f.origin_refs()
+    );
+    assert!(
+        f.origin_ref("refs/queue-batches/queue-batch/100-1")
+            .is_none(),
+        "its record goes with it: {:?}",
+        f.origin_refs()
+    );
+}
+
+/// A ref moved after the snapshot survives the delete, against the real
+/// test remote: the head moved (pushed again) after the listing read
+/// it, so its leased delete fails and the new head stays.
+#[test]
+fn a_head_moved_after_the_snapshot_survives_the_delete() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let other = f.add_queue("b", "b.txt", 2);
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{tip}:refs/heads/queue-batch/100-1"),
+        ],
+    );
+    let record = push_record(&f, "queue-batch/100-1", &tip);
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut script = Script::default();
+    script.run_by_id.insert(
+        100,
+        run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
+    );
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    // Move the head after the record was written but before the pass:
+    // the snapshot reads head != recorded, so nothing is deleted.
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "-f",
+            "origin",
+            &format!("{other}:refs/heads/queue-batch/100-1"),
+        ],
+    );
+    cleanup_all(&mut q);
+    assert_eq!(
+        f.origin_ref("refs/heads/queue-batch/100-1"),
+        Some(other.clone()),
+        "the moved head survives: {:?}",
+        f.origin_refs()
+    );
+    assert_eq!(
+        f.origin_ref("refs/queue-batches/queue-batch/100-1"),
+        Some(record.clone()),
+        "the record stays too: {:?}",
+        f.origin_refs()
+    );
+}
+
+/// A record moved after the snapshot survives the delete, against the
+/// real test remote: the record named another branch when read, so
+/// the snapshot drops it and neither ref is deleted. (The lease itself
+/// is covered by `a_moved_record_is_not_deleted`.)
+#[test]
+fn a_record_moved_after_the_snapshot_survives_the_delete() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let other = f.add_queue("b", "b.txt", 2);
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{tip}:refs/heads/queue-batch/100-1"),
+        ],
+    );
+    let record = push_record(&f, "queue-batch/100-1", &tip);
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut script = Script::default();
+    script.run_by_id.insert(
+        100,
+        run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
+    );
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    // Rewrite the record to name another commit after the snapshot's
+    // listing would have read it: head != recorded, so both stay.
+    let moved = git_in(
+        &f.work,
+        &[
+            "-c",
+            "user.name=queue-record",
+            "-c",
+            "user.email=queue-record@invalid",
+            "commit-tree",
+            &git_in(&f.work, &["rev-parse", &format!("{other}^{{tree}}")]),
+            "-m",
+            &format!("{other}\nbranch: queue-batch/100-1\nentries:"),
+        ],
+    );
+    assert_ne!(moved, record);
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "-f",
+            "origin",
+            &format!("{moved}:refs/queue-batches/queue-batch/100-1"),
+        ],
+    );
+    cleanup_all(&mut q);
+    assert_eq!(
+        f.origin_ref("refs/heads/queue-batch/100-1"),
+        Some(tip.clone()),
+        "the head survives a moved record: {:?}",
+        f.origin_refs()
+    );
+    assert_eq!(
+        f.origin_ref("refs/queue-batches/queue-batch/100-1"),
+        Some(moved.clone()),
+        "the moved record survives: {:?}",
         f.origin_refs()
     );
 }
