@@ -678,6 +678,19 @@ fn a_main_that_moved_while_the_push_failed_is_code_three() {
     assert_eq!(fx.main_tip(), fx.moved);
 }
 
+/// A tag named `main` on a commit outside the batch's ancestry must not be taken for the branch:
+/// with tags followed the short name resolves to the tag and the fast-forward check goes astray.
+#[test]
+fn a_tag_named_main_does_not_shadow_the_branch() {
+    let fx = Fixture::new();
+    // Tag `main` on the stale commit, whose ancestry the green batch does not have.
+    git_in(&fx.origin, &["update-ref", "refs/tags/main", &fx.stale]);
+    let forge = start(&fx, &[(&fx.b1, ok_run(&fx.b1))]);
+    let out = land(&fx, &forge, &fx.b1, &[]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(fx.main_tip(), fx.b1);
+}
+
 #[test]
 fn a_fetch_that_fails_ends_the_run_with_gits_own_code() {
     let fx = Fixture::new();

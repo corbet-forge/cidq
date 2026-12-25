@@ -294,6 +294,7 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
     let fetched = git.run(&[
         "fetch",
         "-q",
+        "--no-tags",
         &env.ssh_url,
         "+refs/heads/main:refs/heads/main",
         "+refs/heads/queue-batch/*:refs/remotes/batch/*",
@@ -311,7 +312,7 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
         eprintln!("{}", notice::land_not_a_batch_tip(sha));
         return Ok(1);
     }
-    if git.succeeds(&["merge-base", "--is-ancestor", sha, "main"]) {
+    if git.succeeds(&["merge-base", "--is-ancestor", sha, "refs/heads/main"]) {
         println!("{}", notice::land_already_part(sha));
         return Ok(0);
     }
@@ -380,14 +381,16 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
         );
         return Ok(1);
     }
-    if !git.succeeds(&["merge-base", "--is-ancestor", "main", sha]) {
+    if !git.succeeds(&["merge-base", "--is-ancestor", "refs/heads/main", sha]) {
         eprintln!("{}", notice::land_main_moved(sha));
         return Ok(3);
     }
     if let Some(rules) = &env.rules {
         let looked = landcheck::signers(&client(), &rules.signer_keys_url, work)
             .map_err(landcheck::Refused::Cannot)
-            .and_then(|keys| landcheck::check(&git, &scratch, work, "main", sha, rules, &keys));
+            .and_then(|keys| {
+                landcheck::check(&git, &scratch, work, "refs/heads/main", sha, rules, &keys)
+            });
         match looked {
             Ok(count) => println!("{}", notice::land_rules_hold(count)),
             Err(refused) => {
@@ -412,13 +415,14 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
         let fetched = git.run(&[
             "fetch",
             "-q",
+            "--no-tags",
             &env.ssh_url,
             "+refs/heads/main:refs/heads/main",
         ]);
         if fetched != 0 {
             return Err(fetched);
         }
-        if !git.succeeds(&["merge-base", "--is-ancestor", "main", sha]) {
+        if !git.succeeds(&["merge-base", "--is-ancestor", "refs/heads/main", sha]) {
             eprintln!("{}", notice::land_main_moved_during_push());
             return Ok(3);
         }
