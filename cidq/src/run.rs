@@ -294,6 +294,44 @@ impl Config {
     }
 }
 
+/// The result of building and settling one batch, as one `#[must_use]` type:
+/// the entries kept, the entries set aside, and the refusals (entries whose
+/// rejection or set-aside the forge refused, so they stay queued). No early
+/// return can drop the refusals: every path out of `process_inner` builds
+/// one of these, and the program's exit code for the round is computed in
+/// one place ([`RoundOutcome::ok`]) from it.
+#[must_use]
+#[derive(Debug, Default)]
+pub struct RoundOutcome {
+    /// Entries the round took (landed, dropped, rejected, or knowingly left
+    /// queued by a verdict the drain must not retry on the same picture).
+    pub kept: Vec<String>,
+    /// Entries set aside out of the queue in this round.
+    pub aside: Vec<String>,
+    /// Entries whose rejection the forge refused; they stay queued.
+    pub refusals: Vec<String>,
+    /// The round faulted (a look that could not be made, an unreadable
+    /// batch head, a dispatch the forge refused, the lander refused, a
+    /// timeout): the drain must not read it as success.
+    pub fault: bool,
+}
+
+impl RoundOutcome {
+    /// The round stands unless a fault or a refusal says otherwise — the
+    /// one place the round's success is decided.
+    pub fn ok(&self) -> bool {
+        !self.fault && self.refusals.is_empty()
+    }
+
+    /// Fold another round's outcome into this one, keeping every refusal.
+    pub fn fold(&mut self, other: RoundOutcome) {
+        self.kept.extend(other.kept);
+        self.aside.extend(other.aside);
+        self.refusals.extend(other.refusals);
+        self.fault = self.fault || other.fault;
+    }
+}
+
 /// The state the shell kept in globals, one field per global.
 #[derive(Debug, Default)]
 pub struct RunState {
@@ -843,7 +881,8 @@ impl<'a> QueueRun<'a> {
     }
 
     /// `isolate_and_process REF...`: refs known red on their own tip go each alone after the batch.
-    pub fn isolate_and_process(&mut self, refs: &[String]) -> bool {
+    pub fn isolate_and_process(&mut self, refs: &[String]) -> RoundOutcome {
+        let mut out = RoundOutcome::default();
         // Entries under suspicion of not finishing are batched apart, by how far the halving of each came, after the
         // others: a new entry neither waits for them nor starts their search again.
         let marks = self.time_marks();
@@ -855,20 +894,23 @@ impl<'a> QueueRun<'a> {
                 None => others.push(r.clone()),
             }
         }
-        let mut ok = others.is_empty() || self.isolate_and_process_clean(&others);
+        if !others.is_empty() {
+            out.fold(self.isolate_and_process_clean(&others));
+        }
         for (n, group) in suspects {
             if n == 1 {
                 for r in &group {
-                    ok &= self.process(std::slice::from_ref(r));
+                    out.fold(self.process(std::slice::from_ref(r)));
                 }
             } else {
-                ok &= self.process(&group);
+                out.fold(self.process(&group));
             }
         }
-        ok
+        out
     }
 
-    fn isolate_and_process_clean(&mut self, refs: &[String]) -> bool {
+    fn isolate_and_process_clean(&mut self, refs: &[String]) -> RoundOutcome {
+        let mut out = RoundOutcome::default();
         let (batch_refs, alone) = if refs.len() > 1 {
             let mut batch_refs = Vec::new();
             let mut alone = Vec::new();
@@ -888,24 +930,32 @@ impl<'a> QueueRun<'a> {
                 entries: alone.clone(),
             });
         }
-        let mut ok = true;
-        if !batch_refs.is_empty() && !self.process(&batch_refs) {
-            ok = false;
+        if !batch_refs.is_empty() {
+            out.fold(self.process(&batch_refs));
         }
         for r in &alone {
-            if !self.process(std::slice::from_ref(r)) {
-                ok = false;
-            }
+            out.fold(self.process(std::slice::from_ref(r)));
         }
-        ok
+        out
     }
 
-    /// `process REF...`: land these refs, bisecting on red. `true` succeeded (every ref taken or knowingly
-    /// left queued by a verdict the drain must not retry on the same picture — see the shell: return 0 paths
-    /// are success here, return 1 paths failure).
-    pub fn process(&mut self, refs_in: &[String]) -> bool {
+    /// `process REF...`: land these refs, bisecting on red. The result is
+    /// one [`RoundOutcome`]: kept entries, set-aside entries and refusals
+    /// ride together out of every path, so no early return drops a refusal.
+    pub fn process(&mut self, refs_in: &[String]) -> RoundOutcome {
+        self.process_inner(refs_in)
+    }
+
+    /// The round's success, computed in one place from its outcome: the
+    /// drain reads this and nothing else.
+    pub fn process_outcome(&mut self, refs_in: &[String]) -> bool {
+        self.process(refs_in).ok()
+    }
+
+    fn process_inner(&mut self, refs_in: &[String]) -> RoundOutcome {
+        let mut out = RoundOutcome::default();
         if refs_in.is_empty() {
-            return true;
+            return out;
         }
         let _ = self.batch.fetch();
         let refs: Vec<String> = refs_in
@@ -914,16 +964,20 @@ impl<'a> QueueRun<'a> {
             .cloned()
             .collect();
         if refs.is_empty() {
-            return true;
+            return out;
         }
         self.cancel_orphans_now();
         self.cancel_dead_batches();
-        let Some(refs) = self.set_aside_refused(refs) else {
+        let (refs, aside_now, refusals_now, cant_look) = self.set_aside_refused(refs);
+        out.aside.extend(aside_now);
+        out.refusals.extend(refusals_now);
+        if cant_look {
             self.state.fault = true;
-            return false;
-        };
+            out.fault = true;
+            return out;
+        }
         if refs.is_empty() {
-            return true;
+            return out;
         }
         let kept = self.batch.build(&refs);
         self.state.kept = kept.clone();
@@ -932,12 +986,13 @@ impl<'a> QueueRun<'a> {
         // refusal rides along separately — the round ends as failed for that entry
         // alone, not for the others. With nothing kept it is failure, not an empty
         // batch read as success.
-        let refused = !self.batch.build_refused().is_empty();
-        if refused {
+        out.refusals
+            .extend(self.batch.build_refused().iter().cloned());
+        if !out.refusals.is_empty() {
             self.state.fault = true;
         }
         if kept.is_empty() {
-            return !refused;
+            return out;
         }
         // The tips this batch is made of, read now: every cleanup below compares and leases
         // against these, so a ref pushed again keeps its new tip however the batch ends.
@@ -946,15 +1001,18 @@ impl<'a> QueueRun<'a> {
         let sha = head_out.trim().to_owned();
         if code != 0 || sha.is_empty() {
             self.state.fault = true;
-            return false;
+            out.fault = true;
+            return out;
         }
         let (_, main_out) = self.git.capture(&["rev-parse", "origin/main"]);
         if sha == main_out.trim() {
             self.batch.landed_cleanup_at(&kept, &built);
-            return !refused;
+            out.kept.extend(kept.iter().cloned());
+            return out;
         }
         if self.batch.drop_if_main_holds_at(&sha, &kept, &built) {
-            return !refused;
+            out.kept.extend(kept.iter().cloned());
+            return out;
         }
         self.state.seq += 1;
         let batch_ref = format!("queue-batch/{}-{}", self.cfg.run_id, self.state.seq);
@@ -1011,7 +1069,8 @@ impl<'a> QueueRun<'a> {
                         let _ = self.delete_batch_ref(&dead);
                     }
                     self.state.fault = true;
-                    return false;
+                    out.fault = true;
+                    return out;
                 }
             }
             let mut ci_cfg = self.cfg.ci_config();
@@ -1094,22 +1153,26 @@ impl<'a> QueueRun<'a> {
                     entries: kept.clone(),
                 });
                 self.batch.landed_cleanup_at(&kept, &built);
-                return !refused;
+                out.kept.extend(kept.iter().cloned());
+                return out;
             }
             if lrc == 3 {
                 self.say_notice(&cidn::Notice::MainMoved);
-                return self.process(&kept) && !refused;
+                out.fold(self.process(&kept));
+                return out;
             }
             self.say_notice(&cidn::Notice::LanderRefused { exit: lrc });
             self.state.fault = true;
-            return false;
+            out.fault = true;
+            return out;
         }
 
         self.delete_own_batch(&batch_ref, &sha);
         if runner_fault {
             // The re-run bound is spent: judged nothing, so the entry is set aside and the
             // line goes on rather than holding up what waits behind it.
-            return self.no_verdict(&kept) && !refused;
+            out.fold(self.no_verdict(&kept));
+            return out;
         }
         if outcome == WaitOutcome::Timeout {
             self.say_notice(&cidn::Notice::CiTimedOut {
@@ -1117,18 +1180,20 @@ impl<'a> QueueRun<'a> {
                 seconds: self.cfg.ci_wait,
             });
             self.state.fault = true;
-            return false;
+            out.fault = true;
+            return out;
         }
         // Red: main may have taken the same content meanwhile.
         let _ = self.batch.fetch();
         if self.batch.drop_if_main_holds_at(&sha, &kept, &built) {
-            return true;
+            out.kept.extend(kept.iter().cloned());
+            return out;
         }
         // A ref alone that was pushed again while it was checked: what the checks say is about the old tip.
         if let ([entry], [Some(built)]) = (kept.as_slice(), built.as_slice()) {
             if self.batch.queue_sha(entry).is_some_and(|now| now != *built) {
                 println!("queue: {entry} was pushed again while it was checked; it stays queued and its new tip is checked");
-                return true;
+                return out;
             }
         }
 
@@ -1140,7 +1205,10 @@ impl<'a> QueueRun<'a> {
             &batch_ref,
             &self.cfg.ci_list(),
         ) {
-            Some(ci::Unjudged::TimeLimit { minutes }) => return self.time_limited(&kept, minutes),
+            Some(ci::Unjudged::TimeLimit { minutes }) => {
+                out.fold(self.time_limited(&kept, minutes));
+                return out;
+            }
             Some(ci::Unjudged::Stopped) => {
                 // Stopped from outside judges nothing, and gets the one retry the tree
                 // repeat already promises: run it once more, marked the same way, so a
@@ -1153,9 +1221,11 @@ impl<'a> QueueRun<'a> {
                 );
                 if !self.state.halving && !self.retried_before(&tree) {
                     self.mark_retried(&tree, &sha);
-                    return self.process(&kept);
+                    out.fold(self.process(&kept));
+                    return out;
                 }
-                return self.no_verdict(&kept);
+                out.fold(self.no_verdict(&kept));
+                return out;
             }
             None => {}
         }
@@ -1171,7 +1241,8 @@ impl<'a> QueueRun<'a> {
         if logs != ci::RedLogs::Judged && !halving && !self.retried_before(&tree) {
             self.mark_retried(&tree, &sha);
             self.say_notice(&cidn::Notice::TransientRed { sha: sha.clone() });
-            return self.process(&kept);
+            out.fold(self.process(&kept));
+            return out;
         }
         if logs == ci::RedLogs::Judged {
             self.clear_time_marks(&kept);
@@ -1188,12 +1259,15 @@ impl<'a> QueueRun<'a> {
             // A log which was dropped or cannot be read says nothing about the sources: set
             // aside (halving a batch first) and go on, as after the repeat below.
             if logs != ci::RedLogs::Judged {
-                return self.no_verdict(&kept);
+                out.fold(self.no_verdict(&kept));
+                return out;
             }
-            return false;
+            out.fault = true;
+            return out;
         }
         if logs == ci::RedLogs::Unreadable {
-            return self.no_verdict(&kept);
+            out.fold(self.no_verdict(&kept));
+            return out;
         }
         if kept.len() == 1 {
             let workflows = self.state.last_red.clone();
@@ -1202,32 +1276,38 @@ impl<'a> QueueRun<'a> {
                 .reject(&kept[0], &cidn::Reason::Red { workflows })
             {
                 self.state.fault = true;
-                return false;
+                out.fault = true;
+                out.refusals.push(kept[0].clone());
+                return out;
             }
-            return true;
+            out.aside.push(kept[0].clone());
+            return out;
         }
         self.say_notice(&cidn::Notice::Bisecting { count: kept.len() });
         let half = kept.len() / 2;
-        let first = &kept[..half];
-        let second = &kept[half..];
-        let a = self.process(first);
-        let b = self.process(second);
-        a && b
+        let first = kept[..half].to_vec();
+        let second = kept[half..].to_vec();
+        out.fold(self.process(&first));
+        out.fold(self.process(&second));
+        out
     }
 
     /// Nothing can be read about the failed checks of these entries, also at the second try. Several are halved;
     /// one alone is set aside as without a verdict, which is no judgement on it, and the line goes on: what has no
     /// verdict never holds up what is behind it. The status text says how often it was tried: a batch which was
     /// halved and then found unreadable alone was tried fewer times than one stopped twice.
-    fn no_verdict(&mut self, kept: &[String]) -> bool {
+    fn no_verdict(&mut self, kept: &[String]) -> RoundOutcome {
+        let mut out = RoundOutcome::default();
         if kept.len() > 1 {
             println!("queue: no verdict for {}: they are halved", kept.join(" "));
             let before = std::mem::replace(&mut self.state.halving, true);
             let half = kept.len() / 2;
-            let a = self.process(&kept[..half]);
-            let b = self.process(&kept[half..]);
+            let first = kept[..half].to_vec();
+            let second = kept[half..].to_vec();
+            out.fold(self.process(&first));
+            out.fold(self.process(&second));
             self.state.halving = before;
-            return a && b;
+            return out;
         }
         let why = if self.state.halving {
             "no verdict, the change was not judged: nothing can be read about its failed checks, once, alone after halving; push it again"
@@ -1241,32 +1321,48 @@ impl<'a> QueueRun<'a> {
             why,
         ) {
             self.state.fault = true;
-            return false;
+            out.fault = true;
+            out.refusals.push(kept[0].clone());
+            return out;
         }
-        true
+        out.aside.push(kept[0].clone());
+        out
     }
 
     /// The entries the lander would not land are taken out of the queue before anything is checked, so that one of
-    /// them never holds up the others. `None`: the look could not be made, so nothing is known about any entry.
-    fn set_aside_refused(&mut self, refs: Vec<String>) -> Option<Vec<String>> {
+    /// them never holds up the others. Returns the entries left to check and
+    /// those set aside; a refused set-aside is a refusal carried in the
+    /// outcome, never a dropped batch: the other entries are still looked
+    /// at. When the look itself cannot be made (`cant_look`), nothing is
+    /// known about any entry and the caller faults the round.
+    fn set_aside_refused(
+        &mut self,
+        refs: Vec<String>,
+    ) -> (Vec<String>, Vec<String>, Vec<String>, bool) {
         let Some(rules) = self.cfg.rules.clone() else {
-            return Some(refs);
+            return (refs, Vec::new(), Vec::new(), false);
         };
         // read anew for every batch: a key added during a long run counts before a ref is set aside
-        let dir = tempfile::tempdir().ok()?;
+        let Some(dir) = tempfile::tempdir().ok() else {
+            return (Vec::new(), Vec::new(), Vec::new(), true);
+        };
         let keys = match crate::landcheck::signers(&*self.http, &rules.signer_keys_url, dir.path())
         {
             Ok(file) => file,
             Err(why) => {
                 println!("queue: the signatures cannot be looked at: {why}; nothing lands, the refs stay queued");
-                return None;
+                return (Vec::new(), Vec::new(), Vec::new(), true);
             }
         };
-        let work = tempfile::tempdir().ok()?;
+        let Some(work) = tempfile::tempdir().ok() else {
+            return (Vec::new(), Vec::new(), Vec::new(), true);
+        };
         let git = self.git.clone();
         let repo = self.git.capture(&["rev-parse", "--absolute-git-dir"]).1;
         let repo = std::path::PathBuf::from(repo.trim());
         let mut left = Vec::new();
+        let mut aside = Vec::new();
+        let mut out_refusals: Vec<String> = Vec::new();
         for entry in refs {
             let Some(tip) = self.batch.queue_sha(&entry) else {
                 continue;
@@ -1292,20 +1388,24 @@ impl<'a> QueueRun<'a> {
                         cidf::StatusState::Failure,
                         &why,
                     ) {
-                        // The rename was refused: the entry stays queued and the round fails,
-                        // it does not report the rest as left behind it.
-                        return None;
+                        // The rename was refused: the entry stays queued. It
+                        // rides as a refusal in the outcome and the round
+                        // faults; the rest are still looked at.
+                        self.state.fault = true;
+                        out_refusals.push(entry.clone());
+                        continue;
                     }
+                    aside.push(entry);
                 }
                 Err(crate::landcheck::Refused::Cannot(why)) => {
                     println!(
                         "queue: the signatures cannot be looked at: {why}; the refs stay queued"
                     );
-                    return None;
+                    return (Vec::new(), Vec::new(), Vec::new(), true);
                 }
             }
         }
-        Some(left)
+        (left, aside, out_refusals, false)
     }
 
     /// The marks of [`TIMEOUT_REFS`], by this run or an earlier one: tip to the size of the smallest batch with it
@@ -1371,7 +1471,8 @@ impl<'a> QueueRun<'a> {
     /// The red of the batch is only time limits, so it judges nothing. Several entries stay queued for one more
     /// batch; a second time limit in a row halves them, and a half which runs into it is halved at once. An entry
     /// alone gets one more batch of its own and leaves the queue when that does not finish either.
-    fn time_limited(&mut self, kept: &[String], minutes: Option<u64>) -> bool {
+    fn time_limited(&mut self, kept: &[String], minutes: Option<u64>) -> RoundOutcome {
+        let mut out = RoundOutcome::default();
         let marks = self.time_marks();
         let tips: Vec<(String, String)> = kept
             .iter()
@@ -1392,14 +1493,17 @@ impl<'a> QueueRun<'a> {
                 ) {
                     // The rename was refused: keep the retry mark and report failure.
                     self.state.fault = true;
-                    return false;
+                    out.fault = true;
+                    out.refusals.push(entry.clone());
+                    return out;
                 }
                 self.drop_time_mark(tip, 1);
-                return true;
+                out.aside.push(entry.clone());
+                return out;
             }
             println!("queue: time limit: {entry} alone did not finish in {limit}; it stays queued and is tried once more");
             self.set_time_mark(tip, 1, before);
-            return true;
+            return out;
         }
         let again = tips.iter().any(|(_, t)| marks.contains_key(t));
         for (_, tip) in &tips {
@@ -1408,13 +1512,15 @@ impl<'a> QueueRun<'a> {
         let names = kept.join(" ");
         if !again {
             println!("queue: time limit: the checks of {names} did not finish in {limit}, which is no verdict; they stay queued and are tried once more");
-            return true;
+            return out;
         }
         println!("queue: time limit again: {names} are halved to find the entry whose checks do not finish");
         let half = kept.len() / 2;
-        let a = self.process(&kept[..half]);
-        let b = self.process(&kept[half..]);
-        a && b
+        let first = kept[..half].to_vec();
+        let second = kept[half..].to_vec();
+        out.fold(self.process(&first));
+        out.fold(self.process(&second));
+        out
     }
 
     /// Whether the red of this tree was run again before, by this run or an earlier one. A forge that does not
@@ -1472,7 +1578,7 @@ impl LockRun for QueueRun<'_> {
     fn process(&mut self, refs: &[String]) -> bool {
         self.state.main_red = false;
         self.state.fault = false;
-        self.isolate_and_process(refs)
+        self.isolate_and_process(refs).ok()
     }
 
     fn signature(&mut self) -> String {

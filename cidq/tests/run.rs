@@ -857,7 +857,7 @@ fn single_green_lands_and_cleans_up() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process(&["a".to_owned()]));
+    assert!(q.process_outcome(&["a".to_owned()]));
     assert!(sink.joined().contains("LANDED"), "{}", sink.joined());
     assert!(
         f.origin_ref("refs/heads/queue/a").is_none(),
@@ -891,7 +891,7 @@ fn two_green_land_in_one_batch() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process(&["a".to_owned(), "b".to_owned()]));
+    assert!(q.process_outcome(&["a".to_owned(), "b".to_owned()]));
     assert!(sink.joined().contains("LANDED"));
     assert!(f.origin_ref("refs/heads/queue/a").is_none());
     assert!(f.origin_ref("refs/heads/queue/b").is_none());
@@ -934,7 +934,7 @@ fn conflict_rejects_the_second_ref_and_lands_the_first() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process(&["a".to_owned(), "b".to_owned()]));
+    assert!(q.process_outcome(&["a".to_owned(), "b".to_owned()]));
     assert!(sink
         .joined()
         .contains("REJECTED queue/b: conflicts with main or an earlier queue entry"));
@@ -1032,7 +1032,7 @@ fn red_of_four_bisects_and_rejects_only_the_culprit() {
     // commit with these dates, so the batch shas match). Set again around process.
     std::env::set_var("GIT_AUTHOR_DATE", merge_date);
     std::env::set_var("GIT_COMMITTER_DATE", merge_date);
-    let ok = q.process(&[
+    let ok = q.process_outcome(&[
         "a".to_owned(),
         "b".to_owned(),
         "bad".to_owned(),
@@ -1075,7 +1075,7 @@ fn verdict_reuse_skips_ci_when_the_tree_was_green() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process(&["a".to_owned()]));
+    assert!(q.process_outcome(&["a".to_owned()]));
     assert!(
         sink.joined().contains("was checked green at"),
         "{}",
@@ -1109,7 +1109,7 @@ fn transient_red_retries_once_then_verdict() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process(&["a".to_owned()]));
+    assert!(q.process_outcome(&["a".to_owned()]));
     assert_eq!(forge.with(|s| s.dispatches.len()), 2, "retried once");
     assert!(
         sink.joined().contains("forge connection reset"),
@@ -1156,7 +1156,7 @@ fn a_red_with_an_unreadable_log_is_run_again_once_and_then_leaves_without_a_verd
         &clock,
         cfg_for(&f, &lander),
     );
-    assert!(q.process(&["a".to_owned()]));
+    assert!(q.process_outcome(&["a".to_owned()]));
     assert_eq!(forge.with(|s| s.dispatches.len()), 2, "run again once");
     assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
     assert!(f
@@ -1178,7 +1178,7 @@ fn a_restarted_queue_does_not_repeat_the_red_of_a_tree_again() {
         let sink = TestSink::default();
         let clock = FakeClock::new();
         let (mut q, _) = queue_run(&f, two_reds(&tip, log), &sink, &clock, cfg_for(&f, &lander));
-        assert!(q.process(&["a".to_owned()]));
+        assert!(q.process_outcome(&["a".to_owned()]));
         let tree = git_in(&f.work, &["rev-parse", &format!("{tip}^{{tree}}")]);
         let mark = format!("refs/queue-retried/{tree}");
         assert!(f.origin_ref(&mark).is_some(), "{:?}", f.origin_refs());
@@ -1191,7 +1191,7 @@ fn a_restarted_queue_does_not_repeat_the_red_of_a_tree_again() {
         let sink = TestSink::default();
         let (mut q, forge) =
             queue_run(&f, two_reds(&tip, log), &sink, &clock, cfg_for(&f, &lander));
-        assert!(q.process(&["a".to_owned()]));
+        assert!(q.process_outcome(&["a".to_owned()]));
         assert_eq!(forge.with(|s| s.dispatches.len()), 1, "not run again");
         assert!(!sink.joined().contains("forge connection reset"));
     }
@@ -1215,7 +1215,7 @@ fn a_red_that_names_a_failing_check_is_not_run_again() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process(&["a".to_owned()]));
+    assert!(q.process_outcome(&["a".to_owned()]));
     assert_eq!(forge.with(|s| s.dispatches.len()), 1, "not run again");
     assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
     assert!(f.origin_refs().iter().all(|r| !r.contains("queue-retried")));
@@ -1240,7 +1240,7 @@ fn did_not_run_rerun_once_then_green() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process(&["a".to_owned()]));
+    assert!(q.process_outcome(&["a".to_owned()]));
     assert_eq!(forge.with(|s| s.reruns.clone()), vec![71]);
     assert!(
         f.origin_ref("refs/heads/queue/a").is_none(),
@@ -1268,7 +1268,7 @@ fn did_not_run_twice_is_set_aside_and_the_line_goes_on() {
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
     assert!(
-        q.process(&["a".to_owned()]),
+        q.process_outcome(&["a".to_owned()]),
         "the round goes on: {}",
         sink.joined()
     );
@@ -1308,7 +1308,7 @@ fn did_not_run_rerun_refused_is_set_aside() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process(&["a".to_owned()]), "{}", sink.joined());
+    assert!(q.process_outcome(&["a".to_owned()]), "{}", sink.joined());
     assert_eq!(forge.with(|s| s.reruns.clone()), vec![71]);
     assert!(
         sink.joined().contains("could not re-run"),
@@ -1384,7 +1384,7 @@ fn lander_exit_3_stateful_retries_and_lands() {
     // The queue's merges inherit this process's env: pin the merge date so retry_sha matches.
     std::env::set_var("GIT_AUTHOR_DATE", "2024-01-02T00:00:00 +0000");
     std::env::set_var("GIT_COMMITTER_DATE", "2024-01-02T00:00:00 +0000");
-    let ok = q.process(&["a".to_owned()]);
+    let ok = q.process_outcome(&["a".to_owned()]);
     std::env::remove_var("GIT_AUTHOR_DATE");
     std::env::remove_var("GIT_COMMITTER_DATE");
     assert!(ok, "{}", sink.joined());
@@ -1420,7 +1420,7 @@ fn lander_exit_1_refuses_and_the_ref_stays_queued() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(!q.process(&["a".to_owned()]));
+    assert!(!q.process_outcome(&["a".to_owned()]));
     assert!(
         sink.joined().contains("the lander refused (exit 1)"),
         "{}",
@@ -1467,7 +1467,7 @@ fn a_refused_rejection_in_a_mixed_batch_does_not_abort_the_kept_entries() {
     cfg.signed_paths = "secrets/machines".to_owned();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg);
     assert!(
-        !q.process(&["sig1".to_owned(), "sig2".to_owned(), "plain".to_owned()]),
+        !q.process_outcome(&["sig1".to_owned(), "sig2".to_owned(), "plain".to_owned()]),
         "the round ends as failed for the refused entry: {}",
         sink.joined()
     );
@@ -1779,7 +1779,7 @@ fn a_dispatch_whose_answer_was_lost_is_not_sent_twice() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process(&["a".to_owned()]), "{}", sink.joined());
+    assert!(q.process_outcome(&["a".to_owned()]), "{}", sink.joined());
     assert_eq!(forge.with(|s| s.dispatches.len()), 1);
     assert!(f.origin_ref("refs/heads/queue/a").is_none(), "landed");
 }
@@ -1804,7 +1804,7 @@ fn shadow_dispatched_only_on_red() {
     let mut cfg = cfg_for(&f, &lander);
     cfg.shadow_workflows = "verify.yml".to_owned();
     let (mut q, forge) = queue_run(&f, mk("success"), &sink, &clock, cfg.clone());
-    assert!(q.process(&["a".to_owned()]));
+    assert!(q.process_outcome(&["a".to_owned()]));
     let disp: Vec<String> =
         forge.with(|s| s.dispatches.iter().map(|(w, _, _)| w.clone()).collect());
     assert_eq!(
@@ -1826,7 +1826,7 @@ fn shadow_dispatched_only_on_red() {
     let mut cfg2 = cfg_for(&f2, &lander2);
     cfg2.shadow_workflows = "verify.yml".to_owned();
     let (mut q2, forge2) = queue_run(&f2, s2, &sink2, &clock2, cfg2);
-    assert!(q2.process(&["a".to_owned()]));
+    assert!(q2.process_outcome(&["a".to_owned()]));
     let disp2: Vec<(String, String)> = forge2.with(|s| {
         s.dispatches
             .iter()
@@ -1860,7 +1860,7 @@ fn main_red_keeps_the_ref_queued() {
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
     assert!(
-        !q.process(&["a".to_owned()]),
+        !q.process_outcome(&["a".to_owned()]),
         "main red fails the round without rejecting"
     );
     assert!(
@@ -1916,7 +1916,7 @@ fn a_red_nobody_could_judge_on_a_red_main_is_set_aside() {
         let sink = TestSink::default();
         let clock = FakeClock::new();
         let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-        assert!(q.process(&["a".to_owned()]), "{}", sink.joined());
+        assert!(q.process_outcome(&["a".to_owned()]), "{}", sink.joined());
         assert!(f.origin_ref("refs/heads/queue/a").is_none(), "set aside");
         assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
         assert!(f
@@ -1934,7 +1934,7 @@ fn vanished_ref_is_skipped() {
     let clock = FakeClock::new();
     let (mut q, _forge) = queue_run(&f, Script::default(), &sink, &clock, cfg_for(&f, &lander));
     // `gone/x` is not on the origin: process filters it out silently (the shell's rev-parse check).
-    assert!(q.process(&["gone/x".to_owned()]));
+    assert!(q.process_outcome(&["gone/x".to_owned()]));
     // And inside a real batch the vanished one does not block the rest: a lands (green seeded by dispatch).
     let tip = f.origin_ref("refs/heads/queue/a").unwrap();
     let mut script = Script::default();
@@ -1945,7 +1945,7 @@ fn vanished_ref_is_skipped() {
     let sink2 = TestSink::default();
     let clock2 = FakeClock::new();
     let (mut q2, _f2) = queue_run(&f, script, &sink2, &clock2, cfg_for(&f, &lander));
-    assert!(q2.process(&["gone/x".to_owned(), "a".to_owned()]));
+    assert!(q2.process_outcome(&["gone/x".to_owned(), "a".to_owned()]));
     assert!(f.origin_ref("refs/heads/queue/a").is_none());
 }
 
@@ -2060,7 +2060,7 @@ fn a_rejected_single_ref_is_told_every_reason() {
     let mut cfg = cfg_for(&f, &lander);
     cfg.ci_workflows = "fleet.yml gate.yml".to_owned();
     let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg);
-    assert!(q.process(&["a".to_owned()]));
+    assert!(q.process_outcome(&["a".to_owned()]));
     assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
     let said = sink.joined();
     let why = "switch gate refuses app.service; red jobs: fleet:fleet gate:srv-gate";
@@ -2101,7 +2101,7 @@ fn a_batch_of_one_waits_for_the_run_which_still_goes() {
     cfg.ci_workflows = "fleet.yml gate.yml".to_owned();
     cfg.ci_wait = 20;
     let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg);
-    assert!(q.process(&["a".to_owned()]));
+    assert!(q.process_outcome(&["a".to_owned()]));
     assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
     let said = sink.joined();
     assert!(!said.contains("cancelled run"), "{said}");
@@ -2148,7 +2148,7 @@ fn a_time_limit_is_no_verdict_and_the_second_in_a_row_leaves_the_queue() {
         &clock,
         cfg_for(&f, &lander),
     );
-    assert!(q.process(&["a".to_owned()]));
+    assert!(q.process_outcome(&["a".to_owned()]));
     assert!(f.origin_ref("refs/heads/queue/a").is_some(), "stays queued");
     assert!(f.origin_ref("refs/heads/queue-rejected/a").is_none());
     assert_eq!(marks(&f).len(), 1, "{:?}", f.origin_refs());
@@ -2160,7 +2160,7 @@ fn a_time_limit_is_no_verdict_and_the_second_in_a_row_leaves_the_queue() {
     script.runs.remove(0);
     let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
     q.state.seq = 1;
-    assert!(q.process(&["a".to_owned()]));
+    assert!(q.process_outcome(&["a".to_owned()]));
     assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
     assert!(f
         .origin_ref(&format!("refs/queue-reasons/{tip}/time-limit"))
@@ -2189,7 +2189,7 @@ fn a_time_limit_of_two_entries_bisects_nothing() {
         &clock,
         cfg_for(&f, &lander),
     );
-    assert!(q.process(&["a".to_owned(), "b".to_owned()]));
+    assert!(q.process_outcome(&["a".to_owned(), "b".to_owned()]));
     assert_eq!(forge.with(|s| s.dispatches.len()), 1, "no bisect");
     assert!(f.origin_ref("refs/heads/queue/a").is_some());
     assert!(f.origin_ref("refs/heads/queue/b").is_some());
@@ -2214,7 +2214,7 @@ fn a_time_limit_beside_a_failed_check_is_a_verdict() {
             &clock,
             cfg_for(&f, &lander),
         );
-        assert!(q.process(&["a".to_owned()]));
+        assert!(q.process_outcome(&["a".to_owned()]));
         assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
         assert!(marks(&f).is_empty());
     }
@@ -2296,7 +2296,7 @@ fn the_checks_of_a_batch_whose_queue_run_is_gone_are_cancelled_and_no_others() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process(&["a".to_owned()]));
+    assert!(q.process_outcome(&["a".to_owned()]));
     assert_eq!(forge.with(|s| s.cancelled.clone()), vec![11]);
     let refs = f.origin_refs().join("\n");
     // the dead run's refs go, the one whose checks had ended too
@@ -2361,7 +2361,7 @@ fn a_refused_cancel_keeps_the_dead_batch_for_another_try() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process(&["a".to_owned()]), "{}", sink.joined());
+    assert!(q.process_outcome(&["a".to_owned()]), "{}", sink.joined());
     assert_eq!(forge.with(|s| s.cancelled.clone()), vec![11]);
     let refs = f.origin_refs().join("\n");
     assert!(
@@ -2416,7 +2416,7 @@ fn an_unreadable_listing_keeps_the_dead_batch_ref() {
         let sink = TestSink::default();
         let clock = FakeClock::new();
         let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-        let _ = q.process(&["a".to_owned()]);
+        let _ = q.process_outcome(&["a".to_owned()]);
         assert!(
             f.origin_refs()
                 .iter()
@@ -2474,7 +2474,7 @@ fn a_failed_snapshot_or_empty_jobs_keeps_the_dead_batch_ref() {
         let sink = TestSink::default();
         let clock = FakeClock::new();
         let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-        let _ = q.process(&["a".to_owned()]);
+        let _ = q.process_outcome(&["a".to_owned()]);
         assert!(
             f.origin_refs()
                 .iter()
@@ -2598,7 +2598,7 @@ fn a_dead_batch_without_the_queues_record_keeps_its_ref() {
         let sink = TestSink::default();
         let clock = FakeClock::new();
         let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-        let _ = q.process(&["a".to_owned()]);
+        let _ = q.process_outcome(&["a".to_owned()]);
         let expect_gone = mode == "recorded";
         assert_eq!(
             f.origin_ref("refs/heads/queue-batch/100-1").is_none(),
@@ -2657,7 +2657,7 @@ fn a_stop_from_outside_is_set_aside_and_leaves_no_mark() {
         let clock = FakeClock::new();
         let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
         assert!(
-            q.process(&["a".to_owned()]),
+            q.process_outcome(&["a".to_owned()]),
             "{run_status}: {}",
             sink.joined()
         );
@@ -2692,7 +2692,7 @@ fn a_marked_batch_is_halved_at_once_and_nobody_leaves_on_the_first_time_alone() 
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(q.process(&["a".to_owned(), "b".to_owned()]));
+    assert!(q.process_outcome(&["a".to_owned(), "b".to_owned()]));
     assert_eq!(
         forge.with(|s| s.dispatches.len()),
         3,
@@ -2771,7 +2771,7 @@ fn every_entry_with_a_commit_that_may_not_land_is_set_aside_and_the_others_go_on
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg);
     let refs: Vec<String> = ["bad", "good", "worse"].map(str::to_owned).to_vec();
-    assert!(q.process(&refs), "{}", sink.joined());
+    assert!(q.process_outcome(&refs), "{}", sink.joined());
     assert_eq!(
         forge.with(|s| s.dispatches.len()),
         1,
@@ -2798,7 +2798,7 @@ fn a_look_which_cannot_be_made_sets_nobody_aside() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
-    assert!(!q.process(&["a".to_owned()]));
+    assert!(!q.process_outcome(&["a".to_owned()]));
     assert_eq!(forge.with(|s| s.dispatches.len()), 0);
     assert!(f.origin_ref("refs/heads/queue/a").is_some());
 }
@@ -2843,7 +2843,7 @@ fn a_ref_signed_with_another_key_is_set_aside_and_the_signers_lands() {
     let clock = FakeClock::new();
     let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg);
     assert!(
-        q.process(&["bad".to_owned(), "good".to_owned()]),
+        q.process_outcome(&["bad".to_owned(), "good".to_owned()]),
         "{}",
         sink.joined()
     );
@@ -2867,7 +2867,7 @@ fn keys_which_cannot_be_read_set_nobody_aside() {
         let sink = TestSink::default();
         let clock = FakeClock::new();
         let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg);
-        assert!(!q.process(&["a".to_owned()]));
+        assert!(!q.process_outcome(&["a".to_owned()]));
         assert_eq!(forge.with(|s| s.dispatches.len()), 0);
         assert!(f.origin_ref("refs/heads/queue/a").is_some());
     }
@@ -2909,7 +2909,7 @@ fn two_refs_without_a_verdict_do_not_hold_up_the_one_behind_them() {
         let clock = FakeClock::new();
         let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
         let refs = ["a", "b", "c"].map(str::to_owned);
-        assert!(q.process(&refs), "{}", sink.joined());
+        assert!(q.process_outcome(&refs), "{}", sink.joined());
         for (name, tip) in [("a", &a), ("b", &b)] {
             assert!(f
                 .origin_ref(&format!("refs/heads/queue-rejected/{name}"))
@@ -2940,7 +2940,7 @@ fn a_batch_without_a_verdict_is_halved_and_the_silent_ref_leaves() {
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
     assert!(
-        q.process(&["a".to_owned(), "b".to_owned()]),
+        q.process_outcome(&["a".to_owned(), "b".to_owned()]),
         "{}",
         sink.joined()
     );
@@ -2986,7 +2986,7 @@ fn a_ref_pushed_again_while_its_batch_is_red_is_not_rejected_with_its_new_tip() 
         &clock,
         cfg_for(&f, &lander),
     );
-    assert!(q.process(&["a".to_owned()]), "{}", sink.joined());
+    assert!(q.process_outcome(&["a".to_owned()]), "{}", sink.joined());
     let now = f.origin_ref("refs/heads/queue/a").expect("still queued");
     assert_ne!(now, tip);
     assert!(f.origin_ref("refs/heads/queue-rejected/a").is_none());
@@ -3267,4 +3267,104 @@ fn the_proof_refuses_every_missing_part_of_the_snapshot() {
         &format!("refs/heads/{batch}"),
     )]);
     assert!(ProvenDead::from_snapshot(&s, &wf).is_ok());
+}
+
+/// A refused rejection in the build is carried by the outcome: the kept
+/// entries land, the round reads failed, and the refusal names its entry.
+#[test]
+fn a_refused_build_rejection_is_carried_by_the_outcome() {
+    let f = Fixture::new();
+    write(&f.work.join("secrets/machines/a"), "0\n");
+    git_in(&f.work, &["add", "-A"]);
+    git_in(&f.work, &["commit", "-q", "-m", "signed base"]);
+    git_in(&f.work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    git_in(&f.work, &["fetch", "-q", "origin"]);
+    let sig1 = f.add_queue("sig1", "secrets/machines/a", 1);
+    f.add_queue("sig2", "secrets/machines/a", 2);
+    let plain = f.add_queue("plain", "plain.txt", 3);
+    exec_file(
+        &f.origin.join("hooks/pre-receive"),
+        "#!/bin/sh\nwhile read -r _old _new ref; do case \"$ref\" in *queue-rejected/sig2*) exit 1;; esac; done\nexit 0\n",
+    );
+    let lander = f.lander("ok");
+    let batch_sha = {
+        git_in(&f.work, &["checkout", "-q", "-B", "expect", "main"]);
+        git_in(&f.work, &["merge", "-q", "--ff-only", &sig1]);
+        git_in(
+            &f.work,
+            &["merge", "-q", "--no-edit", "-m", "queue: plain", &plain],
+        );
+        let s = git_in(&f.work, &["rev-parse", "HEAD"]);
+        git_in(&f.work, &["checkout", "-q", "main"]);
+        s
+    };
+    let mut script = Script::default();
+    script.runs = vec![run_json(7, "ci.yml", "success", &bref(1), &batch_sha)];
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &lander);
+    cfg.signed_paths = "secrets/machines".to_owned();
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg);
+    let out = q.process(&["sig1".to_owned(), "sig2".to_owned(), "plain".to_owned()]);
+    assert!(!out.ok(), "the refusal faults the round: {out:?}");
+    assert_eq!(out.refusals, vec!["sig2".to_owned()], "{out:?}");
+    assert!(
+        out.kept.contains(&"sig1".to_owned()) && out.kept.contains(&"plain".to_owned()),
+        "{out:?}"
+    );
+    assert!(
+        f.origin_ref("refs/heads/queue/sig2").is_some(),
+        "refused stays queued"
+    );
+}
+
+/// One refused set-aside in the signature look no longer gives up the
+/// whole mixed batch: the refused entry stays queued and faults the
+/// round, the good entry is still looked at and lands.
+#[test]
+fn a_refused_set_aside_does_not_give_up_the_mixed_batch() {
+    let f = Fixture::new();
+    let lander = f.lander("ok");
+    let mut cfg = cfg_for(&f, &lander);
+    with_rules(
+        &f,
+        &mut cfg,
+        Some(r#"{"trailers":{"May: yes":["good.txt"]}}"#),
+    );
+    f.add_queue("bad", "bad.txt", 1);
+    git_in(&f.work, &["checkout", "-q", "--detach", "origin/main"]);
+    write(&f.work.join("good.txt"), "good");
+    git_in(&f.work, &["add", "good.txt"]);
+    git_in(&f.work, &["commit", "-q", "-m", "good\n\nMay: yes"]);
+    git_in(
+        &f.work,
+        &["push", "-q", "origin", "HEAD:refs/heads/queue/good"],
+    );
+    let good = git_in(&f.work, &["rev-parse", "HEAD"]);
+    exec_file(
+        &f.origin.join("hooks/pre-receive"),
+        "#!/bin/sh\nwhile read -r _old _new ref; do case \"$ref\" in *queue-rejected/bad*) exit 1;; esac; done\nexit 0\n",
+    );
+    let mut script = Script::default();
+    script.keys = Some(keygen(&f, "ours").1);
+    script.runs = vec![run_json(7, "ci.yml", "success", &bref(1), &good)];
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg);
+    let out = q.process(&["bad".to_owned(), "good".to_owned()]);
+    assert!(!out.ok(), "a refused set-aside faults the round: {out:?}");
+    assert!(
+        !forge.with(|s| s.dispatches.is_empty()),
+        "the good entry was still checked: {}",
+        sink.joined()
+    );
+    assert!(
+        f.origin_ref("refs/heads/queue/bad").is_some(),
+        "refused stays queued: {:?}",
+        f.origin_refs()
+    );
+    assert!(
+        f.origin_ref("refs/heads/queue/good").is_none(),
+        "the good entry landed"
+    );
 }
