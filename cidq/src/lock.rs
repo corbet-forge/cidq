@@ -490,7 +490,8 @@ fn acquire_with<R: Run>(
 fn held_why(run_id: &str, holder: Holder) -> String {
     match holder {
         Holder::Active => format!("the lock is held by run {run_id}, which is still active"),
-        Holder::Ended | Holder::Unknown => {
+        Holder::Ended => format!("the lock is held by run {run_id}, which has ended"),
+        Holder::Unknown => {
             format!("the forge does not say that run {run_id}, which holds the lock, has ended")
         }
     }

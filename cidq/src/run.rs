@@ -284,8 +284,11 @@ pub struct RunState {
     pub main_red: bool,
     /// The last read of the queue failed, also at the last try.
     pub blind: bool,
-    /// The tips whose checks only lost connections in this drain: the other entries go first.
+    /// The tips whose checks only lost connections in this drain and which were not judged since: the other
+    /// entries go first. Emptied when main moves.
     pub lost: std::collections::HashSet<String>,
+    /// The main tip `lost` belongs to.
+    pub lost_main: String,
     /// How often this round rebuilt a batch because main had moved.
     pub rebuilds: u32,
     /// This round left entries queued for a transport or machine fault, or anything else than a red main.
@@ -1109,7 +1112,10 @@ impl<'a> QueueRun<'a> {
                 tips.push(sha.to_owned());
             }
         }
-        if self.state.main_red && !self.state.fault {
+        // An entry which only lost connections was never judged: it is a fault of this run, also where a
+        // later round saw nothing but the red main.
+        let unjudged = tips.iter().any(|sha| self.state.lost.contains(sha));
+        if self.state.main_red && !self.state.fault && !unjudged {
             self.say_notice(&cidn::Notice::MainRedNoFollowUp { red: red.clone() });
             let run_num: u64 = self.cfg.run_id.parse().unwrap_or(0);
             for sha in &tips {
@@ -1701,6 +1707,11 @@ impl<'a> QueueRun<'a> {
         }
         if logs == ci::RedLogs::Judged {
             self.clear_time_marks(&kept);
+            for entry in &kept {
+                if let Some(sha) = self.batch.queue_sha(entry) {
+                    self.state.lost.remove(&sha);
+                }
+            }
         }
         let Some(main_tip) = self.main_tip() else {
             self.state.fault = true;
@@ -1772,12 +1783,24 @@ impl<'a> QueueRun<'a> {
             "queue: no verdict for {}: connections were lost again; it stays queued, behind the others",
             kept.join(" ")
         );
+        self.forget_lost_after_a_new_main();
         if let Some(sha) = kept.first().and_then(|e| self.batch.queue_sha(e)) {
             self.state.lost.insert(sha);
         }
         self.state.fault = true;
         out.fault = true;
         out
+    }
+
+    /// What lost its connections on another main is tried in its old place again.
+    fn forget_lost_after_a_new_main(&mut self) {
+        let Some(main) = self.main_tip() else {
+            return;
+        };
+        if main != self.state.lost_main {
+            self.state.lost.clear();
+            self.state.lost_main = main;
+        }
     }
 
     /// Nothing can be read about the failed checks of these entries, also at the second try. Several are halved;
@@ -2058,8 +2081,11 @@ impl<'a> QueueRun<'a> {
 
 impl LockRun for QueueRun<'_> {
     fn waiting(&mut self) -> Vec<String> {
-        self.read_fresh(|run| run.batch.try_waiting_after(&run.state.lost))
-            .unwrap_or_default()
+        self.read_fresh(|run| {
+            run.forget_lost_after_a_new_main();
+            run.batch.try_waiting_after(&run.state.lost)
+        })
+        .unwrap_or_default()
     }
 
     fn blind(&mut self) -> bool {

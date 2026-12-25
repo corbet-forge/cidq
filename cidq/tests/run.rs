@@ -4748,3 +4748,86 @@ fn two_entries_which_only_lose_connections_are_each_tried_once() {
         );
     }
 }
+
+/// A red main stops the follow-up run only while every waiting entry was judged: one which only lost
+/// connections in an earlier round of the run still waits for its verdict.
+#[test]
+fn a_red_main_does_not_end_the_run_while_an_entry_which_lost_connections_waits() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    f.add_queue("b", "b.txt", 2);
+    let main_tip = git_in(&f.work, &["rev-parse", "origin/main"]);
+    let lander = f.lander("ok");
+    let mut script = silent_reds(&[(1, ""), (2, "")], Some(TRANSIENT_LOG));
+    script
+        .runs
+        .push(run_json(30, "ci.yml", "failure", &bref(3), ""));
+    script
+        .jobs
+        .insert(30, vec![job_json(31, 30, "verify", "failure")]);
+    script.logs.insert(31, REAL_FAIL.to_owned());
+    script
+        .runs
+        .push(run_json(40, "ci.yml", "failure", "main", &main_tip));
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &lander);
+    cfg.max_batch = 1;
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg);
+    let gitq = cidq::lock::Gitq::in_dir(&f.work, "");
+    assert_eq!(cidq::lock::queue_drain(&mut q, &gitq, RUN_ID, None), 0);
+    assert!(f.origin_ref("refs/heads/queue/a").is_some(), "stays queued");
+    assert!(
+        !sink.joined().contains("no follow-up run"),
+        "{}",
+        sink.joined()
+    );
+    let dispatched = forge.with(|s| s.dispatches.clone());
+    assert_eq!(
+        dispatched.last().map(|d| d.0.as_str()),
+        Some("queue.yml"),
+        "{}",
+        sink.joined()
+    );
+}
+
+/// An entry goes behind the others for lost connections only until it is judged or main moves.
+#[test]
+fn a_lost_entry_is_forgotten_when_it_is_judged_or_main_moves() {
+    for moved in [true, false] {
+        let f = Fixture::new();
+        let a = f.add_queue("a", "a.txt", 1);
+        let main_tip = git_in(&f.work, &["rev-parse", "origin/main"]);
+        let lander = f.lander("ok");
+        let mut script = silent_reds(&[(1, ""), (2, "")], Some(TRANSIENT_LOG));
+        script
+            .runs
+            .push(run_json(30, "ci.yml", "failure", &bref(3), ""));
+        script
+            .jobs
+            .insert(30, vec![job_json(31, 30, "verify", "failure")]);
+        script.logs.insert(31, REAL_FAIL.to_owned());
+        script
+            .runs
+            .push(run_json(40, "ci.yml", "failure", "main", &main_tip));
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+        drain_round(&mut q, &["a".to_owned()]);
+        assert!(q.state.lost.contains(&a), "lost: {}", sink.joined());
+        if moved {
+            git_in(
+                &f.work,
+                &["push", "-q", "origin", &format!("{a}:refs/heads/main")],
+            );
+            cidq::lock::Run::waiting(&mut q);
+        } else {
+            drain_round(&mut q, &["a".to_owned()]);
+        }
+        assert!(
+            !q.state.lost.contains(&a),
+            "moved {moved}: {}",
+            sink.joined()
+        );
+    }
+}
