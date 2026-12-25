@@ -673,13 +673,15 @@ pub enum RedLogs {
     /// A failed job's log could not be read, twice, and no other log shows a failure of its own: nothing read
     /// says that the commit was judged.
     Unreadable,
-    /// A verdict: a log shows a failure that is no dropped connection, or there is no failed job at all.
+    /// A verdict: a log shows a failure that is no dropped connection.
     Judged,
 }
 
 /// Reads the log of every failed job of the gating runs on this commit: each failure or error job other than
 /// `ci-verdict`. [`RedLogs::Dropped`] needs at least one such job and a log matching [`transient_log`] for each.
-/// A log that cannot be read is read once more. Runs that are success or skipped are not looked at.
+/// A log that cannot be read is read once more. Runs that are success or skipped are not looked at. Runs
+/// which vanish behind a successful empty listing, and jobs which vanish so, are unreadable: missing
+/// evidence is never a verdict.
 pub fn red_transient(
     runs: &[Run],
     jobs_of: &dyn Fn(u64) -> Option<Vec<Job>>,
@@ -687,19 +689,29 @@ pub fn red_transient(
     batch_ref: &str,
     workflows: &[String],
 ) -> RedLogs {
+    let checked = runs_of(runs, batch_ref, workflows);
+    if checked.is_empty() {
+        return RedLogs::Unreadable;
+    }
     let mut n = 0usize;
     let mut unreadable = false;
-    for run in runs_of(runs, batch_ref, workflows) {
+    for run in checked {
         if matches!(run.status.as_str(), "success" | "skipped") {
             continue;
         }
-        // A run whose jobs cannot be read says nothing: missing evidence is unreadable, never a
-        // verdict that nothing was judged.
+        // A run whose jobs cannot be read — or which comes back empty behind a successful
+        // answer — says nothing: missing evidence is unreadable, never a verdict.
         let Some(jobs) = jobs_of(run.id) else {
             unreadable = true;
             continue;
         };
+        if jobs.is_empty() {
+            unreadable = true;
+            continue;
+        }
+        let mut per_run = 0usize;
         for job in jobs.iter().filter(|j| is_verdict_job(j)) {
+            per_run += 1;
             n += 1;
             match log_of(job.id).or_else(|| log_of(job.id)) {
                 None => unreadable = true,
@@ -708,13 +720,16 @@ pub fn red_transient(
                 Some(_) => unreadable = true,
             }
         }
+        if per_run == 0 {
+            unreadable = true;
+        }
     }
     if unreadable {
         RedLogs::Unreadable
     } else if n > 0 {
         RedLogs::Dropped
     } else {
-        RedLogs::Judged
+        RedLogs::Unreadable
     }
 }
 

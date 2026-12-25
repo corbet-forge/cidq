@@ -946,9 +946,37 @@ fn case_6_red_transient_unreadable_real_and_curl18_logs() {
     forge.with(|s| {
         s.jobs.insert(7, vec![job_json(3, "ci-verdict", "failure")]);
     });
+    // No failed job besides the aggregator was read, so nothing shows the commit was judged.
     assert_eq!(
         red_transient(&runs, &jobs_of, &log_of, "", &["ci.yml".to_owned()]),
-        RedLogs::Judged
+        RedLogs::Unreadable
+    );
+
+    // A run whose jobs listing comes back EMPTY says nothing: missing evidence behind a
+    // successful answer is unreadable, never a verdict that nothing was judged. So is an
+    // empty run listing, and a non-success/skipped run with no failed job at all.
+    forge.with(|s| {
+        s.jobs.remove(&7);
+        s.logs.clear();
+    });
+    assert_eq!(
+        red_transient(&runs, &jobs_of, &log_of, "", &["ci.yml".to_owned()]),
+        RedLogs::Unreadable
+    );
+    forge.with(|s| {
+        s.runs.clear();
+    });
+    assert_eq!(
+        red_transient(&runs, &jobs_of, &log_of, "", &["ci.yml".to_owned()]),
+        RedLogs::Unreadable
+    );
+    forge.with(|s| {
+        s.runs = vec![run_json("failure")];
+        s.jobs.insert(7, vec![job_json(3, "ci-verdict", "failure")]);
+    });
+    assert_eq!(
+        red_transient(&runs, &jobs_of, &log_of, "", &["ci.yml".to_owned()]),
+        RedLogs::Unreadable
     );
 }
 
