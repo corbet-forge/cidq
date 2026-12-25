@@ -148,7 +148,9 @@ impl Gitq {
     }
 
     /// The shared lock's `(sha, holder)` now on the origin: `None` when there is none or it cannot
-    /// be read whole. The holder is the commit message's first line.
+    /// be read whole. The holder is the commit message's first line; an EMPTY holder text is kept
+    /// as `(sha, "")`, never `None` — the commit was still seen, so the caller can name it and its
+    /// leased delete instead of failing every create for ever in silence.
     fn shared_lock(&self) -> Option<(String, String)> {
         let (code, out) = self.capture(&["ls-remote", "origin", SHARED_REF]);
         if code != 0 {
@@ -178,9 +180,6 @@ impl Gitq {
             return None;
         }
         let holder = msg.lines().next().unwrap_or("").trim().to_owned();
-        if holder.is_empty() {
-            return None;
-        }
         Some((sha, holder))
     }
 
@@ -373,6 +372,12 @@ fn acquire_with<R: Run>(
     if let Some((sha, holder)) = git.shared_lock() {
         if holder == me {
             return true;
+        }
+        // An empty holder text is an unreadable holder whose commit was still seen: never
+        // stale-take it, never create over it — say how to delete it by its lease.
+        if holder.is_empty() {
+            run.say_unreadable_holder(&holder, &sha);
+            return false;
         }
         if run.active(&holder) {
             run.say_unreadable_holder(&holder, &sha);

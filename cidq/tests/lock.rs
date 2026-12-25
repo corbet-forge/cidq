@@ -154,6 +154,55 @@ fn two_readers_both_seeing_no_lock_only_one_wins() {
     assert_eq!(refs, "refs/meta/queue-lock");
 }
 
+/// A shared lock whose holder text is empty still names its commit and the leased
+/// delete command, and blocks the create below it — never a silent busy forever.
+#[test]
+fn an_empty_shared_holder_keeps_its_commit_and_names_the_lease() {
+    let f = Fixture::new();
+    // A commit whose message is a blank line: the holder reads as empty.
+    let tree = git_in(&f.work, &["mktree"]);
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["-C", &f.work.to_string_lossy(), "commit-tree", &tree])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@invalid")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    use std::io::Write as _;
+    child.stdin.as_mut().unwrap().write_all(b" \n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "empty-holder commit: {:?}", out);
+    let blank = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{blank}:refs/meta/queue-lock"),
+        ],
+    );
+    let mut run = Stub::new(&["40"], &[]);
+    assert!(
+        !lock_acquire(&mut run, &f.gitq(), "40"),
+        "busy, never created over"
+    );
+    assert!(
+        run.said.iter().any(|s| s.contains(&blank)
+            && s.contains(&format!(
+                "--force-with-lease=refs/meta/queue-lock:{blank} :refs/meta/queue-lock"
+            ))),
+        "the seen commit and its leased delete are named: {:?}",
+        run.said
+    );
+    let now = git_in(&f.origin, &["rev-parse", "refs/meta/queue-lock"]);
+    assert_eq!(now, blank, "the unreadable lock stays");
+}
+
 /// A holder that crashed (its run ended in `failure`) is replaced; a holder that
 /// cannot be read is not: its lock stays and the next run is busy.
 #[test]

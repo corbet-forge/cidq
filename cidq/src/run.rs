@@ -1360,7 +1360,15 @@ impl LockRun for QueueRun<'_> {
     }
 
     fn say_unreadable_holder(&mut self, holder: &str, sha: &str) {
-        if sha.is_empty() {
+        if sha.is_empty() && holder.is_empty() {
+            // A shared lock whose holder text is empty: the commit was seen, so the
+            // leased delete names it exactly as for any unreadable shared holder.
+            println!(
+                "queue: the shared lock (commit {sha}) cannot be read (its end is not proven), so it stays; \
+                 if you have proven yourself that its holder stopped, delete it by its lease: \
+                 git push origin --force-with-lease=refs/meta/queue-lock:{sha} :refs/meta/queue-lock"
+            );
+        } else if sha.is_empty() {
             println!(
                 "queue: the lock of run {holder} cannot be read (its end is not proven), so it stays; \
                  if you have proven yourself that run {holder} stopped, delete it by its lease: \
