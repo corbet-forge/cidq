@@ -486,6 +486,23 @@ fn a_wrong_read_token_is_an_unreadable_verdict_not_a_landing() {
     assert_eq!(fx.main_tip(), fx.c3);
 }
 
+/// A commit that is the tip of two batches: with the branch named, only its own runs are the verdict; an earlier batch
+/// that was red on the same commit no longer holds it back, and the red one itself still lands nothing.
+#[test]
+fn the_named_batch_is_judged_by_its_own_runs() {
+    let fx = Fixture::new();
+    let (red, green) = ("queue-batch/10511700-6", "queue-batch/10511700-7");
+    let runs = vec![
+        run_json(1, "ci.yml", "failure", red, &fx.b1),
+        run_json(2, "ci.yml", "success", green, &fx.b1),
+    ];
+    let forge = start(&fx, &[(fx.b1.as_str(), runs)]);
+    for (named, code) in [("", 1), (red, 1), ("queue-batch/1-1", 1), (green, 0)] {
+        let out = land(&fx, &forge, &fx.b1, &[("QUEUE_BATCH_REF", named)]);
+        assert_eq!(out.code, Some(code), "{named:?}");
+    }
+}
+
 #[test]
 fn only_the_runs_of_the_batch_refs_of_that_commit_count() {
     let fx = Fixture::new();

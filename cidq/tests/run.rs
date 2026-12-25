@@ -878,15 +878,25 @@ fn lander_runs_through_sh_c_with_the_sha_as_dollar_one() {
     let script = dir.path().join("land.sh");
     exec_file(
         &script,
-        &format!("#!/bin/sh\necho \"got:$1/$2\" >> \"{}\"\n", out.display()),
+        &format!(
+            "#!/bin/sh\necho \"got:$1/$2/$QUEUE_BATCH_REF\" >> \"{}\"\n",
+            out.display()
+        ),
     );
     let sha = "a".repeat(40);
-    assert_eq!(land(&format!("{} --flag", script.display()), &sha), 0);
+    assert_eq!(
+        land(
+            &format!("{} --flag", script.display()),
+            &sha,
+            "queue-batch/9-1"
+        ),
+        0
+    );
     assert_eq!(
         fs::read_to_string(&out).unwrap(),
-        format!("got:--flag/{sha}\n")
+        format!("got:--flag/{sha}/queue-batch/9-1\n")
     );
-    assert_eq!(land("exit 3; true", &sha), 3);
+    assert_eq!(land("exit 3; true", &sha, "queue-batch/9-1"), 3);
 }
 
 // ---------- whole-run flows ----------
@@ -3967,9 +3977,10 @@ fn a_record_moved_after_the_snapshot_survives_the_delete() {
     );
     let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
     cleanup_all(&mut q);
-    assert!(
-        f.origin_ref("refs/heads/queue-batch/100-1").is_none(),
-        "the head went, judged before the move: {:?}",
+    assert_eq!(
+        f.origin_ref("refs/heads/queue-batch/100-1"),
+        Some(tip.clone()),
+        "head and record go together or not at all: {:?}",
         f.origin_refs()
     );
     assert_eq!(

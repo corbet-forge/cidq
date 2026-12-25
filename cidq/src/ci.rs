@@ -849,13 +849,16 @@ pub fn runs_on(api: &dyn Api, repo: &RepoId, sha: &str) -> Option<Vec<Run>> {
     api.all_runs(repo, &filter).ok()
 }
 
+/// How many runs the forge client asks for at once.
+const RUNS_PER_PAGE: usize = 50;
+
 /// The unfinished runs on `batch_ref`, whatever commit they are on: the one question a clean-up asks. `RunFilter` has
 /// no branch field and a repository has far more finished runs than `all_runs` reads, so each unfinished state is
 /// asked for by itself, in the order a run moves through them: one that moves on between two questions is seen by
 /// the later one. These four are all the unfinished states the forge has. Every run on `sha`, the recorded commit, is
-/// asked for last and whatever its state: a short list, so a run that slipped past a page of the long ones is still
-/// seen. `None` when a listing cannot be read or an unfinished run names no branch (it may be this one's); the batch
-/// then stays.
+/// asked for last and whatever its state. `None`, and the batch then stays, when a listing cannot be read, when an
+/// unfinished run names no branch (it may be this one's), or when a state fills a page: a run that ends between two
+/// pages moves the next one onto the page already read, unseen.
 pub fn runs_on_branch(
     api: &dyn Api,
     repo: &RepoId,
@@ -874,7 +877,11 @@ pub fn runs_on_branch(
             status: Some(status),
             ..RunFilter::default()
         };
-        found.extend(api.all_runs(repo, &filter).ok()?);
+        let listed = api.all_runs(repo, &filter).ok()?;
+        if listed.len() >= RUNS_PER_PAGE {
+            return None;
+        }
+        found.extend(listed);
     }
     found.extend(runs_on(api, repo, sha)?);
     let unfinished = found.into_iter().filter(|r| !is_finished(&r.status));
@@ -1162,12 +1169,10 @@ pub fn cancel_published(
 pub fn cancel_orphans(
     api: &dyn Api,
     repo: &RepoId,
-    heads: Option<&BTreeMap<String, String>>,
+    heads: &dyn Fn() -> Option<BTreeMap<String, String>>,
 ) -> Vec<cidn::Notice> {
     let mut said = Vec::new();
-    let Some(heads) = heads else {
-        return said;
-    };
+    let mut candidates = Vec::new();
     for status in [RunStatus::Running, RunStatus::Waiting] {
         let filter = RunFilter {
             status: Some(status),
@@ -1177,26 +1182,31 @@ pub fn cancel_orphans(
         let Ok(page) = page else {
             return said;
         };
-        for run in &page.items {
-            if !is_orphan(run) {
-                continue;
-            }
-            let tip = heads.get(&run.git_ref).cloned();
-            if tip.as_deref() == Some(run.commit.as_str()) {
-                continue;
-            }
-            match api.cancel_run(repo, run.id) {
-                Ok(true) => said.push(cidn::Notice::CancelledOrphan {
-                    run_id: run.id,
-                    branch: run.git_ref.clone(),
-                    tip,
-                }),
-                _ => said.push(cidn::Notice::CancelOrphanFailed {
-                    run_id: run.id,
-                    branch: run.git_ref.clone(),
-                }),
-            }
+        candidates.extend(page.items.into_iter().filter(is_orphan));
+    }
+    if candidates.is_empty() {
+        return said;
+    }
+    // Only now: a branch pushed since then has its run in no listing above.
+    let Some(heads) = heads() else {
+        return said;
+    };
+    for run in candidates {
+        let tip = heads.get(&run.git_ref).cloned();
+        if tip.as_deref() == Some(run.commit.as_str()) {
+            continue;
         }
+        said.push(match api.cancel_run(repo, run.id) {
+            Ok(true) => cidn::Notice::CancelledOrphan {
+                run_id: run.id,
+                branch: run.git_ref,
+                tip,
+            },
+            _ => cidn::Notice::CancelOrphanFailed {
+                run_id: run.id,
+                branch: run.git_ref,
+            },
+        });
     }
     said
 }

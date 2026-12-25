@@ -777,8 +777,7 @@ impl<'a> QueueRun<'a> {
 
     /// `cancel_orphans` for this run: read the heads after the listing, as the shell does.
     fn cancel_orphans_now(&self) {
-        let heads = self.heads();
-        for notice in ci::cancel_orphans(&*self.api, &self.repo, heads.as_ref()) {
+        for notice in ci::cancel_orphans(&*self.api, &self.repo, &|| self.heads()) {
             self.say_notice(&notice);
         }
     }
@@ -987,21 +986,19 @@ impl<'a> QueueRun<'a> {
             }
             return;
         }
-        // Delete head, then record, each leased on the commit just read
-        // (a ref moved since the listing fails its lease and stays); a
-        // delete that fails is printed and leaves the rest.
+        // Head and record go together or not at all, each leased on the
+        // commit just read: one moved since then keeps both.
         self.say_line(&format!("queue: cleaning up the batch refs of {batch_ref}"));
-        if let Some(head_sha) = &head {
-            if !self.delete_ref(&format!("refs/heads/{batch_ref}"), head_sha) {
-                self.say_line(&format!(
-                    "queue: the leased delete of refs/heads/{batch_ref} failed, so the batch stays"
-                ));
-                return;
-            }
+        let mut refs = vec![(
+            format!("{BATCHES_REFS}/{batch_ref}"),
+            record.commit.as_str(),
+        )];
+        if let Some(head) = &head {
+            refs.push((format!("refs/heads/{batch_ref}"), head));
         }
-        if !self.delete_ref(&format!("{BATCHES_REFS}/{batch_ref}"), &record.commit) {
+        if !self.delete_refs(&refs) {
             self.say_line(&format!(
-                "queue: the head of {batch_ref} is gone but its record stays: the leased delete of {BATCHES_REFS}/{batch_ref} failed, the next pass removes it"
+                "queue: the leased delete of {batch_ref} failed, so the batch stays"
             ));
         }
     }
@@ -1030,10 +1027,17 @@ impl<'a> QueueRun<'a> {
         self.listing = Listing::Broken(out);
     }
 
-    fn delete_ref(&self, refname: &str, commit: &str) -> bool {
-        let lease = format!("--force-with-lease={refname}:{commit}");
-        let dst = format!(":{refname}");
-        self.gitq_quiet(&["push", "-q", &lease, "origin", &dst]) == 0
+    /// Delete every one of `refs` (name, the commit it must stand at) in one push, or none.
+    fn delete_refs(&self, refs: &[(String, &str)]) -> bool {
+        let mut args = vec!["push".to_owned(), "-q".to_owned(), "--atomic".to_owned()];
+        args.extend(
+            refs.iter()
+                .map(|(name, commit)| format!("--force-with-lease={name}:{commit}")),
+        );
+        args.push("origin".to_owned());
+        args.extend(refs.iter().map(|(name, _)| format!(":{name}")));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.gitq_quiet(&args) == 0
     }
 
     /// Delete the batch this very run just built and checked, through
@@ -1451,9 +1455,9 @@ impl<'a> QueueRun<'a> {
         let mut shadowed = false;
         if outcome != WaitOutcome::Green && !runner_fault {
             for w in self.cfg.shadow_list() {
-                if self.dispatch(&w, &batch_ref, Vec::new(), Some(&sha)) {
-                    shadowed = true;
-                } else {
+                // Also after a failure: the forge may have started it and only the answer got lost.
+                shadowed = true;
+                if !self.dispatch(&w, &batch_ref, Vec::new(), Some(&sha)) {
                     self.say_notice(&cidn::Notice::ShadowDispatchFailed {
                         workflow: w.clone(),
                         batch_ref: batch_ref.clone(),
@@ -1464,7 +1468,7 @@ impl<'a> QueueRun<'a> {
 
         if outcome == WaitOutcome::Green {
             self.clear_time_marks(&kept);
-            let lrc = land(&self.cfg.land_cmd, &sha);
+            let lrc = land(&self.cfg.land_cmd, &sha, &batch_ref);
             self.delete_own_batch(
                 &batch_ref,
                 record_commit.as_deref().unwrap_or_default(),
@@ -1966,10 +1970,12 @@ impl LockRun for QueueRun<'_> {
     }
 }
 
-/// `$QUEUE_LAND_CMD <sha>` through `sh -c '<cmd> "$1"' -- <sha>`, exit code as the shell reports it.
-pub fn land(land_cmd: &str, sha: &str) -> i32 {
+/// `$QUEUE_LAND_CMD <sha>` through `sh -c '<cmd> "$1"' -- <sha>`, exit code as the shell reports it. The lander finds
+/// the batch branch in `QUEUE_BATCH_REF`.
+pub fn land(land_cmd: &str, sha: &str, batch_ref: &str) -> i32 {
     match Command::new("sh")
         .args(["-c", &format!("{land_cmd} \"$1\""), "--", sha])
+        .env("QUEUE_BATCH_REF", batch_ref)
         .status()
     {
         Ok(s) => crate::gitproc::code_of(s),

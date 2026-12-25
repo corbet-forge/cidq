@@ -1492,7 +1492,7 @@ fn case_11_cancel_orphans_cancels_deleted_and_moved_refs_only() {
     heads.insert("hold/demo/tip".to_owned(), SHA_B.to_owned());
     heads.insert("main".to_owned(), SHA_C.to_owned());
 
-    let notices = cancel_orphans(&*api, &repo(), Some(&heads));
+    let notices = cancel_orphans(&*api, &repo(), &|| Some(heads.clone()));
     let said_lines: Vec<String> = notices.iter().filter_map(cidn::Notice::line).collect();
     assert_eq!(forge.with(|s| s.cancelled.clone()), vec![21, 22, 29]);
     assert!(said_lines.contains(&"queue: cancelled run 21 of hold/demo/gone (deleted)".to_owned()));
@@ -1505,13 +1505,13 @@ fn case_11_cancel_orphans_cancels_deleted_and_moved_refs_only() {
 
     // An unreadable ls-remote cancels nothing.
     forge.with(|s| s.cancelled.clear());
-    let notices = cancel_orphans(&*api, &repo(), None);
+    let notices = cancel_orphans(&*api, &repo(), &|| None);
     assert!(notices.is_empty());
     assert!(forge.with(|s| s.cancelled.clone()).is_empty());
 
     // An unreadable listing cancels nothing.
     forge.with(|s| s.running_unreadable = true);
-    let notices = cancel_orphans(&*api, &repo(), Some(&heads));
+    let notices = cancel_orphans(&*api, &repo(), &|| Some(heads.clone()));
     assert!(notices.is_empty());
     assert!(forge.with(|s| s.cancelled.clone()).is_empty());
     forge.with(|s| s.running_unreadable = false);
@@ -1521,7 +1521,7 @@ fn case_11_cancel_orphans_cancels_deleted_and_moved_refs_only() {
         s.cancelled.clear();
         s.cancel_refused.push(21);
     });
-    let notices = cancel_orphans(&*api, &repo(), Some(&heads));
+    let notices = cancel_orphans(&*api, &repo(), &|| Some(heads.clone()));
     let said_lines: Vec<String> = notices.iter().filter_map(cidn::Notice::line).collect();
     assert!(said_lines.contains(
         &"queue: could not cancel run 21 of hold/demo/gone (it ends by itself)".to_owned()
@@ -2317,4 +2317,51 @@ fn an_unfinished_run_without_a_branch_makes_the_listing_unreadable() {
     };
     assert_eq!(read("waiting"), None);
     assert_eq!(read("success"), Some(0));
+}
+
+/// A state that fills a page can hide a run behind it: no answer. One fewer is one page, and complete.
+#[test]
+fn a_state_that_fills_a_page_makes_the_listing_unreadable() {
+    let read = |count: u64| {
+        let script = Script {
+            runs: (1..=count)
+                .map(|id| hr(id, "ci.yml", "waiting", "hold/demo/x"))
+                .collect(),
+            ..Script::default()
+        };
+        let forge = Scripted::new(script);
+        let api = forge.api();
+        runs_on_branch(&*api, &repo(), "queue-batch/9-1", SHA).map(|runs| runs.len())
+    };
+    assert_eq!(read(49), Some(0));
+    assert_eq!(read(50), None);
+}
+
+/// A branch pushed while the runs are being listed is in the heads read afterwards, so its check goes on.
+#[test]
+fn the_heads_are_read_after_the_runs_an_orphan_is_judged_by() {
+    let run = o(
+        31,
+        "ci.yml",
+        "hold/demo/new",
+        SHA_A,
+        "push",
+        "refs/heads/hold/demo/new",
+    );
+    let script = Script {
+        running: vec![run],
+        ..Script::default()
+    };
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let heads = || {
+        let listed = forge.with(|s| s.branch_statuses.len());
+        assert_eq!(listed, 2, "both listings come before the heads");
+        Some(BTreeMap::from([(
+            "hold/demo/new".to_owned(),
+            SHA_A.to_owned(),
+        )]))
+    };
+    assert!(cancel_orphans(&*api, &repo(), &heads).is_empty());
+    assert!(forge.with(|s| s.cancelled.is_empty()));
 }

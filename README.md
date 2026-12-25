@@ -120,7 +120,7 @@ queue.
 ## `cidq run`
 
 One whole queue run: take the queue lock (`refs/queue-lock/<run id>` on the forge, by a non-force push — see "The queue lock" above), then drain the waiting refs in
-rounds. Each round first cancels the checks of a batch whose queue run is gone (a finished run of `queue.yml` which the ref names; only that ref's runs) and deletes its ref, then builds a batch on a `queue-batch/<run id>-<seq>` ref, lets the declared workflows judge it, bisects on red (splitting refs known red on their own tip off
+rounds. Once per lock, before the first round, it cleans up batches left behind: where the queue run the ref names is known finished, it cancels what of the batch still runs; once nothing on the branch runs any more, branch and record are deleted together. A batch whose runs cannot be read completely stays for a later queue run; one with a record from before 0.2.2 (it names no branch) goes only when the record is older than a day. Each round builds a batch on a `queue-batch/<run id>-<seq>` ref, lets the declared workflows judge it, bisects on red (splitting refs known red on their own tip off
 to run alone), and lands a green batch through `$QUEUE_LAND_CMD`. The verdict of a tree that was green before is reused through `refs/verdicts/<tree>`. A run hands its
 waiting refs to a fresh `queue.yml` run after 50 rounds or when the hold budget is spent, and gives up after the same refs fail twice on the same picture (a follow-up
 run at `attempt + 1`, or a final failed-twice line from the second attempt on; when main is red too and nothing else went wrong (a red still unreadable or dropped after its repeat is something else gone wrong), no follow-up run: each waiting ref gets a failed status at once). A workflow dispatch the forge drops (a broken connection, a `5xx`) is tried three times,
@@ -131,7 +131,7 @@ acquire fails because another run holds the lock, when a required variable is mi
 not take the reason of a rejection (the entry is rejected all the same; the last line names it).
 
 The required variables are `QUEUE_FORGE`, `QUEUE_REPO`, `QUEUE_TOKEN` and `QUEUE_LAND_CMD`. The lander is invoked as `sh -c '<cmd> "$1"' -- <sha>`, so an arbitrary command
-string with arguments works.
+string with arguments works. It finds the batch branch in `QUEUE_BATCH_REF`; `cidq land` then judges only that branch's runs (a lander started elsewhere does not get it and judges every batch branch on the commit).
 
 | Variable | Meaning |
 |---|---|

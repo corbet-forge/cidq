@@ -44,6 +44,9 @@ pub struct LandEnv {
     pub known_hosts: Option<String>,
     /// `QUEUE_GIT_COPY`: the root of a local git copy whose objects the scratch repository borrows.
     pub git_copy: Option<String>,
+    /// `QUEUE_BATCH_REF`: the batch branch this landing is for, set by `cidq run`. Only its runs are judged; without it
+    /// those of every batch branch on the commit.
+    pub batch_ref: Option<String>,
     /// `QUEUE_LAND_SIGNATURE_RULES` and `QUEUE_LAND_UNSIGNED_PATHS`: the lander's own rules, both or neither.
     pub rules: Option<landcheck::Rules>,
 }
@@ -121,6 +124,7 @@ impl LandEnv {
             ci_workflows,
             known_hosts: set(get, "QUEUE_KNOWN_HOSTS"),
             git_copy: set(get, "QUEUE_GIT_COPY"),
+            batch_ref: set(get, "QUEUE_BATCH_REF"),
         })
     }
 }
@@ -336,7 +340,12 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
         .filter(|(o, _)| *o == sha)
         .filter_map(|(_, r)| r.strip_prefix("refs/remotes/batch/"))
         .map(|r| format!("queue-batch/{r}"))
+        .filter(|r| env.batch_ref.as_ref().is_none_or(|b| b == r))
         .collect();
+    if batches.is_empty() {
+        eprintln!("{}", notice::land_not_a_batch_tip(sha));
+        return Ok(1);
+    }
     let (api, repo) = match api_of(env) {
         Ok(x) => x,
         Err(e) => {
