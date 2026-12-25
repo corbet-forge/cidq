@@ -136,7 +136,7 @@ string with arguments works.
 | `QUEUE_GENERATOR_LANE` | optional: the generator lane, see above; default empty. Whoever sets `QUEUE_GENERATED_CMD` sets this too, for `cidq run` and in the environment of `cidq qbatch`; without it a line at the start says that a failed generator rejects nobody |
 | `QUEUE_MAX_BATCH` | optional: the most refs in one batch; default `20` |
 | `QUEUE_CI_WAIT`, `QUEUE_POLL` | optional: seconds to wait for a batch's CI, and to poll between checks; defaults `3600` and `15` |
-| `QUEUE_RUN_ID` | optional: this run's id (the lock and batch refs); default the own pid |
+| `QUEUE_RUN_ID` | optional on a forge run: this run's id (the lock and batch refs), set by the workflow to the forge's own run id, so it cannot repeat — required where the queue runs on the forge; `GITHUB_RUN_ID` is read when `QUEUE_RUN_ID` is unset. Without either (a local run) the id names this process and when it started, since a bare pid can be reused by another run |
 | `QUEUE_ATTEMPT` | optional: the attempt number the give-up path reads; default `1` |
 | `QUEUE_HOLD_MAX` | optional: the hold budget in seconds; unset, empty, `0` or negative is no budget |
 | `QUEUE_BATCH_MAX_AGE` | optional: seconds after which a stale batch ref is pruned; default `21600` |

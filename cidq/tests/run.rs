@@ -743,7 +743,28 @@ fn config_needs_the_four_and_defaults_the_rest() {
     assert_eq!(c.attempt, 1);
     assert_eq!(c.hold_max, None);
     assert_eq!(c.batch_max_age, 21600);
-    assert!(!c.run_id.is_empty(), "own pid by default");
+    assert!(!c.run_id.is_empty(), "a local id by default");
+    // Locally (no forge run id handed in) the id cannot repeat: it names this
+    // process and the moment it started, never a bare pid another run can reuse.
+    assert_ne!(c.run_id, std::process::id().to_string());
+    assert!(
+        c.run_id.contains(&std::process::id().to_string()),
+        "local id names its process: {}",
+        c.run_id
+    );
+    // On the forge the run id is required: a caller which hands over the forge's
+    // own run id (`QUEUE_RUN_ID` set by the workflow, or `GITHUB_RUN_ID`) is taken
+    // as it stands, and asking twice with the same id is not a second run.
+    let forge_get = |name: &str| match name {
+        "QUEUE_RUN_ID" => Some("987654".into()),
+        _ => get(name),
+    };
+    assert_eq!(Config::from_env(&forge_get).unwrap().run_id, "987654");
+    let gh_get = |name: &str| match name {
+        "GITHUB_RUN_ID" => Some("555".into()),
+        _ => get(name),
+    };
+    assert_eq!(Config::from_env(&gh_get).unwrap().run_id, "555");
     let missing = |name: &str| -> Option<String> {
         if name == "QUEUE_TOKEN" {
             None

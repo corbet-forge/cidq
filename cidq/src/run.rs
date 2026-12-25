@@ -131,9 +131,20 @@ impl Config {
         let max_batch = num(get, "QUEUE_MAX_BATCH", 20).max(0) as usize;
         let ci_wait = num(get, "QUEUE_CI_WAIT", 3600).max(0) as u64;
         let poll = num(get, "QUEUE_POLL", 15).max(0) as u64;
-        // Own PID by default, as the shell's `${QUEUE_RUN_ID:-$$}`.
-        let run_id =
-            nonempty(get, "QUEUE_RUN_ID").unwrap_or_else(|| std::process::id().to_string());
+        // The forge's run id, handed in by the workflow that runs the queue
+        // (`QUEUE_RUN_ID`, or the forge's own `GITHUB_RUN_ID`): it cannot repeat,
+        // so a second run never presents itself under the first's id. Without one
+        // (a local run) the id names this process and when it started: a bare pid
+        // alone can be reused by another run, so it is never the whole id.
+        let run_id = nonempty(get, "QUEUE_RUN_ID")
+            .or_else(|| nonempty(get, "GITHUB_RUN_ID"))
+            .unwrap_or_else(|| {
+                let started = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                format!("{}-{started}", std::process::id())
+            });
         let attempt = num(get, "QUEUE_ATTEMPT", 1).max(0) as u32;
         let hold_max = crate::lock::hold_max(get);
         let batch_max_age = num(get, "QUEUE_BATCH_MAX_AGE", 21600);
