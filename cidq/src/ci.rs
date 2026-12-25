@@ -693,9 +693,10 @@ pub fn red_transient(
         if matches!(run.status.as_str(), "success" | "skipped") {
             continue;
         }
-        // A run whose jobs cannot be read contributes no failed job: the shell's `while read` over an empty
-        // listing simply finds none there.
+        // A run whose jobs cannot be read says nothing: missing evidence is unreadable, never a
+        // verdict that nothing was judged.
         let Some(jobs) = jobs_of(run.id) else {
+            unreadable = true;
             continue;
         };
         for job in jobs.iter().filter(|j| is_verdict_job(j)) {
@@ -1126,7 +1127,7 @@ pub fn red_transient_api(
     workflows: &[String],
 ) -> RedLogs {
     let Some(runs) = runs_on(api, repo, sha) else {
-        return RedLogs::Judged;
+        return RedLogs::Unreadable;
     };
     let scoped: Vec<Run> = runs_of(&runs, batch_ref, workflows)
         .into_iter()

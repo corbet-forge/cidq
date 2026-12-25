@@ -159,6 +159,10 @@ struct Script {
     after_rerun_jobs: Option<BTreeMap<u64, Vec<Value>>>,
     /// `actions/runs?status=running...` unreadable (the shell's empty `$RUNNING` with curl failing).
     running_unreadable: bool,
+    /// `actions/runs?head_sha=...` unreadable: the listing answers 500.
+    runs_unreadable: bool,
+    /// Run ids whose jobs listing answers 500.
+    jobs_unreadable: Vec<u64>,
 }
 
 struct Scripted {
@@ -263,6 +267,13 @@ impl cidf::http::Http for ScriptedHttp {
                         source.iter().skip(start).take(limit).cloned().collect();
                     (shown, source.len())
                 } else if let Some(sha) = q.get("head_sha") {
+                    if state.runs_unreadable {
+                        return Ok(answer(
+                            request,
+                            500,
+                            json!({"message": "unreadable on purpose"}),
+                        ));
+                    }
                     let all: Vec<Value> = state
                         .runs
                         .iter()
@@ -287,6 +298,13 @@ impl cidf::http::Http for ScriptedHttp {
                 let Some(run_id) = id.parse::<u64>().ok() else {
                     return Ok(not_found(request, "run"));
                 };
+                if state.jobs_unreadable.contains(&run_id) {
+                    return Ok(answer(
+                        request,
+                        500,
+                        json!({"message": "unreadable on purpose"}),
+                    ));
+                }
                 let jobs = state.jobs.get(&run_id).cloned().unwrap_or_default();
                 Ok(answer(request, 200, json!(jobs)))
             }
@@ -1862,6 +1880,38 @@ fn a_time_limit_beside_an_unstarted_check_is_no_verdict() {
     let log = format!("{limit}{unstarted}{failed}");
     assert!(!cidq::ci::time_limit_log(&log), "{log}");
     assert!(cidq::ci::judged_log(&log), "{log}");
+}
+
+/// A listing which cannot be read is no evidence: unreadable runs or jobs ask again, never judged.
+#[test]
+fn a_missing_listing_is_unreadable_not_judged() {
+    let mut script = Script::default();
+    script.runs = vec![run_json("failure")];
+    script.jobs.insert(
+        7,
+        vec![
+            job_json(2, "dns-vm", "failure"),
+            job_json(3, "ci-verdict", "failure"),
+        ],
+    );
+    script.logs.insert(2, REAL_FAIL.to_owned());
+    script.jobs_unreadable = vec![7];
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    assert_eq!(
+        cidq::ci::red_transient_api(&*api, &repo(), SHA, "", &["ci.yml".to_owned()]),
+        RedLogs::Unreadable,
+        "jobs cannot be read"
+    );
+    forge.with(|s| {
+        s.jobs_unreadable.clear();
+        s.runs_unreadable = true;
+    });
+    assert_eq!(
+        cidq::ci::red_transient_api(&*api, &repo(), SHA, "", &["ci.yml".to_owned()]),
+        RedLogs::Unreadable,
+        "runs cannot be read"
+    );
 }
 
 /// A check which was never started is no verdict, also when its command's end line follows.
