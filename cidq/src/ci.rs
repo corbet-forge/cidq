@@ -265,6 +265,38 @@ fn transient_regex() -> &'static Regex {
     })
 }
 
+/// Whether a line in which a fetching program itself (curl, git, `ccid`) says that the other side failed is the last word
+/// on it: no later line shows that the fetch came through after all, or that a check ran. The same words in another line
+/// are a test's.
+fn fetch_failed(log: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"(?m)^(\d{4}-\d{2}-\d{2}T[0-9:.]+Z )?(curl: |fatal: unable to access |error: RPC failed; HTTP 5|ccid: cannot fetch ).*(The requested URL returned error: 5\d\d|Could not resolve host|Failed to connect to \S+ port \d+|Connection timed out after \d+|Empty reply from server).*$",
+        )
+        .expect("the fetch pattern is a literal")
+    });
+    // What does not answer on the job's own machine is a server of the tests.
+    let own = |line: &str| {
+        ["127.0.0.1", "localhost", "[::1]"]
+            .iter()
+            .any(|h| line.contains(h))
+    };
+    let last = re.find_iter(log).filter(|l| !own(l.as_str())).last();
+    last.is_some_and(|line| !went_on_regex().is_match(&log[line.end()..]))
+}
+
+/// The lines git writes for a fetch or a checkout which came through, and those `ccid` and `cargo` write for a check.
+fn went_on_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?m)^(\d{4}-\d{2}-\d{2}T[0-9:.]+Z )?(HEAD is now at |[ *+].* -> (FETCH_HEAD|origin/\S+)\r?$|ccid: check |running \d+ tests?\r?$|test result: | +(Compiling|Checking|Finished|Running) )",
+        )
+        .expect("the pattern of what went on is a literal")
+    })
+}
+
 /// The line `ccid` itself says for a red check, after the forge's timestamp.
 fn red_check_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -276,12 +308,12 @@ fn red_check_regex() -> &'static Regex {
     })
 }
 
-/// Whether one job log shows a dropped forge connection and no red check: the shell's two `grep -E` patterns in
-/// `red_transient`. A check `ccid` names as red is a verdict, whatever else the log says: a red `fmt` is followed
+/// Whether one job log shows a dropped forge connection, or a fetch which failed on the other side (a `5xx`, no
+/// connection, no name; a `4xx` may be the change's own fault), and no red check. A check `ccid` names as red is a verdict, whatever else the log says: a red `fmt` is followed
 /// by `clippy`, where a connection may still drop. The line does not say why the check was red, so a connection
 /// that drops inside a check is a verdict too. An unreadable log is handled by [`red_transient`] itself, not here.
 pub fn transient_log(log: &str) -> bool {
-    transient_regex().is_match(log) && !red_check_regex().is_match(log)
+    (transient_regex().is_match(log) || fetch_failed(log)) && !red_check_regex().is_match(log)
 }
 
 /// `ccid`'s words for a command its time limit ended: a check's, or the fetch before the checks.
@@ -1660,6 +1692,44 @@ mod tests {
         }
         assert!(!transient_log("error: attribute missing"));
         assert!(!transient_log("RPC failed; curl 22 everything is fine"));
+    }
+
+    #[test]
+    fn a_fetch_the_forge_failed_is_transient_unless_a_check_is_named_as_failed() {
+        for line in [
+            "curl: (22) The requested URL returned error: 503",
+            "error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502",
+            "fatal: unable to access 'https://forge.invalid/o/r/': Could not resolve host: forge.invalid",
+            "curl: (7) Failed to connect to forge.invalid port 443 after 3 ms: Could not connect to server",
+            "curl: (28) Connection timed out after 30001 milliseconds",
+            "curl: (52) Empty reply from server",
+            "ccid: cannot fetch 0123: The requested URL returned error: 503",
+        ] {
+            let line = format!("2026-12-24T17:00:00Z {line}\n");
+            assert!(transient_log(&line), "{line}");
+            let named = format!("{line}2026-12-24T17:00:01Z ccid: check test failed: exit status: 1\n");
+            assert!(!transient_log(&named) && judged_log(&named), "{named}");
+            // The program tried again and came through, or a check ran: the red is about something else.
+            for later in [
+                "HEAD is now at 0123456 change",
+                " * branch            main       -> FETCH_HEAD",
+                "   0123456..89abcde  main       -> origin/main",
+                "ccid: check fmt passed",
+                "   Compiling demo v0.1.0",
+                "running 3 tests",
+                "test result: ok. 3 passed; 0 failed",
+            ] {
+                let went_on = format!("{line}2026-12-24T17:00:01Z {later}\n");
+                assert!(!transient_log(&went_on), "{went_on}");
+                assert!(transient_log(&format!("{went_on}{line}")), "{went_on}");
+            }
+        }
+        for line in [
+            "curl: (22) The requested URL returned error: 404",
+            "fatal: remote error: upload-pack: not our ref 0123\nccid: cannot fetch 0123",
+        ] {
+            assert!(!transient_log(line), "{line}");
+        }
     }
 
     #[test]

@@ -4834,6 +4834,12 @@ fn a_lost_entry_is_forgotten_when_it_is_judged_or_main_moves() {
 
 // ---------- a good entry is not rejected, one entry does not hold the others, a chain of runs ends ----------
 
+fn drain(q: &mut QueueRun, f: &Fixture, budget: Option<i64>) -> i32 {
+    let gitq = cidq::lock::Gitq::in_dir(&f.work, "");
+    let id = q.cfg.run_id.clone();
+    cidq::lock::queue_drain(q, &gitq, &id, budget)
+}
+
 /// Answers every batch by the entries in it, whatever its number is: `says` gets their names and gives `green`,
 /// `waiting`, `cancelled`, or the log of its one red job. It is called when the batch is made, so it may also do what
 /// happens while the batch is checked.
@@ -5025,5 +5031,58 @@ fn a_gating_workflow_without_a_run_on_main_is_waited_for_only_when_main_starts_i
             sink.joined()
         );
         assert_eq!(rejected(&f, "a"), !waits, "{on} {message} {by_queue}");
+    }
+}
+
+/// The job lost the forge before any check ran: nothing was judged.
+#[test]
+fn a_job_which_could_not_fetch_before_its_checks_rejects_nobody() {
+    for log in [
+        "2026-12-24T17:00:00Z curl: (22) The requested URL returned error: 503\n2026-12-24T17:00:00Z exitcode '22': failure\n",
+        "2026-12-24T17:00:00Z fatal: unable to access 'https://forge.invalid/o/r/': The requested URL returned error: 502\n2026-12-24T17:00:00Z ccid: cannot fetch 0123\n2026-12-24T17:00:00Z exitcode '1': failure\n",
+        "2026-12-24T17:00:00Z fatal: unable to access 'https://forge.invalid/o/r/': Could not resolve host: forge.invalid\n2026-12-24T17:00:00Z exitcode '128': failure\n",
+        "2026-12-24T17:00:00Z curl: (7) Failed to connect to forge.invalid port 443 after 3 ms: Could not connect to server\n2026-12-24T17:00:00Z exitcode '7': failure\n",
+    ] {
+        let f = Fixture::new();
+        f.add_queue("a", "a.txt", 1);
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg_for(&f, &f.lander("ok")));
+        let mut first = true;
+        answer_by_entries(&sink, &forge, move |_| {
+            if std::mem::take(&mut first) { log } else { "green" }
+        });
+        assert_eq!(drain(&mut q, &f, None), 0, "{log}");
+        assert!(landed(&f, "a"), "{log}\n{}", sink.joined());
+    }
+}
+
+/// The tests of the change itself reach nothing, or name what a fetch would name: that is their red, not the forge's.
+#[test]
+fn a_red_test_which_speaks_of_connections_is_judged() {
+    for line in [
+        "called `Result::unwrap()` on an `Err` value: Failed to connect to 127.0.0.1 port 8080",
+        "assertion failed: said \"Could not resolve host: forge.invalid\"",
+        "test client: The requested URL returned error: 503",
+        "curl: (7) Failed to connect to 127.0.0.1 port 8080 after 0 ms: Could not connect to server",
+    ] {
+        let log: &'static str = Box::leak(
+            format!("2026-12-24T17:00:00Z {line}\n2026-12-24T17:00:00Z exitcode '101': failure\n")
+                .into_boxed_str(),
+        );
+        let f = Fixture::new();
+        f.add_queue("a", "a.txt", 1);
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let (mut q, forge) = queue_run(
+            &f,
+            Script::default(),
+            &sink,
+            &clock,
+            cfg_for(&f, &f.lander("ok")),
+        );
+        answer_by_entries(&sink, &forge, move |_| log);
+        drain(&mut q, &f, None);
+        assert!(rejected(&f, "a"), "{line}: {}", sink.joined());
     }
 }
