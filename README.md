@@ -122,7 +122,9 @@ lost is sent again: at most three follow-up runs can start instead of one. After
 fresh read, at most three times in a round (then it waits for the next round); if main did not move, the round
 fails. An entry whose tip only lost connections goes behind the others for the rest of
 the run, so that it does not hide them from a small batch. Before a run gives up it releases the lock and reads the
-queue again, as on an empty queue.
+queue again, as on an empty queue. Which entries lost connections is kept in memory only: a run started by a
+hand-over begins with the oldest again, which matters only with `QUEUE_MAX_BATCH=1`. A job which did not run is run
+again once; when it does not run then, or the forge refuses the re-run, the entries stay queued and the round fails.
 
 ## `cidq run`
 

@@ -1093,19 +1093,33 @@ impl<'a> QueueRun<'a> {
         } else {
             self.state.last_red.clone()
         };
+        // The tips the final status goes on: the refs of this picture, and every tip which only lost
+        // connections in this run and still waits, also where the batch was too small to hold it now.
+        let mut tips: Vec<String> = Vec::new();
+        for entry in refs {
+            tips.extend(self.batch.queue_sha(entry));
+        }
+        let (_, waiting) = self.git.capture(&[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/remotes/origin/queue/",
+        ]);
+        for sha in waiting.lines() {
+            if self.state.lost.contains(sha) && !tips.iter().any(|t| t == sha) {
+                tips.push(sha.to_owned());
+            }
+        }
         if self.state.main_red && !self.state.fault {
             self.say_notice(&cidn::Notice::MainRedNoFollowUp { red: red.clone() });
             let run_num: u64 = self.cfg.run_id.parse().unwrap_or(0);
-            for entry in refs {
-                if let Some(sha) = self.batch.queue_sha(entry) {
-                    self.say_status(
-                        &sha,
-                        &cidn::Notice::GaveUpMainRed {
-                            red: red.clone(),
-                            run: run_num,
-                        },
-                    );
-                }
+            for sha in &tips {
+                self.say_status(
+                    sha,
+                    &cidn::Notice::GaveUpMainRed {
+                        red: red.clone(),
+                        run: run_num,
+                    },
+                );
             }
         } else if self.cfg.attempt < 2 {
             let next = self.cfg.attempt + 1;
@@ -1125,16 +1139,14 @@ impl<'a> QueueRun<'a> {
         } else {
             self.say_notice(&cidn::Notice::FailedTwice { red: red.clone() });
             let run_num: u64 = self.cfg.run_id.parse().unwrap_or(0);
-            for entry in refs {
-                if let Some(sha) = self.batch.queue_sha(entry) {
-                    self.say_status(
-                        &sha,
-                        &cidn::Notice::GaveUp {
-                            red: red.clone(),
-                            run: run_num,
-                        },
-                    );
-                }
+            for sha in &tips {
+                self.say_status(
+                    sha,
+                    &cidn::Notice::GaveUp {
+                        red: red.clone(),
+                        run: run_num,
+                    },
+                );
             }
         }
     }
@@ -1602,9 +1614,10 @@ impl<'a> QueueRun<'a> {
             );
         }
         if runner_fault {
-            // The re-run bound is spent: judged nothing, so the entry is set aside and the
-            // line goes on rather than holding up what waits behind it.
-            out.fold(self.no_verdict(&kept));
+            // A job which did not run, also after its re-run, or whose re-run the forge refuses, says
+            // nothing about the entries: they stay queued and the round fails.
+            self.state.fault = true;
+            out.fault = true;
             return out;
         }
         if outcome == WaitOutcome::Timeout {

@@ -1330,7 +1330,7 @@ fn did_not_run_rerun_once_then_green() {
 }
 
 #[test]
-fn did_not_run_twice_is_set_aside_and_the_line_goes_on() {
+fn did_not_run_twice_stays_queued() {
     let f = Fixture::new();
     let tip = f.add_queue("a", "a.txt", 1);
     let lander = f.lander("ok");
@@ -1349,8 +1349,8 @@ fn did_not_run_twice_is_set_aside_and_the_line_goes_on() {
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
     assert!(
-        drain_round(&mut q, &["a".to_owned()]),
-        "the round goes on: {}",
+        !drain_round(&mut q, &["a".to_owned()]),
+        "the round fails: {}",
         sink.joined()
     );
     assert_eq!(
@@ -1363,19 +1363,13 @@ fn did_not_run_twice_is_set_aside_and_the_line_goes_on() {
         "{}",
         sink.joined()
     );
-    assert!(
-        f.origin_ref("refs/heads/queue/a").is_none(),
-        "set aside, never held up"
-    );
-    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
-    assert!(f
-        .origin_ref(&format!("refs/queue-reasons/{tip}/no-verdict"))
-        .is_some());
+    assert!(f.origin_ref("refs/heads/queue/a").is_some(), "stays queued");
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_none());
     assert!(q.state.last_red.contains("runner fault"));
 }
 
 #[test]
-fn did_not_run_rerun_refused_is_set_aside() {
+fn did_not_run_rerun_refused_stays_queued() {
     let f = Fixture::new();
     let tip = f.add_queue("a", "a.txt", 1);
     let lander = f.lander("ok");
@@ -1389,15 +1383,15 @@ fn did_not_run_rerun_refused_is_set_aside() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(drain_round(&mut q, &["a".to_owned()]), "{}", sink.joined());
+    assert!(!drain_round(&mut q, &["a".to_owned()]), "{}", sink.joined());
     assert_eq!(forge.with(|s| s.reruns.clone()), vec![71]);
     assert!(
         sink.joined().contains("could not re-run"),
         "{}",
         sink.joined()
     );
-    assert!(f.origin_ref("refs/heads/queue/a").is_none());
-    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
+    assert!(f.origin_ref("refs/heads/queue/a").is_some(), "stays queued");
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_none());
 }
 
 #[test]
@@ -4729,8 +4723,8 @@ fn an_entry_which_only_loses_connections_does_not_hide_the_one_behind_it() {
 #[test]
 fn two_entries_which_only_lose_connections_are_each_tried_once() {
     let f = Fixture::new();
-    f.add_queue("a", "a.txt", 1);
-    f.add_queue("b", "b.txt", 2);
+    let a = f.add_queue("a", "a.txt", 1);
+    let b = f.add_queue("b", "b.txt", 2);
     let lander = f.lander("ok");
     let script = silent_reds(&[(1, ""), (2, ""), (3, ""), (4, "")], Some(TRANSIENT_LOG));
     let sink = TestSink::default();
@@ -4744,4 +4738,13 @@ fn two_entries_which_only_lose_connections_are_each_tried_once() {
     assert_eq!(forge.with(|s| s.dispatches.len()), 4, "{}", sink.joined());
     assert!(f.origin_ref("refs/heads/queue/a").is_some());
     assert!(f.origin_ref("refs/heads/queue/b").is_some());
+    for tip in [a, b] {
+        assert!(
+            sink.statuses()
+                .iter()
+                .any(|(sha, state, _)| *sha == tip && state == "failure"),
+            "the final status of {tip}: {}",
+            sink.joined()
+        );
+    }
 }
