@@ -740,6 +740,38 @@ fn bref(n: u32) -> String {
     format!("queue-batch/{RUN_ID}-{n}")
 }
 
+/// Write the queue's record for a batch whose merged commit is `sha`:
+/// a commit-tree on its tree whose message names the commit (and an
+/// entries line), pushed to `refs/queue-batches/<batch_ref>` — as
+/// `record_commit` in `run.rs` writes it. Returns the record commit.
+fn push_record(f: &Fixture, batch_ref: &str, sha: &str) -> String {
+    let tree = git_in(&f.work, &["rev-parse", &format!("{sha}^{{tree}}")]);
+    let message = format!("{sha}\nentries:");
+    let record = git_in(
+        &f.work,
+        &[
+            "-c",
+            "user.name=queue-record",
+            "-c",
+            "user.email=queue-record@invalid",
+            "commit-tree",
+            &tree,
+            "-m",
+            &message,
+        ],
+    );
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{record}:refs/queue-batches/{batch_ref}"),
+        ],
+    );
+    record
+}
+
 // ---------- Config (unit-level, through from_env) ----------
 
 #[test]
@@ -2299,8 +2331,11 @@ fn the_checks_of_a_batch_whose_queue_run_is_gone_are_cancelled_and_no_others() {
     assert!(q.process_outcome(&["a".to_owned()]));
     assert_eq!(forge.with(|s| s.cancelled.clone()), vec![11]);
     let refs = f.origin_refs().join("\n");
-    // the dead run's refs go, the one whose checks had ended too
-    assert!(!refs.contains("queue-batch/100-"), "{refs}");
+    // A pass that cancels deletes nothing: 100-1's going run was cancelled
+    // here, so its ref stays for the next pass, which finds the runs
+    // finished. 100-2 had no going run, so this pass deletes it.
+    assert!(refs.contains("queue-batch/100-1"), "{refs}");
+    assert!(!refs.contains("queue-batch/100-2"), "{refs}");
     for kept in ["200-1", "300-1", "by-hand"] {
         assert!(refs.contains(&format!("queue-batch/{kept}")), "{refs}");
     }
@@ -2599,25 +2634,26 @@ fn a_dead_batch_without_the_queues_record_keeps_its_ref() {
         let clock = FakeClock::new();
         let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
         let _ = q.process_outcome(&["a".to_owned()]);
-        let expect_gone = mode == "recorded";
-        assert_eq!(
-            f.origin_ref("refs/heads/queue-batch/100-1").is_none(),
-            expect_gone,
-            "{mode}: {:?}",
+        // A pass that cancels something deletes nothing: the going run
+        // is still going in this snapshot, so even the recorded batch's
+        // ref stays for the next pass, which finds the runs finished.
+        assert!(
+            f.origin_ref("refs/heads/queue-batch/100-1").is_some(),
+            "{mode}: a cancelling pass deletes nothing: {:?}",
             f.origin_refs()
         );
-        if expect_gone {
+        if mode == "recorded" {
             assert_eq!(forge.with(|s| s.cancelled.clone()), vec![11]);
             assert!(
                 f.origin_ref("refs/queue-batches/queue-batch/100-1")
-                    .is_none(),
-                "the record goes with the batch: {:?}",
+                    .is_some(),
+                "the record stays with the ref for the next pass: {:?}",
                 f.origin_refs()
             );
         } else {
-            // The old reading cancelled from the commit status alone; the
-            // snapshot decides both, so with no record nothing is cancelled
-            // and nothing is deleted.
+            // With no record (or a moved one) nothing is cancelled and
+            // nothing is deleted: cancelling and deleting come from the
+            // one snapshot.
             assert_eq!(
                 forge.with(|s| s.cancelled.clone()),
                 Vec::<u64>::new(),
@@ -3121,9 +3157,10 @@ fn no_other_code_deletes_a_batch_ref() {
     );
 }
 
-/// The constructor refuses every reason a snapshot can fail to prove the
-/// batch dead: missing or empty record, head missing or moved, runs
-/// unreadable, a still-going unverified run, jobs unreadable or empty.
+/// The proof succeeds only when EVERY run on the ref in the snapshot is
+/// finished, and refuses an empty batch ref, a missing or empty record,
+/// a missing or moved head, and an unreadable runs listing — whatever
+/// the going run is (verified or not, any workflow, any event).
 #[test]
 fn the_proof_refuses_every_missing_part_of_the_snapshot() {
     use cidq::run::ProvenDead;
@@ -3146,127 +3183,156 @@ fn the_proof_refuses_every_missing_part_of_the_snapshot() {
             event_payload: format!(r#"{{"ref":"{payload}"}}"#),
         }
     };
-    let job = cidf::Job {
-        id: 1,
-        run: 11,
-        name: "ci".to_owned(),
-        status: cidf::RunStatus::from_word("running"),
-        attempt: None,
+    let snap = |batch_ref: &str,
+                recorded: Option<String>,
+                head: Option<String>,
+                runs: Option<Vec<cidf::Run>>|
+     -> cidq::ci::BatchSnapshot {
+        cidq::ci::BatchSnapshot {
+            batch_ref: batch_ref.to_owned(),
+            recorded,
+            head,
+            runs,
+            jobs: Default::default(),
+        }
     };
-    let base = || cidq::ci::BatchSnapshot {
-        batch_ref: batch.to_owned(),
-        recorded: Some(sha.clone()),
-        head: Some(sha.clone()),
-        runs: Some(vec![run(
-            11,
-            "ci.yml",
-            "running",
-            "workflow_dispatch",
-            &sha,
-            &format!("refs/heads/{batch}"),
-        )]),
-        jobs: BTreeMap::from([(11, Some(vec![job.clone()]))]),
-    };
-    let wf: Vec<String> = vec!["ci.yml".to_owned()];
-    assert!(
-        ProvenDead::from_snapshot(&base(), &wf).is_ok(),
-        "the full snapshot proves it"
-    );
-    let mut cases: Vec<(&str, cidq::ci::BatchSnapshot)> = Vec::new();
-    let mut s = base();
-    s.recorded = None;
-    cases.push(("record missing", s));
-    let mut s = base();
-    s.recorded = Some(String::new());
-    cases.push(("record empty", s));
-    let mut s = base();
-    s.head = None;
-    cases.push(("head missing", s));
-    let mut s = base();
-    s.head = Some(other.clone());
-    cases.push(("head moved", s));
-    let mut s = base();
-    s.runs = None;
-    cases.push(("runs unreadable", s));
-    let mut s = base();
-    s.recorded = Some(other.clone());
-    cases.push(("record moved off head", s));
-    let mut s = base();
-    s.jobs = BTreeMap::new();
-    cases.push(("jobs missing", s));
-    let mut s = base();
-    s.jobs = BTreeMap::from([(11, None)]);
-    cases.push(("jobs unreadable", s));
-    let mut s = base();
-    s.jobs = BTreeMap::from([(11, Some(Vec::new()))]);
-    cases.push(("jobs empty", s));
-    let mut s = base();
-    s.runs = Some(vec![run(
-        11,
-        "queue.yml",
-        "running",
-        "workflow_dispatch",
-        &sha,
-        &format!("refs/heads/{batch}"),
-    )]);
-    cases.push(("queue.yml still going", s));
-    let mut s = base();
-    s.runs = Some(vec![run(
-        11,
-        "other.yml",
-        "running",
-        "workflow_dispatch",
-        &sha,
-        &format!("refs/heads/{batch}"),
-    )]);
-    cases.push(("unlisted workflow still going", s));
-    let mut s = base();
-    s.runs = Some(vec![run(
-        11,
-        "ci.yml",
-        "running",
-        "push",
-        &sha,
-        &format!("refs/heads/{batch}"),
-    )]);
-    cases.push(("push event still going", s));
-    let mut s = base();
-    s.runs = Some(vec![run(
-        11,
-        "ci.yml",
-        "running",
-        "workflow_dispatch",
-        &other,
-        &format!("refs/heads/{batch}"),
-    )]);
-    cases.push(("other commit still going", s));
-    let mut s = base();
-    s.runs = Some(vec![run(
+    let going = vec![run(
         11,
         "ci.yml",
         "running",
         "workflow_dispatch",
         &sha,
-        "refs/tags/queue-batch/100-1",
-    )]);
-    cases.push(("tag payload still going", s));
-    for (why, snap) in cases {
-        assert!(
-            ProvenDead::from_snapshot(&snap, &wf).is_err(),
-            "{why} must refuse"
-        );
-    }
-    // No still-going run at all: dead on the record and the head alone.
-    let mut s = base();
-    s.runs = Some(vec![run(
+        &format!("refs/heads/{batch}"),
+    )];
+    let done = vec![run(
         11,
         "ci.yml",
         "success",
         "workflow_dispatch",
         &sha,
         &format!("refs/heads/{batch}"),
-    )]);
-    assert!(ProvenDead::from_snapshot(&s, &wf).is_ok());
+    )];
+    // Everything finished: the one case that proves it.
+    assert!(
+        ProvenDead::from_snapshot(&snap(
+            batch,
+            Some(sha.clone()),
+            Some(sha.clone()),
+            Some(done.clone())
+        ))
+        .is_ok(),
+        "every run finished proves it"
+    );
+    // No runs at all is finished too.
+    assert!(ProvenDead::from_snapshot(&snap(
+        batch,
+        Some(sha.clone()),
+        Some(sha.clone()),
+        Some(Vec::new())
+    ))
+    .is_ok());
+    let mut cases: Vec<(&str, cidq::ci::BatchSnapshot)> = vec![
+        (
+            "batch ref empty",
+            snap("", Some(sha.clone()), Some(sha.clone()), Some(done.clone())),
+        ),
+        (
+            "record missing",
+            snap(batch, None, Some(sha.clone()), Some(done.clone())),
+        ),
+        (
+            "record empty",
+            snap(
+                batch,
+                Some(String::new()),
+                Some(String::new()),
+                Some(done.clone()),
+            ),
+        ),
+        (
+            "head missing",
+            snap(batch, Some(sha.clone()), None, Some(done.clone())),
+        ),
+        (
+            "head moved",
+            snap(
+                batch,
+                Some(sha.clone()),
+                Some(other.clone()),
+                Some(done.clone()),
+            ),
+        ),
+        (
+            "record moved off head",
+            snap(
+                batch,
+                Some(other.clone()),
+                Some(sha.clone()),
+                Some(done.clone()),
+            ),
+        ),
+        (
+            "runs unreadable",
+            snap(batch, Some(sha.clone()), Some(sha.clone()), None),
+        ),
+        (
+            "verified run still going",
+            snap(
+                batch,
+                Some(sha.clone()),
+                Some(sha.clone()),
+                Some(going.clone()),
+            ),
+        ),
+    ];
+    for (workflow, event, commit, payload) in [
+        (
+            "queue.yml",
+            "workflow_dispatch",
+            sha.as_str(),
+            format!("refs/heads/{batch}").as_str(),
+        ),
+        (
+            "other.yml",
+            "workflow_dispatch",
+            sha.as_str(),
+            format!("refs/heads/{batch}").as_str(),
+        ),
+        (
+            "ci.yml",
+            "push",
+            sha.as_str(),
+            format!("refs/heads/{batch}").as_str(),
+        ),
+        (
+            "ci.yml",
+            "workflow_dispatch",
+            other.as_str(),
+            format!("refs/heads/{batch}").as_str(),
+        ),
+        (
+            "ci.yml",
+            "workflow_dispatch",
+            sha.as_str(),
+            "refs/tags/queue-batch/100-1",
+        ),
+    ] {
+        cases.push((
+            "any going run refuses",
+            snap(
+                batch,
+                Some(sha.clone()),
+                Some(sha.clone()),
+                Some(vec![run(11, workflow, "running", event, commit, payload)]),
+            ),
+        ));
+    }
+    for (why, snapshot) in cases {
+        assert!(
+            ProvenDead::from_snapshot(&snapshot).is_err(),
+            "{why} must refuse"
+        );
+    }
 }
 
 /// A refused rejection in the build is carried by the outcome: the kept
