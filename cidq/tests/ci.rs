@@ -135,6 +135,7 @@ fn config(workflows: &[&str], wait_secs: u64, poll_secs: u64) -> CiConfig {
         ci_wait: Duration::from_secs(wait_secs),
         poll: Duration::from_secs(poll_secs),
         wait_all: false,
+        deadline: None,
     }
 }
 

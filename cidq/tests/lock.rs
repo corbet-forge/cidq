@@ -319,6 +319,8 @@ struct Stub {
     time_limit: Option<i64>,
     /// Called with each line: a test acts in the middle of a run.
     on_say: Option<OnSay>,
+    moved: bool,
+    out_of_time: bool,
 }
 
 impl Stub {
@@ -346,6 +348,8 @@ impl Stub {
             follow_up_starts: true,
             time_limit: Some(i64::MAX),
             on_say: None,
+            moved: true,
+            out_of_time: false,
         }
     }
 
@@ -420,6 +424,14 @@ impl Run for Stub {
     fn handover(&mut self, refs: &[String]) -> bool {
         self.handed = Some(refs.to_vec());
         self.follow_up_starts
+    }
+
+    fn moved(&mut self) -> bool {
+        self.moved
+    }
+
+    fn out_of_time(&mut self) -> bool {
+        self.out_of_time && self.calls > 0
     }
 
     fn time_limit(&mut self) -> Option<i64> {
@@ -994,4 +1006,32 @@ fn a_release_the_forge_does_not_take_is_tried_again() {
             assert_eq!(run.handed.is_some(), budget.is_some());
         }
     }
+}
+
+/// A run which moved nothing goes on past its budget, but not past the cap of rounds.
+#[test]
+fn a_spent_budget_hands_over_only_after_something_moved() {
+    for (moved, calls) in [(true, 1), (false, 50)] {
+        let f = Fixture::new();
+        let mut run = Stub::new(&["97"], &["a"]);
+        run.moved = moved;
+        run.remove_per_call = Some(0);
+        run.clock_per_process = 10;
+        assert_eq!(queue_drain(&mut run, &f.gitq(), "97", Some(5)), 0);
+        assert_eq!(run.calls, calls);
+        assert!(run.handed.is_some());
+    }
+}
+
+/// A run which has no time for another batch ends before it looks at anything else, without its lock.
+#[test]
+fn a_run_out_of_time_hands_over_and_leaves_no_lock() {
+    let f = Fixture::new();
+    let mut run = Stub::new(&["97"], &["a"]);
+    run.out_of_time = true;
+    run.process_fails = true;
+    assert_eq!(queue_drain(&mut run, &f.gitq(), "97", None), 0);
+    assert_eq!(run.calls, 1);
+    assert!(run.handed.is_some() && run.gave_up.is_none());
+    assert_eq!(f.holders(), "");
 }

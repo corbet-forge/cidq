@@ -5270,7 +5270,7 @@ fn a_workflow_the_generator_changed_counts_for_every_entry() {
 }
 
 /// Eight entries whose job never ends: halving them would take fifteen waits. A budget of two waits ends it after the
-/// batch which goes over it, and nobody is rejected.
+/// one batch which goes over it, and nobody is rejected.
 #[test]
 fn the_budget_ends_the_halving_of_a_batch_which_never_ends() {
     let f = Fixture::new();
@@ -5286,7 +5286,7 @@ fn the_budget_ends_the_halving_of_a_batch_which_never_ends() {
     answer_by_entries(&sink, &forge, |_| "running");
     let budget = q.cfg.hold_max;
     drain(&mut q, &f, budget);
-    assert_eq!(batches(&sink).len(), 2, "{}", sink.joined());
+    assert_eq!(batches(&sink).len(), 3, "{}", sink.joined());
     assert!(names.iter().all(|n| queued(&f, n)), "{}", sink.joined());
 }
 
@@ -5483,6 +5483,133 @@ fn a_red_main_rejects_nobody_and_tells_everybody() {
         for tip in &tips {
             let last = sink.statuses().into_iter().rev().find(|s| s.0 == *tip);
             assert_eq!(last.map(|s| s.1), Some("failure".to_owned()), "{max_batch}");
+        }
+    }
+}
+
+/// The attempts of the queue runs which were started.
+fn follow_ups(forge: &ScriptedForge) -> Vec<String> {
+    forge.with(|s| {
+        s.dispatches
+            .iter()
+            .filter(|d| d.0 == "queue.yml")
+            .map(|d| d.2[0].1.clone())
+            .collect()
+    })
+}
+
+/// Main holds `a` already and the forge refuses to delete its ref: that is a failure, so the chain of runs ends at the
+/// second attempt, and `a` is not told as not landed.
+#[test]
+fn a_refused_delete_is_a_refusal_and_ends_the_chain() {
+    for attempt in [1, 2] {
+        let f = Fixture::new();
+        git_in(
+            &f.work,
+            &["push", "-q", "origin", "main:refs/heads/queue/a"],
+        );
+        exec_file(
+            &f.origin.join("hooks/pre-receive"),
+            "#!/bin/sh\nwhile read -r _ new name; do case $name:$new in refs/heads/queue/*:0000*) exit 1 ;; esac; done\n",
+        );
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let mut cfg = cfg_for(&f, &f.lander("ok"));
+        cfg.attempt = attempt;
+        let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
+        let refs = ["a".to_owned()];
+        assert!(!cidq::lock::Run::process(&mut q, &refs));
+        assert_eq!(drain(&mut q, &f, None), 0);
+        let next: &[&str] = if attempt == 1 { &["2"] } else { &[] };
+        assert_eq!(follow_ups(&forge), next);
+        assert!(
+            sink.statuses()
+                .iter()
+                .all(|(_, state, _)| state == "success"),
+            "{:?}",
+            sink.statuses()
+        );
+    }
+}
+
+/// A spent budget, a batch of one, and `a` which only loses connections: `b` gets its turn all the same, and the run
+/// after it, which moves nothing, is followed by the second attempt and by no other.
+#[test]
+fn a_run_which_moved_nothing_is_not_followed_by_its_like() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    f.add_queue("b", "b.txt", 2);
+    let clock: &'static FakeClock = Box::leak(Box::new(FakeClock::new()));
+    for (run, attempt, next) in [(1, 1, vec!["1"]), (2, 1, vec!["2"]), (3, 2, vec![])] {
+        let sink = TestSink::default();
+        let mut cfg = cfg_for(&f, &f.lander("ok"));
+        cfg.max_batch = 1;
+        cfg.hold_max = Some(5);
+        cfg.attempt = attempt;
+        cfg.run_id = (4242 + run).to_string();
+        let (mut q, forge) = queue_run(&f, Script::default(), &sink, clock, cfg);
+        answer_by_entries(&sink, &forge, move |entries| {
+            *clock.epoch.lock().unwrap() += 10;
+            if entries == "a" {
+                TRANSIENT_LOG
+            } else {
+                "green"
+            }
+        });
+        assert_eq!(
+            drain(&mut q, &f, Some(5)),
+            0,
+            "run {run}: {}",
+            sink.joined()
+        );
+        assert!(landed(&f, "b"), "run {run}: {}", sink.joined());
+        assert!(queued(&f, "a"));
+        assert_eq!(follow_ups(&forge), next, "run {run}: {}", sink.joined());
+    }
+}
+
+/// The queue's workflow lets its job work for a minute, and the checks never end. The run makes only the batches which
+/// end before that, cuts the wait of the first one where even that is too long, and ends by itself: the lock is gone,
+/// the entries wait, and the attempt counts.
+#[test]
+fn a_run_ends_before_the_time_limit_of_its_workflow() {
+    for (ci_wait, made) in [(20, 2), (100, 1)] {
+        for (attempt, next) in [(1, vec!["2"]), (2, vec![])] {
+            let f = Fixture::new();
+            write(
+                &f.work.join(".forgejo/workflows/queue.yml"),
+                "jobs:\n  other:\n    steps: []\n  queue:\n    timeout-minutes: 1\n    steps: []\n",
+            );
+            git_in(&f.work, &["add", "-A"]);
+            git_in(&f.work, &["commit", "-q", "-m", "queue workflow"]);
+            git_in(&f.work, &["push", "-q", "origin", "HEAD:main"]);
+            let tips: Vec<String> = ["a", "b", "c"]
+                .iter()
+                .enumerate()
+                .map(|(n, name)| f.add_queue(name, &format!("{name}.txt"), n as u32 + 1))
+                .collect();
+            let sink = TestSink::default();
+            let clock = FakeClock::new();
+            let began = clock.epoch_secs();
+            let mut cfg = cfg_for(&f, &f.lander("ok"));
+            cfg.ci_wait = ci_wait;
+            cfg.max_batch = 1;
+            cfg.attempt = attempt;
+            let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
+            answer_by_entries(&sink, &forge, |_| "running");
+            assert_eq!(drain(&mut q, &f, None), 0, "{}", sink.joined());
+            assert_eq!(batches(&sink).len(), made, "{}", sink.joined());
+            assert!(clock.epoch_secs() - began < 60, "killed by the forge");
+            assert_eq!(f.origin_ref("refs/meta/queue-lock"), None);
+            assert_eq!(follow_ups(&forge), next);
+            for (name, tip) in ["a", "b", "c"].iter().zip(&tips) {
+                assert!(queued(&f, name));
+                let told = sink
+                    .statuses()
+                    .iter()
+                    .any(|(sha, state, _)| sha == tip && state == "failure");
+                assert_eq!(told, attempt == 2, "{name}: {}", sink.joined());
+            }
         }
     }
 }

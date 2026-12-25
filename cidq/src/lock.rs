@@ -71,6 +71,15 @@ pub trait Run {
     fn now(&mut self) -> i64 {
         env_now(&|name| std::env::var(name).ok())
     }
+    /// Whether an entry left the queue since this run began. While none did, a spent budget does not end the run: the
+    /// next one would begin with the same entry, and what waits behind it would never be tried.
+    fn moved(&mut self) -> bool {
+        true
+    }
+    /// Whether the run left a batch unmade for want of time: it ends now and hands over what waits.
+    fn out_of_time(&mut self) -> bool {
+        false
+    }
     /// How long the workflow lets a queue run work, in seconds. `None`: that cannot be read, so nothing says that a
     /// holder is alive. The default knows no limit.
     fn time_limit(&mut self) -> Option<i64> {
@@ -662,7 +671,9 @@ fn picture<R: Run>(run: &mut R, refs: &[String]) -> String {
 /// elapsed time hands over); (4)
 /// [`Run::process`]: success clears the failed pictures, failure adds this round's. The shell reads the clock
 /// twice when the budget is over (once for the test, once for the message); here it is read once, so the number
-/// said is the number compared. `start` is read before the first acquire.
+/// said is the number compared. `start` is read before the first acquire. A run which moved nothing
+/// ([`Run::moved`]) may go on past its budget: how far is its own matter, and [`Run::out_of_time`] ends it before
+/// anything else is looked at.
 pub fn queue_drain<R: Run>(run: &mut R, git: &Gitq, run_id: &str, hold_max: Option<i64>) -> i32 {
     let start = run.now();
     match acquire_with(run, git, run_id, &try_lock_refs, &|| {}) {
@@ -698,6 +709,14 @@ pub fn queue_drain<R: Run>(run: &mut R, git: &Gitq, run_id: &str, hold_max: Opti
             release(run, git, run_id);
             return stranded(run);
         }
+        if run.out_of_time() {
+            let released = release(run, git, run_id);
+            run.say(&format!(
+                "no time for another batch in this run: {} waiting ref(s) are left to the next",
+                refs.len()
+            ));
+            return ended(run.handover(&refs) && released);
+        }
         if failed.contains(&sig) {
             match release_and_look(run, git, run_id, &|run, refs| picture(run, refs) == sig) {
                 Look::Again => continue,
@@ -715,7 +734,7 @@ pub fn queue_drain<R: Run>(run: &mut R, git: &Gitq, run_id: &str, hold_max: Opti
         }
         if let Some(budget) = hold_max.filter(|b| *b > 0 && rounds > 1) {
             let held = run.now() - start;
-            if held >= budget {
+            if held >= budget && run.moved() {
                 let released = release(run, git, run_id);
                 run.say(&format!(
                     "this run has held the queue for {held} s (budget {budget} s): handing {} waiting ref(s) to a fresh run",

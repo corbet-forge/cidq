@@ -112,6 +112,8 @@ pub struct CiConfig {
     pub workflows: Vec<String>,
     pub ci_wait: Duration,
     pub poll: Duration,
+    /// No wait goes on past this time, in seconds since the epoch.
+    pub deadline: Option<i64>,
     /// The credential a hand-built [`rerun_job`] step carries; `None` sends no header.
     pub token: Option<cidf::Token>,
     /// Reads a fresh snapshot of the batch being waited on from the forge
@@ -143,6 +145,7 @@ impl CiConfig {
             token: None,
             snapshot: None,
             wait_all: false,
+            deadline: None,
             ci_wait: Duration::from_secs(3600),
             poll: Duration::from_secs(15),
         }
@@ -1263,7 +1266,8 @@ pub fn wait_ci(
     // Both for `wait_all` only: a red was seen, and on how many polls in a row every run had ended.
     let mut red = false;
     let mut ended = 0u32;
-    while start.elapsed_via(clock) < cfg.ci_wait {
+    let in_time = || cfg.deadline.is_none_or(|end| clock.epoch_secs() < end);
+    while start.elapsed_via(clock) < cfg.ci_wait && in_time() {
         let runs = runs_on(api, repo, sha).unwrap_or_default();
         let scoped: Vec<Run> = runs_of(&runs, batch_ref, &cfg.workflows)
             .into_iter()

@@ -235,6 +235,7 @@ impl Config {
             token: Some(Token::new(self.token.clone())),
             snapshot: None,
             wait_all: false,
+            deadline: None,
         }
     }
 }
@@ -307,6 +308,15 @@ pub struct RunState {
     pub in_a_row: u32,
     /// The runners are taken for dead: this drain makes no more batches.
     pub runners_dead: bool,
+    /// The tips which waited at any read of this run, and whether one of them has left the queue since.
+    pub seen: std::collections::HashSet<String>,
+    pub moved: bool,
+    /// The one batch beyond the hold budget was made.
+    pub over_budget: bool,
+    /// A batch was not made for want of time: the run ends.
+    pub out_of_time: bool,
+    /// When the last wait for checks has to be over, once it is read.
+    pub deadline: Option<i64>,
     /// How often this round rebuilt a batch because main had moved.
     pub rebuilds: u32,
     /// This round left entries queued for a transport or machine fault, or anything else than a red main.
@@ -1145,21 +1155,24 @@ impl<'a> QueueRun<'a> {
     /// The tips a final status goes on: `refs`, and every other entry which waits, also where the batch was too small
     /// to hold it: nobody comes back to any of them by itself.
     fn all_waiting(&mut self, refs: &[String]) -> Vec<String> {
-        let mut tips: Vec<String> = refs
-            .iter()
-            .filter_map(|e| self.batch.queue_sha(e))
-            .collect();
         let (_, waiting) = self.git.capture(&[
             "for-each-ref",
-            "--format=%(objectname)",
+            "--format=%(refname:strip=4)",
             "refs/remotes/origin/queue/",
         ]);
-        for tip in waiting.lines() {
-            if !tips.iter().any(|t| t == tip) {
-                tips.push(tip.to_owned());
-            }
-        }
-        tips
+        let mut entries = refs.to_vec();
+        entries.extend(
+            waiting
+                .lines()
+                .map(str::to_owned)
+                .filter(|e| !refs.contains(e)),
+        );
+        // What main holds and only its ref could not be deleted has its status already.
+        entries.retain(|e| !self.batch.main_holds_ref(e));
+        entries
+            .iter()
+            .filter_map(|e| self.batch.queue_sha(e))
+            .collect()
     }
 
     /// `queue_gave_up REF...`. `false`: a follow-up run was due and did not start.
@@ -1343,16 +1356,58 @@ impl<'a> QueueRun<'a> {
         out
     }
 
-    /// One batch, when the run may still make one: the first always, any other only within the hold budget and
-    /// while there are runners. What is not tried stays queued.
+    /// Why this run makes no batch of these refs any more; `None` when it does.
+    ///
+    /// The first batch is always made. Any other has to end before the time limit of the queue's workflow: past it the
+    /// forge kills the run, and the lock stays behind. A spent hold budget ends the batches too, but for one more
+    /// where no entry has left the queue yet: the next run would begin with the same entry, and what waits behind it
+    /// would never be tried. A batch which is made again is still that batch.
+    fn no_more(&mut self, refs: &[String]) -> Option<&'static str> {
+        if self.state.runners_dead {
+            return Some("no runner starts a job");
+        }
+        if self.state.seq == 0 {
+            return None;
+        }
+        let now = self.clock.epoch_secs();
+        if now + self.cfg.ci_wait as i64 > self.deadline() {
+            self.state.out_of_time = true;
+            return Some("its checks may not end before the time limit of the queue's workflow");
+        }
+        let held = now - self.began;
+        let spent = self.cfg.hold_max.is_some_and(|b| b > 0 && held >= b);
+        if spent && self.state.kept != refs {
+            self.note_waiting();
+            if self.state.moved || self.state.over_budget {
+                self.state.out_of_time = true;
+                return Some("its hold budget is spent");
+            }
+            self.state.over_budget = true;
+        }
+        None
+    }
+
+    /// When the last wait for checks has to be over, in seconds since the epoch: the time limit of the queue's workflow
+    /// less a quarter, five minutes at most, for what comes before and after. Which of its jobs runs the queue is not
+    /// known, so the least limit counts.
+    fn deadline(&mut self) -> i64 {
+        if let Some(known) = self.state.deadline {
+            return known;
+        }
+        let text = crate::workflow::read(&self.git, "origin/main", QUEUE_WORKFLOW);
+        let limits = workflow_minutes(&text.unwrap_or_default());
+        let limit = limits.into_iter().min().unwrap_or(DEFAULT_MINUTES) * 60;
+        let deadline = self.began + limit - (limit / 4).min(300);
+        self.state.deadline = Some(deadline);
+        deadline
+    }
+
+    /// One batch, when the run may still make one ([`Self::no_more`]). What is not tried stays queued.
     fn process_batch(&mut self, refs: &[String]) -> RoundOutcome {
-        let held = self.clock.epoch_secs() - self.began;
-        let spent = self.state.seq > 0
-            && self
-                .cfg
-                .hold_max
-                .is_some_and(|budget| budget > 0 && held >= budget);
-        if refs.is_empty() || !(spent || self.state.runners_dead) {
+        if refs.is_empty() {
+            return RoundOutcome::default();
+        }
+        let Some(why) = self.no_more(refs) else {
             let mut later = Vec::new();
             let mut out = self.process_inner(refs, &mut later);
             // What conflicts with an entry of that batch: whether that one landed is known now.
@@ -1364,15 +1419,10 @@ impl<'a> QueueRun<'a> {
                 out.fold(self.process(&later));
             }
             return out;
-        }
+        };
         println!(
-            "queue: {} not tried any more in this run: {}",
-            refs.join(" "),
-            if spent {
-                "its hold budget is spent"
-            } else {
-                "no runner starts a job"
-            }
+            "queue: {} not tried any more in this run: {why}",
+            refs.join(" ")
         );
         self.state.fault = true;
         RoundOutcome {
@@ -1507,8 +1557,7 @@ impl<'a> QueueRun<'a> {
         // refusal rides along separately — the round ends as failed for that entry
         // alone, not for the others. With nothing kept it is failure, not an empty
         // batch read as success.
-        out.refusals
-            .extend(self.batch.build_refused().iter().cloned());
+        self.fold_refused(&mut out);
         if !out.refusals.is_empty() {
             self.state.fault = true;
         }
@@ -1532,10 +1581,12 @@ impl<'a> QueueRun<'a> {
         };
         if sha == base {
             self.batch.landed_cleanup_at(&kept, &built);
+            self.fold_refused(&mut out);
             out.kept.extend(kept.iter().cloned());
             return out;
         }
         if self.batch.drop_if_main_holds_at(&sha, &kept, &built) {
+            self.fold_refused(&mut out);
             out.kept.extend(kept.iter().cloned());
             return out;
         }
@@ -1622,6 +1673,7 @@ impl<'a> QueueRun<'a> {
             }
             let mut ci_cfg = self.cfg.ci_config();
             ci_cfg.wait_all = kept.len() == 1;
+            ci_cfg.deadline = Some(self.deadline());
             ci_cfg.snapshot = Some({
                 // A fresh reading through the one reader: the closure
                 // owns its clone, so it can be called whenever the wait
@@ -1748,6 +1800,7 @@ impl<'a> QueueRun<'a> {
                 // without a fresh read the queue refs stay: the next run finds them in main
                 if self.refresh() {
                     self.batch.landed_cleanup_at(&kept, &built);
+                    self.fold_refused(&mut out);
                 }
                 out.kept.extend(kept.iter().cloned());
                 return out;
@@ -1795,6 +1848,7 @@ impl<'a> QueueRun<'a> {
             return out;
         }
         if self.batch.drop_if_main_holds_at(&sha, &kept, &built) {
+            self.fold_refused(&mut out);
             out.kept.extend(kept.iter().cloned());
             return out;
         }
@@ -1926,6 +1980,31 @@ impl<'a> QueueRun<'a> {
         out.fold(self.process(&first));
         out.fold(self.process(&second));
         out
+    }
+
+    /// Take over what the forge refused of the batch: the round fails.
+    fn fold_refused(&mut self, out: &mut RoundOutcome) {
+        for entry in self.batch.build_refused() {
+            if !out.refusals.contains(entry) {
+                out.refusals.push(entry.clone());
+            }
+            self.state.fault = true;
+        }
+    }
+
+    /// Note which tips wait, and whether one that waited is gone.
+    fn note_waiting(&mut self) {
+        let (code, out) = self.git.capture(&[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/remotes/origin/queue/",
+        ]);
+        if code != 0 {
+            return;
+        }
+        let now: std::collections::HashSet<String> = out.lines().map(str::to_owned).collect();
+        self.state.moved |= !self.state.seen.is_subset(&now);
+        self.state.seen.extend(now);
     }
 
     /// The checks of these entries judged nothing, for a reason outside them (`why`). Several are halved, so that
@@ -2322,6 +2401,7 @@ impl LockRun for QueueRun<'_> {
     fn waiting(&mut self) -> Vec<String> {
         self.read_fresh(|run| {
             run.forget_lost_after_a_new_main();
+            run.note_waiting();
             let mut behind = run.state.lost.clone();
             behind.extend(run.state.unstarted.keys().cloned());
             behind.extend(run.state.on_red_main.iter().cloned());
@@ -2338,9 +2418,18 @@ impl LockRun for QueueRun<'_> {
         self.run_holder(run_id)
     }
 
+    fn moved(&mut self) -> bool {
+        self.state.moved
+    }
+
+    fn out_of_time(&mut self) -> bool {
+        self.state.out_of_time
+    }
+
     fn time_limit(&mut self) -> Option<i64> {
         crate::workflow::read(&self.git, "origin/main", QUEUE_WORKFLOW)
-            .map(|text| workflow_minutes(&text) * 60)
+            .and_then(|text| workflow_minutes(&text).into_iter().max())
+            .map(|minutes| minutes * 60)
     }
 
     fn pause(&mut self) {
@@ -2403,7 +2492,12 @@ impl LockRun for QueueRun<'_> {
     }
 
     fn handover(&mut self, refs: &[String]) -> bool {
-        self.queue_handover(refs)
+        // A fresh run at attempt 1 would do what this one did, and so on without an end.
+        if self.state.moved {
+            self.queue_handover(refs)
+        } else {
+            self.queue_gave_up(refs)
+        }
     }
 
     fn active(&mut self, run_id: &str) -> bool {
@@ -2446,9 +2540,9 @@ impl LockRun for QueueRun<'_> {
 /// server and `timeout` of the runner are both three hours.
 const DEFAULT_MINUTES: i64 = 180;
 
-/// How many minutes a workflow lets its jobs work: the greatest `timeout-minutes` of a job. That of a step, which stands
-/// deeper than the `steps:` of its job, is not one.
-fn workflow_minutes(text: &str) -> i64 {
+/// How many minutes a workflow lets each of its jobs work which says so (`timeout-minutes`), and the default when one
+/// does not. That of a step, which stands deeper than the `steps:` of its job, is not one.
+fn workflow_minutes(text: &str) -> Vec<i64> {
     let of = |key: &str| -> Vec<(usize, String)> {
         text.lines()
             .filter_map(|l| {
@@ -2467,7 +2561,7 @@ fn workflow_minutes(text: &str) -> i64 {
     if limits.len() < jobs.len() || limits.is_empty() {
         limits.push(DEFAULT_MINUTES);
     }
-    limits.into_iter().max().unwrap_or(DEFAULT_MINUTES)
+    limits
 }
 
 /// `$QUEUE_LAND_CMD <sha>` through `sh -c '<cmd> "$1"' -- <sha>`, exit code as the shell reports it. The lander finds
@@ -2677,17 +2771,17 @@ mod tests {
         };
         assert_eq!(
             workflow_minutes(&job("    timeout-minutes: 90 # enough\n")),
-            90
+            [90]
         );
-        assert_eq!(workflow_minutes(&job("")), DEFAULT_MINUTES);
+        assert_eq!(workflow_minutes(&job("")), [DEFAULT_MINUTES]);
         assert_eq!(
             workflow_minutes(&job("    timeout-minutes: ${{ vars.X }}\n")),
-            DEFAULT_MINUTES
+            [DEFAULT_MINUTES]
         );
-        assert_eq!(workflow_minutes(""), DEFAULT_MINUTES);
+        assert_eq!(workflow_minutes(""), [DEFAULT_MINUTES]);
         // Two jobs, one of them without a limit of its own.
         let two = format!("{}  b:\n    steps: []\n", job("    timeout-minutes: 20\n"));
-        assert_eq!(workflow_minutes(&two), DEFAULT_MINUTES);
+        assert_eq!(workflow_minutes(&two), [20, DEFAULT_MINUTES]);
     }
 
     #[test]

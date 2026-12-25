@@ -605,8 +605,8 @@ impl<'a> Batch<'a> {
         true
     }
 
-    /// The entries whose rejection the forge refused, so the run reports failure and
-    /// keeps them queued instead of reading an empty batch as success.
+    /// The entries whose rejection the forge refused, or whose ref it did not delete, since the last build began,
+    /// so the run reports failure instead of reading an empty batch as success.
     pub fn build_refused(&self) -> &[String] {
         &self.refused
     }
@@ -627,7 +627,7 @@ impl<'a> Batch<'a> {
         }
     }
 
-    /// Record a rejection the forge refused during a build.
+    /// Record a rejection or a delete the forge refused.
     fn refuse(&mut self, entry: &str) {
         if !self.refused.iter().any(|e| e == entry) {
             self.refused.push(entry.to_owned());
@@ -762,11 +762,22 @@ impl<'a> Batch<'a> {
 
     // -- helpers --
 
-    /// Delete `queue/<entry>`, only while it still is `sha`: what was pushed since stays in the line.
+    /// Delete `queue/<entry>`, only while it still is `sha`: what was pushed since stays in the line. A ref which
+    /// stands at `sha` after it is a refusal.
     fn delete_entry(&mut self, entry: &str, sha: &str) {
         let lease = format!("--force-with-lease=refs/heads/queue/{entry}:{sha}");
-        let dst = format!(":refs/heads/queue/{entry}");
-        let _ = self.git.run(&["push", "-q", &lease, "origin", &dst]);
+        let name = format!("refs/heads/queue/{entry}");
+        let dst = format!(":{name}");
+        if self.git.run(&["push", "-q", &lease, "origin", &dst]) == 0 {
+            return;
+        }
+        let (code, out) = self.git.capture(&["ls-remote", "origin", &name]);
+        if code != 0 || out.starts_with(sha) {
+            (self.stderr_sink)(&format!(
+                "queue: queue/{entry} is done with, but the forge did not delete it"
+            ));
+            self.refuse(entry);
+        }
     }
 
     fn say_notice(&self, notice: &cidn::Notice) {
