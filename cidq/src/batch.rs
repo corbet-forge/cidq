@@ -540,11 +540,14 @@ impl<'a> Batch<'a> {
     /// main's tree; `false` otherwise, dropped nothing. A ref whose tip moved since the batch was
     /// built keeps its new tip: only the tip the batch held is dropped, by lease on that tip.
     pub fn drop_if_main_holds(&mut self, sha: &str, refs: &[String]) -> bool {
-        self.drop_if_main_holds_at(sha, refs, &[])
+        // No recorded tips: read each now, as the only tip there is to lease on.
+        let built: Vec<Option<String>> = refs.iter().map(|e| self.queue_sha(e)).collect();
+        self.drop_if_main_holds_at(sha, refs, &built)
     }
 
-    /// [`Batch::drop_if_main_holds`] with the tips the batch was built from, one per ref (`None`
-    /// where the tip could not be read): a moved tip drops nothing and says nothing.
+    /// [`Batch::drop_if_main_holds`] with the tips the batch was built from, one per ref: an
+    /// entry without a recorded tip (`None`, or none listed) is skipped, its ref stays; a
+    /// moved tip drops nothing and says nothing.
     pub fn drop_if_main_holds_at(
         &mut self,
         sha: &str,
@@ -558,8 +561,10 @@ impl<'a> Batch<'a> {
             return false;
         }
         for (i, entry) in refs.iter().enumerate() {
-            let want = built.get(i).and_then(Option::as_deref);
-            self.nothing_to_land_at(entry, want);
+            let Some(want) = built.get(i).and_then(Option::as_deref) else {
+                continue;
+            };
+            self.nothing_to_land_at(entry, Some(want));
         }
         true
     }
@@ -633,12 +638,15 @@ impl<'a> Batch<'a> {
 
     /// `landed_cleanup REF...`: after a landing, delete the queue refs whose tip is on main.
     pub fn landed_cleanup(&mut self, refs: &[String]) {
-        self.landed_cleanup_at(refs, &[]);
+        // No recorded tips: read each now, as the only tip there is to lease on.
+        let built: Vec<Option<String>> = refs.iter().map(|e| self.queue_sha(e)).collect();
+        self.landed_cleanup_at(refs, &built)
     }
 
     /// [`Batch::landed_cleanup`] with the tips the batch was built from, one per ref: a ref
     /// pushed again since then keeps its new tip — never marked landed, never deleted — even
-    /// when the old batch's content reached main. The delete is leased on the built tip.
+    /// when the old batch's content reached main. An entry without a recorded tip is skipped.
+    /// The delete is leased on the built tip.
     pub fn landed_cleanup_at(&mut self, refs: &[String], built: &[Option<String>]) {
         let _ = self.fetch();
         for (i, entry) in refs.iter().enumerate() {
@@ -651,10 +659,11 @@ impl<'a> Batch<'a> {
             if sha.is_empty() {
                 continue;
             }
-            if let Some(want) = built.get(i).and_then(Option::as_deref) {
-                if want != sha {
-                    continue;
-                }
+            let Some(want) = built.get(i).and_then(Option::as_deref) else {
+                continue;
+            };
+            if want != sha {
+                continue;
             }
             if self
                 .git

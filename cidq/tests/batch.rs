@@ -1142,6 +1142,49 @@ fn landed_cleanup_deletes_only_refs_on_main() {
     assert_eq!(st[0].2, "landed on main");
 }
 
+/// An entry whose built tip cannot be read is skipped by cleanup: what cannot be read
+/// restricts nothing, and deleting could take the replacement pushed since the batch.
+#[test]
+fn cleanup_skips_an_entry_without_a_recorded_tip() {
+    let f = signed_fixture();
+    let sig1 = f.origin_ref("refs/heads/queue/sig1").unwrap();
+    git_in(
+        &f.work,
+        &["push", "-q", "origin", &format!("{sig1}:refs/heads/main")],
+    );
+    f.fetch();
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    // sig1 without a recorded tip: kept, not marked landed, not deleted.
+    b.landed_cleanup_at(&["sig1".to_owned()], &[None]);
+    assert!(f.origin_ref("refs/heads/queue/sig1").is_some());
+    assert!(sink.statuses().is_empty(), "{:?}", sink.statuses());
+    // Its recorded tip: cleaned up as before.
+    b.landed_cleanup_at(&["sig1".to_owned()], &[Some(sig1.clone())]);
+    assert!(f.origin_ref("refs/heads/queue/sig1").is_none());
+
+    // The same for drop_if_main_holds: without a recorded tip nothing is dropped.
+    let f2 = signed_fixture();
+    git_in(&f2.work, &["checkout", "-q", "-b", "dup", "main"]);
+    git_in(&f2.work, &["commit", "-q", "--allow-empty", "-m", "dup"]);
+    let dup_tip = git_in(&f2.work, &["rev-parse", "HEAD"]);
+    git_in(
+        &f2.work,
+        &["push", "-q", "origin", "HEAD:refs/heads/queue/dup"],
+    );
+    git_in(
+        &f2.work,
+        &["update-ref", "refs/remotes/origin/queue/dup", &dup_tip],
+    );
+    git_in(&f2.work, &["checkout", "-q", "main"]);
+    let sink2 = TestSink::default();
+    let mut b2 = f2.batch(&sink2, signed_cfg());
+    assert!(b2.drop_if_main_holds_at(&dup_tip, &["dup".to_owned()], &[None]));
+    assert!(f2.origin_ref("refs/heads/queue/dup").is_some());
+    assert!(b2.drop_if_main_holds_at(&dup_tip, &["dup".to_owned()], &[Some(dup_tip.clone())]));
+    assert!(f2.origin_ref("refs/heads/queue/dup").is_none());
+}
+
 #[test]
 fn regen_that_touches_a_signed_path_is_never_committed() {
     let (f, gen2) = regen_fixture();
