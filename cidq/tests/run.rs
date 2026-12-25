@@ -5613,3 +5613,31 @@ fn a_run_ends_before_the_time_limit_of_its_workflow() {
         }
     }
 }
+
+/// A generator which fails half way leaves its new file: the next entry, which adds that file, has no conflict.
+#[test]
+fn a_file_left_by_a_failed_generator_rejects_nobody() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    f.add_queue("b", "b.txt", 2);
+    f.add_queue("c", "gen.txt", 3);
+    let generator = f.root.join("gen.sh");
+    exec_file(
+        &generator,
+        "#!/bin/sh\n[ \"$1\" = --list ] && { echo gen.txt; exit 0; }\necho half > gen.txt\nexit 1\n",
+    );
+    // What was there before the generator ran stays.
+    write(&f.work.join("tool"), "a tool\n");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &f.lander("ok"));
+    cfg.max_batch = 2;
+    cfg.generated_cmd = generator.display().to_string();
+    let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
+    answer_by_entries(&sink, &forge, |_| "green");
+    assert_eq!(drain(&mut q, &f, None), 0);
+    assert_eq!(batches(&sink), ["a b", "c"]);
+    assert!(landed(&f, "c"), "{}", sink.joined());
+    assert_ne!(git_in(&f.origin, &["show", "main:gen.txt"]), "half");
+    assert!(f.work.join("tool").exists());
+}

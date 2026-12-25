@@ -171,6 +171,8 @@ and not again once the batch commit's run is there. A red batch is run again by 
 the reasons whose tip is no longer that of a waiting or a rejected entry. A give-up which no run follows leaves on every waiting ref, also on those it did not get to, a commit status which says why. Exit `0` normally — including a give-up, a hand-over and finding another working run on the lock — `2` when nothing says that anybody takes care of the queue, also when the follow-up run of a give-up or a hand-over did not start (the last status of each waiting ref then says that the next push starts one), or when the lock could not be released, and `1` when a required variable is missing, or, after its work, when the forge did
 not take the reason of a rejection (the entry is rejected all the same; the last line names it).
 
+`cidq run` works in the checkout it is started in. That checkout is the workflow's, not its own: a tool an earlier step put there may be untracked, so it removes only the untracked files its own generator run left, and none that lay there when it began. A run which is killed while the generator works can leave such files: a workflow which uses a checkout again gives the queue a clean one (`git clean -ffd`; a checkout step does it by default). The checkout of `cidq qbatch` is its own, and is cleaned before every entry.
+
 The required variables are `QUEUE_FORGE`, `QUEUE_REPO`, `QUEUE_TOKEN` and `QUEUE_LAND_CMD`. The lander is invoked as `sh -c '<cmd> "$1"' -- <sha>`, so an arbitrary command
 string with arguments works. It finds the batch branch in `QUEUE_BATCH_REF`; `cidq land` then judges only that branch's runs (a lander started elsewhere does not get it and judges every batch branch on the commit).
 

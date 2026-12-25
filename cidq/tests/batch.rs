@@ -1508,3 +1508,23 @@ fn a_ref_pushed_again_since_the_fetch_is_not_dropped_as_nothing_to_land() {
     assert!(b.nothing_to_land("plain1"));
     assert_eq!(f.origin_ref("refs/heads/queue/plain1"), Some(new));
 }
+
+/// The checkout cannot be put on main (an unknown file is in the way): no batch is built on whatever stands there, and
+/// nobody is rejected for it.
+#[test]
+fn a_checkout_which_cannot_reach_main_builds_nothing() {
+    let f = signed_fixture();
+    git_in(&f.work, &["checkout", "-q", "-b", "moved", "main"]);
+    write(&f.work.join("new"), "main\n");
+    f.commit_all("moved");
+    git_in(&f.work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    f.fetch();
+    write(&f.work.join("new"), "in the way\n");
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    assert!(b.build(&["plain1".to_owned()]).is_empty());
+    assert_eq!(b.build_refused(), ["plain1"]);
+    assert!(f.origin_ref("refs/heads/queue/plain1").is_some());
+    assert!(f.origin_ref("refs/heads/queue-rejected/plain1").is_none());
+}

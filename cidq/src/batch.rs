@@ -28,6 +28,7 @@
 //!   listing itself is taken from the fetched remote refs).
 
 use crate::gitproc::Git;
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -605,7 +606,8 @@ impl<'a> Batch<'a> {
         true
     }
 
-    /// The entries whose rejection the forge refused, or whose ref it did not delete, since the last build began,
+    /// The entries whose rejection the forge refused, or whose ref it did not delete, since the last build began
+    /// (all of them, where the build could not begin on main),
     /// so the run reports failure instead of reading an empty batch as success.
     pub fn build_refused(&self) -> &[String] {
         &self.refused
@@ -641,9 +643,20 @@ impl<'a> Batch<'a> {
     pub fn build(&mut self, refs: &[String]) -> Vec<String> {
         self.refused.clear();
         self.later.clear();
-        let _ = self
+        // else this batch would stand on the last one
+        if self
             .git
-            .run(&["checkout", "-q", "-B", "batch", "origin/main"]);
+            .run(&["checkout", "-q", "-B", "batch", "origin/main"])
+            != 0
+        {
+            (self.stderr_sink)(&format!(
+                "queue: the checkout cannot be put on main; {} stays queued",
+                refs.join(" ")
+            ));
+            self.refused = refs.to_vec();
+            return Vec::new();
+        }
+        let before = self.untracked();
         let mut ordered: Vec<String> = Vec::with_capacity(refs.len());
         for r in refs {
             if self.touches_signed(r) {
@@ -701,11 +714,16 @@ impl<'a> Batch<'a> {
             } else {
                 let _ = self.git.run_quiet(&["merge", "--abort"]);
                 self.reset_hard();
+                self.remove_new(&before);
                 self.does_not_fit(r, &kept, &cidn::Reason::Conflict);
             }
         }
         if !kept.is_empty() {
             self.regen_after_merge(&mut kept);
+            if before.is_some() {
+                self.reset_hard();
+            }
+            self.remove_new(&before);
         }
         kept
     }
@@ -852,6 +870,34 @@ impl<'a> Batch<'a> {
             Some(out)
         } else {
             None
+        }
+    }
+
+    /// The files of the checkout git does not know, where a generator is configured which may add some.
+    fn untracked(&self) -> Option<HashSet<String>> {
+        if self.cfg.generated_cmd.trim().is_empty() {
+            return None;
+        }
+        let (code, out) = self
+            .git
+            .capture(&["ls-files", "-z", "--others", "--exclude-standard"]);
+        (code == 0).then(|| {
+            out.split('\0')
+                .filter(|f| !f.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+    }
+
+    /// Remove what a generator left behind: the unknown files which were not there `before`. A merge of an entry
+    /// which adds such a file would fail, and the entry would look like one in conflict.
+    fn remove_new(&self, before: &Option<HashSet<String>>) {
+        let (Some(before), Some(now)) = (before, self.untracked()) else {
+            return;
+        };
+        let dir = self.dir.clone().unwrap_or_default();
+        for file in now.difference(before) {
+            let _ = std::fs::remove_file(dir.join(file));
         }
     }
 
