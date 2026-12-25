@@ -1548,3 +1548,63 @@ fn a_failed_delete_nobody_can_look_at_is_a_refusal() {
     b.landed_cleanup_at(&["sig1".to_owned()], &[Some(sig1.clone())]);
     assert_eq!(b.build_refused(), ["sig1"]);
 }
+
+/// Git cannot write (as on a full disk): that is no conflict of an entry, whether it is merged or, for a signed
+/// path, only moved forward.
+#[test]
+fn a_merge_git_could_not_do_is_no_conflict() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = signed_fixture();
+    let set = |mode: u32| {
+        for dir in ["src", "secrets/machines"] {
+            fs::set_permissions(f.work.join(dir), fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    // first each entry is a fast-forward of main, then main moved and none is
+    for (moved, entries) in [
+        (false, vec!["sig1", "plain1", "plain2"]),
+        (true, vec!["plain1", "plain2"]),
+    ] {
+        let entries: Vec<String> = entries.into_iter().map(str::to_owned).collect();
+        git_in(&f.work, &["checkout", "-q", "main"]);
+        if moved {
+            write(&f.work.join("elsewhere"), "main\n");
+            f.commit_all("moved");
+            git_in(&f.work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+            f.fetch();
+        }
+        set(0o555);
+        let kept = b.build(&entries);
+        set(0o755);
+        assert!(kept.is_empty(), "moved {moved}: {kept:?}");
+        assert_eq!(b.build_refused(), entries, "{:?}", sink.statuses());
+        for entry in &entries {
+            let queued = f.origin_ref(&format!("refs/heads/queue/{entry}"));
+            assert!(queued.is_some(), "{entry}: {:?}", sink.statuses());
+        }
+        // and nothing of it is left in the way of the next batch
+        assert_eq!(b.build(&entries), entries, "moved {moved}");
+    }
+}
+
+/// An entry without a commit in common with main never merges: it is rejected, and those behind it are merged.
+#[test]
+fn an_entry_of_another_history_is_rejected_and_stops_nobody() {
+    let f = signed_fixture();
+    git_in(&f.work, &["checkout", "-q", "--orphan", "alien"]);
+    f.commit_all("alien");
+    git_in(
+        &f.work,
+        &["push", "-q", "origin", "HEAD:refs/heads/queue/alien"],
+    );
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    f.fetch();
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    let kept = b.build(&["alien".to_owned(), "plain1".to_owned()]);
+    assert_eq!(kept, ["plain1"], "{:?}", sink.statuses());
+    assert!(f.origin_ref("refs/heads/queue-rejected/alien").is_some());
+    assert!(b.build_refused().is_empty());
+}

@@ -645,7 +645,7 @@ impl<'a> Batch<'a> {
     /// `build REF...`: the batch on branch `batch`, signed refs first. Returns the kept refs in batch
     /// order. Refs which conflict with main are rejected, those which conflict with a ref before them are
     /// handed up through [`Batch::take_later`]; a ref main already holds is dropped. A rejection the
-    /// forge refuses is handed up through [`Batch::build_refused`].
+    /// forge refuses, and an entry git itself could not merge, is handed up through [`Batch::build_refused`].
     pub fn build(&mut self, refs: &[String]) -> Vec<String> {
         self.refused.clear();
         self.later.clear();
@@ -698,30 +698,54 @@ impl<'a> Batch<'a> {
                 continue;
             }
             if self.touches_signed(r) {
-                let ff = self
-                    .git
-                    .succeeds(&["merge-base", "--is-ancestor", "HEAD", &target])
-                    && self.git.run_silent(&["merge", "-q", "--ff-only", &target]) == 0;
-                if ff {
-                    kept.push(r.clone());
-                } else {
-                    let paths = self.cfg.signed_paths.clone();
-                    self.does_not_fit(r, &kept, &cidn::Reason::SignedPaths { paths });
+                let mut code =
+                    self.git
+                        .run_silent(&["merge-base", "--is-ancestor", "HEAD", &target]);
+                if code == 0 {
+                    // Nothing but git itself can stop a fast-forward.
+                    code = match self.git.run_silent(&["merge", "-q", "--ff-only", &target]) {
+                        0 => 0,
+                        failed => failed.max(2),
+                    };
+                }
+                match code {
+                    0 => kept.push(r.clone()),
+                    1 => {
+                        let paths = self.cfg.signed_paths.clone();
+                        self.does_not_fit(r, &kept, &cidn::Reason::SignedPaths { paths });
+                    }
+                    code => {
+                        self.reset_hard();
+                        self.not_merged(r, code);
+                    }
                 }
                 continue;
             }
             let msg = format!("queue: {r}");
-            let merged = self
+            let code = self
                 .git
-                .run_silent(&["merge", "-q", "--no-edit", "-m", &msg, &target])
-                == 0;
-            if merged || self.resolve_generated(r) {
+                .run_silent(&["merge", "-q", "--no-edit", "-m", &msg, &target]);
+            if code == 0 || code == 1 && self.resolve_generated(r) {
                 kept.push(r.clone());
-            } else {
-                let _ = self.git.run_quiet(&["merge", "--abort"]);
-                self.reset_hard();
-                self.remove_new(&before);
+                continue;
+            }
+            let _ = self.git.run_quiet(&["merge", "--abort"]);
+            self.reset_hard();
+            self.remove_new(&before);
+            // Git says 1 for a conflict, and for a fast-forward it could not write. What has no commit in common with
+            // main never merges either.
+            let conflict = match code {
+                1 => {
+                    self.git
+                        .run_silent(&["merge-base", "--is-ancestor", "HEAD", &target])
+                        == 1
+                }
+                _ => self.git.run_silent(&["merge-base", "HEAD", &target]) == 1,
+            };
+            if conflict {
                 self.does_not_fit(r, &kept, &cidn::Reason::Conflict);
+            } else {
+                self.not_merged(r, code);
             }
         }
         if !kept.is_empty() {
@@ -732,6 +756,14 @@ impl<'a> Batch<'a> {
             self.remove_new(&before);
         }
         kept
+    }
+
+    /// Git could not do the merge (a full disk, a file it may not write), which says nothing about the entry.
+    fn not_merged(&mut self, entry: &str, code: i32) {
+        (self.stderr_sink)(&format!(
+            "queue: git could not merge queue/{entry} (exit code {code}), which is no conflict; it stays queued"
+        ));
+        self.refuse(entry);
     }
 
     /// `landed_cleanup REF...`: after a landing, delete the queue refs whose tip is on main.
