@@ -44,6 +44,7 @@ const QUEUE_WORKFLOW: &str = "queue.yml";
 pub struct ProvenDead {
     batch_ref: String,
     commit: String,
+    record_commit: String,
 }
 
 impl ProvenDead {
@@ -62,13 +63,13 @@ impl ProvenDead {
         if recorded.is_empty() {
             return Err("the record names no commit");
         }
-        let Some(head) = snap.head.as_deref() else {
+        let Some(head) = snap.head() else {
             return Err("the batch head is not listed");
         };
         if head != recorded {
             return Err("the batch head moved off the recorded commit");
         }
-        let Some(runs) = snap.runs.as_ref() else {
+        let Some(runs) = snap.runs() else {
             return Err("the runs of the batch cannot be read");
         };
         if runs
@@ -81,6 +82,7 @@ impl ProvenDead {
         Ok(Self {
             batch_ref: snap.batch_ref.clone(),
             commit: recorded.to_owned(),
+            record_commit: snap.record_commit().unwrap_or_default().to_owned(),
         })
     }
 }
@@ -580,30 +582,80 @@ impl<'a> QueueRun<'a> {
     /// Read the one snapshot of `batch_ref` on the forge: its own record,
     /// its head's present commit (from `heads`), every run on the recorded
     /// commit, and the jobs of every still-going run on the batch ref.
-    fn batch_snapshot(
-        &self,
-        batch_ref: &str,
-        heads: &BTreeMap<String, String>,
-        recorded: Option<String>,
-    ) -> ci::BatchSnapshot {
+    fn batch_snapshot(&self, batch_ref: &str) -> ci::BatchSnapshot {
+        let record_name = format!("{BATCHES_REFS}/{batch_ref}");
+        let record_commit = self.ls_remote_one(&record_name);
+        let recorded = record_commit
+            .as_deref()
+            .and_then(|c| recorded_of(&self.git, c));
+        let head = self
+            .heads()
+            .and_then(|h| h.get(batch_ref).cloned())
+            .or_else(|| self.ls_remote_one(&format!("refs/heads/{batch_ref}")));
         let runs = recorded
             .as_deref()
             .and_then(|sha| ci::runs_on(&*self.api, &self.repo, sha));
-        let mut jobs: std::collections::BTreeMap<u64, Option<Vec<cidf::Job>>> = Default::default();
-        if let Some(runs) = &runs {
-            for r in runs
-                .iter()
-                .filter(|r| r.git_ref == batch_ref && !ci::is_finished(&r.status))
-            {
-                jobs.insert(r.id, self.api.run_jobs(&self.repo, r.id).ok().flatten());
-            }
+        ci::BatchSnapshot::read(batch_ref.to_owned(), recorded, record_commit, head, runs)
+    }
+
+    /// The one tip `ls-remote origin <refname>` now names (`None`:
+    /// unreadable or absent — never proof of ownership).
+    fn ls_remote_one(&self, refname: &str) -> Option<String> {
+        let (code, out) = self.gitq_capture(&["ls-remote", "origin", refname]);
+        if code != 0 {
+            return None;
         }
-        ci::BatchSnapshot {
-            batch_ref: batch_ref.to_owned(),
-            recorded,
-            head: heads.get(batch_ref).cloned(),
-            runs,
-            jobs,
+        out.lines().find_map(|l| {
+            let mut f = l.split_whitespace();
+            match (f.next(), f.next()) {
+                (Some(sha), Some(r)) if r == refname && !sha.is_empty() => Some(sha.to_owned()),
+                _ => None,
+            }
+        })
+    }
+
+    /// The record commit for a batch: a commit-tree on the merged batch
+    /// commit's tree whose message is the merged commit and, on a second
+    /// line, `entries: <entry> <tip> ...` for the entries it was built
+    /// from, each with the tip it was built from (`-` where none was
+    /// read). `None` when it cannot be made.
+    fn record_commit(
+        &self,
+        batch_ref: &str,
+        sha: &str,
+        kept: &[String],
+        built: &[Option<String>],
+    ) -> Option<String> {
+        let (code, tree_out) = self.git.capture(&["rev-parse", &format!("{sha}^{{tree}}")]);
+        if code != 0 {
+            return None;
+        }
+        let tree = tree_out.trim();
+        let mut entries = String::new();
+        for (i, entry) in kept.iter().enumerate() {
+            let tip = built.get(i).and_then(Option::as_deref).unwrap_or("-");
+            entries.push_str(&format!(" {entry} {tip}"));
+        }
+        let _ = batch_ref;
+        let message = format!("{sha}\nentries:{entries}");
+        let (code, out) = self.git.capture(&[
+            "-c",
+            "user.name=queue-record",
+            "-c",
+            "user.email=queue-record@invalid",
+            "commit-tree",
+            tree,
+            "-m",
+            &message,
+        ]);
+        if code != 0 {
+            return None;
+        }
+        let commit = out.trim().to_owned();
+        if commit.is_empty() {
+            None
+        } else {
+            Some(commit)
         }
     }
 
@@ -614,10 +666,7 @@ impl<'a> QueueRun<'a> {
     fn say_batch_stays(&self, snap: &ci::BatchSnapshot, why: &str) {
         let batch_ref = &snap.batch_ref;
         println!("queue: the batch ref {batch_ref} stays: {why}");
-        if snap.recorded().is_some()
-            && snap.head.is_some()
-            && snap.head.as_deref() == snap.recorded()
-        {
+        if snap.recorded().is_some() && snap.head().is_some() && snap.head() == snap.recorded() {
             if let Some(commit) = snap.recorded() {
                 let commit = commit.to_owned();
                 println!(
@@ -633,9 +682,8 @@ impl<'a> QueueRun<'a> {
     /// everything finished it deletes; after a time-out or a refused
     /// cancellation a run is still going and the ref stays for the next
     /// pass.
-    fn delete_own_batch(&self, batch_ref: &str, sha: &str) {
-        let heads = BTreeMap::from([(batch_ref.to_owned(), sha.to_owned())]);
-        let snap = self.batch_snapshot(batch_ref, &heads, Some(sha.to_owned()));
+    fn delete_own_batch(&self, batch_ref: &str) {
+        let snap = self.batch_snapshot(batch_ref);
         match ProvenDead::from_snapshot(&snap) {
             Ok(dead) => {
                 self.delete_batch_ref(&dead);
@@ -654,23 +702,37 @@ impl<'a> QueueRun<'a> {
     /// only constructor — and deletes leased on exactly those commits, the
     /// record only after the head is gone. Returns whether the head went.
     fn delete_batch_ref(&self, dead: &ProvenDead) -> bool {
-        let head = format!(":refs/heads/{}", dead.batch_ref);
-        let lease = format!(
-            "--force-with-lease=refs/heads/{}:{}",
-            dead.batch_ref, dead.commit
-        );
-        if self.gitq_quiet(&["push", "-q", &lease, "origin", &head]) != 0 {
-            return false;
+        if !dead.commit.is_empty() {
+            let head = format!(":refs/heads/{}", dead.batch_ref);
+            let lease = format!(
+                "--force-with-lease=refs/heads/{}:{}",
+                dead.batch_ref, dead.commit
+            );
+            if self.gitq_quiet(&["push", "-q", &lease, "origin", &head]) != 0 {
+                return false;
+            }
         }
         let record = format!(":{BATCHES_REFS}/{}", dead.batch_ref);
-        let _ = self.gitq_quiet(&["push", "-q", "origin", &record]);
+        let record_lease = format!(
+            "--force-with-lease={BATCHES_REFS}/{}:{}",
+            dead.batch_ref, dead.record_commit
+        );
+        if self.gitq_quiet(&["push", "-q", &record_lease, "origin", &record]) != 0 {
+            println!(
+                "queue: the head of {0} is gone but its record stays: the leased delete of {BATCHES_REFS}/{0} failed, the next pass removes it",
+                dead.batch_ref
+            );
+            return false;
+        }
         true
     }
 
     /// `prune_stale_batches`: delete `refs/heads/queue-batch/*` whose commit is older than
     /// `QUEUE_BATCH_MAX_AGE` and which [`ProvenDead`] proves dead (a record
     /// that still names its head, and every run on the ref finished);
-    /// a batch with a going run is never touched, however old.
+    /// a batch with a going run is never touched, however old. A record
+    /// whose head is gone is removed here too, leased on the commit it
+    /// stands at.
     pub fn prune_stale_batches(&self) {
         let now = crate::lock::env_now(&|n| std::env::var(n).ok());
         let cutoff = now - self.cfg.batch_max_age;
@@ -695,8 +757,7 @@ impl<'a> QueueRun<'a> {
             // `%(refname:short)` of a remote-tracking ref is `origin/queue-batch/...`; the batch ref drops it.
             let batch_ref = short.strip_prefix("origin/").unwrap_or(short).to_owned();
             let _ = sha;
-            let heads = BTreeMap::from([(batch_ref.clone(), sha.to_owned())]);
-            let snap = self.batch_snapshot(&batch_ref, &heads, self.recorded_batch(&batch_ref));
+            let snap = self.batch_snapshot(&batch_ref);
             let dead = match ProvenDead::from_snapshot(&snap) {
                 Ok(d) => d,
                 Err(why) => {
@@ -711,6 +772,42 @@ impl<'a> QueueRun<'a> {
                 });
             } else {
                 self.say_notice(&cidn::Notice::PruneFailed { batch_ref });
+            }
+        }
+        self.prune_orphan_records();
+    }
+
+    /// A record whose head is gone (the head was deleted, the leased
+    /// record delete failed, or the batch was never started past its
+    /// record) is removed here, leased on the commit it stands at: a
+    /// record that moved since the listing is not taken.
+    fn prune_orphan_records(&self) {
+        let (code, out) = self.gitq_capture(&["ls-remote", "origin", &format!("{BATCHES_REFS}/*")]);
+        if code != 0 {
+            println!("queue: the batch records cannot be listed, so none of them is pruned");
+            return;
+        }
+        let heads = self.heads();
+        for line in out.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(commit), Some(name)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let Some(batch_ref) = name.strip_prefix(&format!("{BATCHES_REFS}/")) else {
+                continue;
+            };
+            if heads.as_ref().is_some_and(|h| h.contains_key(batch_ref)) {
+                continue;
+            }
+            let dead = ProvenDead {
+                batch_ref: batch_ref.to_owned(),
+                commit: String::new(),
+                record_commit: commit.to_owned(),
+            };
+            if self.delete_batch_ref(&dead) {
+                println!(
+                    "queue: pruned the record {BATCHES_REFS}/{batch_ref} whose batch head is gone"
+                );
             }
         }
     }
@@ -753,7 +850,7 @@ impl<'a> QueueRun<'a> {
             // finds the runs finished and deletes. Whatever refuses the
             // deletion is printed with its reason.
             let _ = sha;
-            let snap = self.batch_snapshot(batch_ref, &heads, self.recorded_batch(batch_ref));
+            let snap = self.batch_snapshot(batch_ref);
             let said = ci::cancel_snapshot_runs(&*self.api, &self.repo, &snap, &self.cfg.ci_list());
             if !said.is_empty() {
                 println!(
@@ -773,23 +870,6 @@ impl<'a> QueueRun<'a> {
                 }
             }
         }
-    }
-
-    /// The tip the forge's record ref for `batch_ref` names, read now (`None`:
-    /// unreadable or absent — never proof of ownership).
-    fn recorded_batch(&self, batch_ref: &str) -> Option<String> {
-        let name = format!("{BATCHES_REFS}/{batch_ref}");
-        let (code, out) = self.gitq_capture(&["ls-remote", "origin", &name]);
-        if code != 0 {
-            return None;
-        }
-        out.lines().find_map(|l| {
-            let mut f = l.split_whitespace();
-            match (f.next(), f.next()) {
-                (Some(sha), Some(r)) if r == name => Some(sha.to_owned()),
-                _ => None,
-            }
-        })
     }
 
     fn heads(&self) -> Option<BTreeMap<String, String>> {
@@ -1045,11 +1125,12 @@ impl<'a> QueueRun<'a> {
                 );
             }
         }
-        // The batch's own ownership record, written where the batch commits are
-        // recorded: the merged batch commit under the batch ref's record name.
-        // A later run proves a batch is ours (for cancelling and deleting it)
-        // only from this ref; a batch built before it existed carries none.
-        let record_spec = format!("{sha}:{BATCHES_REFS}/{batch_ref}");
+        // The batch's own ownership record: a commit whose message names
+        // the merged batch commit, under the batch ref's record name.
+        let record_spec = match self.record_commit(&batch_ref, &sha, &kept, &built) {
+            Some(rc) => format!("{rc}:{BATCHES_REFS}/{batch_ref}"),
+            None => format!("{sha}:{BATCHES_REFS}/{batch_ref}"),
+        };
         let _ = self.gitq_run(&["push", "-q", "origin", &record_spec]);
         let (_, tree_out) = self.git.capture(&["rev-parse", &format!("{sha}^{{tree}}")]);
         let tree = tree_out.trim().to_owned();
@@ -1077,8 +1158,7 @@ impl<'a> QueueRun<'a> {
                         workflow: w.clone(),
                         batch_ref: batch_ref.clone(),
                     });
-                    let heads = BTreeMap::from([(batch_ref.clone(), sha.clone())]);
-                    let snap = self.batch_snapshot(&batch_ref, &heads, Some(sha.clone()));
+                    let snap = self.batch_snapshot(&batch_ref);
                     match ProvenDead::from_snapshot(&snap) {
                         Ok(dead) => {
                             self.delete_batch_ref(&dead);
@@ -1135,8 +1215,7 @@ impl<'a> QueueRun<'a> {
             // else does it. Never earlier: `settle_faults` reads a cancelled run without a failed job as a
             // verdict, and the text would name the jobs the queue cancelled itself.
             if outcome == WaitOutcome::Red && !runner_fault {
-                let heads = BTreeMap::from([(batch_ref.clone(), sha.clone())]);
-                let snap = self.batch_snapshot(&batch_ref, &heads, Some(sha.clone()));
+                let snap = self.batch_snapshot(&batch_ref);
                 for notice in
                     ci::cancel_snapshot_runs(&*self.api, &self.repo, &snap, &self.cfg.ci_list())
                 {
@@ -1163,7 +1242,7 @@ impl<'a> QueueRun<'a> {
         if outcome == WaitOutcome::Green {
             self.clear_time_marks(&kept);
             let lrc = land(&self.cfg.land_cmd, &sha);
-            self.delete_own_batch(&batch_ref, &sha);
+            self.delete_own_batch(&batch_ref);
             if lrc == 0 {
                 self.say_notice(&cidn::Notice::BatchLanded {
                     sha: sha.clone(),
@@ -1184,7 +1263,7 @@ impl<'a> QueueRun<'a> {
             return out;
         }
 
-        self.delete_own_batch(&batch_ref, &sha);
+        self.delete_own_batch(&batch_ref);
         if runner_fault {
             // The re-run bound is spent: judged nothing, so the entry is set aside and the
             // line goes on rather than holding up what waits behind it.
@@ -1740,6 +1819,35 @@ fn clone_api(_api: &dyn Api, cfg: &Config) -> Box<dyn Api> {
             None,
         ),
     }
+}
+
+/// The merged batch commit a record commit names, read from that commit's
+/// message in this checkout: the first line is the commit, an optional
+/// second line (`entries: <entry> <tip> ...`) follows it — nothing else,
+/// or the record names nothing.
+fn recorded_of(git: &Git, record_commit: &str) -> Option<String> {
+    let (code, msg) = git.capture(&["log", "-1", "--format=%B", record_commit]);
+    if code != 0 {
+        return None;
+    }
+    let mut lines = msg.lines().filter(|l| !l.trim().is_empty());
+    let sha = lines.next()?.trim();
+    let is_full_sha = sha.len() == 40
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !is_full_sha {
+        return None;
+    }
+    if let Some(extra) = lines.next() {
+        if !extra.starts_with("entries:") {
+            return None;
+        }
+    }
+    if lines.next().is_some() {
+        return None;
+    }
+    Some(sha.to_owned())
 }
 
 type ForgeClient = (Box<dyn Api>, Arc<dyn cidf::http::Http>, RepoId);

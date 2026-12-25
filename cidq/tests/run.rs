@@ -1560,15 +1560,7 @@ fn prune_stale_batches_deletes_only_old_inactive() {
     // Both carry the queue's record; the prune now needs it (a stale batch
     // with none is kept, see a_stale_foreign_batch_without_the_queues_record_is_kept).
     for r in ["111-1", "222-1"] {
-        git_in(
-            &f.work,
-            &[
-                "push",
-                "-q",
-                "origin",
-                &format!("{old1}:refs/queue-batches/queue-batch/{r}"),
-            ],
-        );
+        push_record(&f, &format!("queue-batch/{r}"), &old1);
     }
     let lander = f.lander("ok");
     let mut script = Script::default();
@@ -2295,15 +2287,7 @@ fn the_checks_of_a_batch_whose_queue_run_is_gone_are_cancelled_and_no_others() {
     // The queue's ownership records for the dead run's batches (written where
     // they were built); 200-1's run still goes, 300-1's and by-hand never had one.
     for r in ["100-1", "100-2"] {
-        git_in(
-            &f.work,
-            &[
-                "push",
-                "-q",
-                "origin",
-                &format!("{tip}:refs/queue-batches/queue-batch/{r}"),
-            ],
-        );
+        push_record(&f, &format!("queue-batch/{r}"), &tip);
     }
     script
         .runs
@@ -2311,16 +2295,6 @@ fn the_checks_of_a_batch_whose_queue_run_is_gone_are_cancelled_and_no_others() {
     script.run_by_id.insert(
         100,
         run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
-    );
-    // The queue's ownership record for the dead batch (written where it was built).
-    git_in(
-        &f.work,
-        &[
-            "push",
-            "-q",
-            "origin",
-            &format!("{tip}:refs/queue-batches/queue-batch/100-1"),
-        ],
     );
     script
         .run_by_id
@@ -2384,15 +2358,7 @@ fn a_refused_cancel_keeps_the_dead_batch_for_another_try() {
         run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
     );
     // The queue's ownership record for the dead batch (written where it was built).
-    git_in(
-        &f.work,
-        &[
-            "push",
-            "-q",
-            "origin",
-            &format!("{tip}:refs/queue-batches/queue-batch/100-1"),
-        ],
-    );
+    push_record(&f, "queue-batch/100-1", &tip);
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
@@ -2591,25 +2557,10 @@ fn a_dead_batch_without_the_queues_record_keeps_its_ref() {
             ],
         );
         if mode == "recorded" {
-            git_in(
-                &f.work,
-                &[
-                    "push",
-                    "-q",
-                    "origin",
-                    &format!("{tip}:refs/queue-batches/queue-batch/100-1"),
-                ],
-            );
+            push_record(&f, "queue-batch/100-1", &tip);
         } else if mode == "moved-record" {
-            git_in(
-                &f.work,
-                &[
-                    "push",
-                    "-q",
-                    "origin",
-                    &format!("{other}:refs/queue-batches/queue-batch/100-1"),
-                ],
-            );
+            // A record naming another commit than the head: moved, no proof.
+            push_record(&f, "queue-batch/100-1", &other);
         }
         let mut script = Script::default();
         script.runs = vec![
@@ -3064,15 +3015,7 @@ fn a_stale_foreign_batch_without_the_queues_record_is_kept() {
     }
     // Only 222-1 carries the queue's record; 111-1 is a foreign ref of the
     // same shape and age, with no run on it.
-    git_in(
-        &f.work,
-        &[
-            "push",
-            "-q",
-            "origin",
-            &format!("{old1}:refs/queue-batches/queue-batch/222-1"),
-        ],
-    );
+    push_record(&f, "queue-batch/222-1", &old1);
     let lander = f.lander("ok");
     let sink = TestSink::default();
     let clock = FakeClock::new();
@@ -3188,13 +3131,7 @@ fn the_proof_refuses_every_missing_part_of_the_snapshot() {
                 head: Option<String>,
                 runs: Option<Vec<cidf::Run>>|
      -> cidq::ci::BatchSnapshot {
-        cidq::ci::BatchSnapshot {
-            batch_ref: batch_ref.to_owned(),
-            recorded,
-            head,
-            runs,
-            jobs: Default::default(),
-        }
+        cidq::ci::BatchSnapshot::read(batch_ref.to_owned(), recorded, None, head, runs)
     };
     let going = vec![run(
         11,
@@ -3333,6 +3270,73 @@ fn the_proof_refuses_every_missing_part_of_the_snapshot() {
             "{why} must refuse"
         );
     }
+}
+
+/// A moved record is not deleted: the record delete is leased on the
+/// commit the record stood at when the snapshot was read, so a record
+/// that moved after the head went stays for the next pass.
+#[test]
+fn a_moved_record_is_not_deleted() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let other = f.add_queue("b", "b.txt", 2);
+    let lander = f.lander("ok");
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{tip}:refs/heads/queue-batch/100-1"),
+        ],
+    );
+    let record = push_record(&f, "queue-batch/100-1", &tip);
+    // The record moves to a commit naming another batch commit: prune
+    // reads it fresh, so the proof refuses (head != recorded) and
+    // neither ref goes. The move itself is a force push, as an operator
+    // would make it.
+    let moved = git_in(
+        &f.work,
+        &[
+            "-c",
+            "user.name=queue-record",
+            "-c",
+            "user.email=queue-record@invalid",
+            "commit-tree",
+            &git_in(&f.work, &["rev-parse", &format!("{other}^{{tree}}")]),
+            "-m",
+            &format!("{other}\nentries:"),
+        ],
+    );
+    assert_ne!(moved, record);
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "-f",
+            "origin",
+            &format!("{moved}:refs/queue-batches/queue-batch/100-1"),
+        ],
+    );
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &lander);
+    cfg.batch_max_age = 100;
+    // Make the batch old enough to prune: its commit is 2024, already stale.
+    let (q, _forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
+    q.prune_stale_batches();
+    assert!(
+        f.origin_ref("refs/heads/queue-batch/100-1").is_some(),
+        "a moved record keeps its head: {:?}",
+        f.origin_refs()
+    );
+    assert_eq!(
+        f.origin_ref("refs/queue-batches/queue-batch/100-1"),
+        Some(moved.clone()),
+        "the moved record is not deleted: {:?}",
+        f.origin_refs()
+    );
 }
 
 /// A refused rejection in the build is carried by the outcome: the kept

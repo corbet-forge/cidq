@@ -698,12 +698,14 @@ fn only_a_verified_dispatched_batch_run_is_cancelled() {
     ];
     let forge = Scripted::new(script);
     let api = forge.api();
-    let snap = |recorded: Option<&str>, head: Option<&str>| BatchSnapshot {
-        batch_ref: batch.to_owned(),
-        recorded: recorded.map(str::to_owned),
-        head: head.map(str::to_owned),
-        runs: runs_on(&*api, &repo(), SHA),
-        jobs: Default::default(),
+    let snap = |recorded: Option<&str>, head: Option<&str>| {
+        BatchSnapshot::read(
+            batch.to_owned(),
+            recorded.map(str::to_owned),
+            None,
+            head.map(str::to_owned),
+            runs_on(&*api, &repo(), SHA),
+        )
     };
     let wf = vec!["ci.yml".to_owned()];
     assert!(cancel_snapshot_runs(&*api, &repo(), &snap(Some(SHA), Some(SHA)), &wf).len() == 1);
@@ -1902,13 +1904,7 @@ fn case_1_through_fake_forgejo_drives_the_real_api() {
     let _ = cancel_snapshot_runs(
         &*api,
         &repo(),
-        &BatchSnapshot {
-            batch_ref: String::new(),
-            recorded: None,
-            head: None,
-            runs: None,
-            jobs: Default::default(),
-        },
+        &BatchSnapshot::read(String::new(), None, None, None, None),
         &[],
     );
 }

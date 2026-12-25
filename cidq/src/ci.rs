@@ -78,7 +78,7 @@ impl Clock for SystemClock {
 
 /// The conditions [`wait_ci`] and its helpers need beyond the forge: the wanted workflows, the budget and the poll
 /// interval. `ci_wait` and `poll` are the shell's `QUEUE_CI_WAIT` (3600) and `QUEUE_POLL` (15).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CiConfig {
     /// Set while the batch holds ONE ref: its red is final (no bisect follows) and the rejection must name every
     /// reason, so [`wait_ci`] cancels no run and answers red only when every gating run has ended.
@@ -89,10 +89,22 @@ pub struct CiConfig {
     /// The credential a hand-built [`rerun_job`] step carries; `None` sends no header.
     pub token: Option<cidf::Token>,
     /// The queue's own record of the batch being waited on
-    /// (`refs/queue-batches/<batch_ref>` → its commit), read by the caller
-    /// from the same snapshot that decides the batch's deletion. `None`
+    /// (`refs/queue-batches/<batch_ref>` → its commit). `None`
     /// (the default) cancels nothing: ownership is never guessed.
     pub recorded: Option<String>,
+}
+
+impl std::fmt::Debug for CiConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CiConfig")
+            .field("wait_all", &self.wait_all)
+            .field("workflows", &self.workflows)
+            .field("ci_wait", &self.ci_wait)
+            .field("poll", &self.poll)
+            .field("token", &self.token)
+            .field("recorded", &self.recorded)
+            .finish()
+    }
 }
 
 impl CiConfig {
@@ -836,23 +848,52 @@ pub fn runs_of_api(
 #[derive(Debug, Clone)]
 pub struct BatchSnapshot {
     pub batch_ref: String,
-    /// The tip the queue's record ref names now; `None`: absent or unreadable.
-    pub recorded: Option<String>,
-    /// The commit the batch head ref names now, from the heads listing;
-    /// `None`: the ref is not listed there (gone, or the listing failed).
-    pub head: Option<String>,
-    /// `None`: the runs listing of the recorded commit could not be read.
-    pub runs: Option<Vec<Run>>,
-    /// The jobs of each still-going run on the batch ref, keyed by run id;
-    /// `None` value: that listing could not be read.
-    pub jobs: std::collections::BTreeMap<u64, Option<Vec<Job>>>,
+    recorded: Option<String>,
+    head: Option<String>,
+    runs: Option<Vec<Run>>,
+    record_commit: Option<String>,
 }
 
 impl BatchSnapshot {
+    /// The one reading: the record the queue wrote (its merged commit and
+    /// the commit the record ref stands at), the head the forge lists, and
+    /// every run on the recorded commit. The fields are private, so the
+    /// compiler enforces that no snapshot is built by hand anywhere.
+    pub fn read(
+        batch_ref: String,
+        recorded: Option<String>,
+        record_commit: Option<String>,
+        head: Option<String>,
+        runs: Option<Vec<Run>>,
+    ) -> Self {
+        Self {
+            batch_ref,
+            recorded,
+            head,
+            runs,
+            record_commit,
+        }
+    }
+
     /// The recorded commit the snapshot was taken over: the batch commit the
     /// queue built. `None` when the record is missing or unreadable.
     pub fn recorded(&self) -> Option<&str> {
         self.recorded.as_deref()
+    }
+
+    /// The commit the batch head ref names now. `None`: not listed there.
+    pub fn head(&self) -> Option<&str> {
+        self.head.as_deref()
+    }
+
+    /// Every run on the recorded commit. `None`: could not be read.
+    pub fn runs(&self) -> Option<&[Run]> {
+        self.runs.as_deref()
+    }
+
+    /// The commit the record ref itself stands at.
+    pub fn record_commit(&self) -> Option<&str> {
+        self.record_commit.as_deref()
     }
 }
 
@@ -886,10 +927,10 @@ pub fn cancel_snapshot_runs(
     workflows: &[String],
 ) -> Vec<cidn::Notice> {
     let mut said = Vec::new();
-    let (Some(sha), Some(runs)) = (snap.recorded(), snap.runs.as_ref()) else {
+    let (Some(sha), Some(runs)) = (snap.recorded(), snap.runs()) else {
         return said;
     };
-    if snap.batch_ref.is_empty() || snap.head.as_deref() != Some(sha) {
+    if snap.batch_ref.is_empty() || snap.head() != Some(sha) {
         return said;
     }
     let sha = sha.to_owned();
@@ -1023,13 +1064,13 @@ pub fn wait_ci(
             // same one the deletion below is leased on; with none recorded
             // nothing is cancelled.
             if cfg.recorded.as_deref() == Some(sha) && !batch_ref.is_empty() {
-                let snap = BatchSnapshot {
-                    batch_ref: batch_ref.to_owned(),
-                    recorded: cfg.recorded.clone(),
-                    head: Some(sha.to_owned()),
-                    runs: Some(runs.clone()),
-                    jobs: Default::default(),
-                };
+                let snap = BatchSnapshot::read(
+                    batch_ref.to_owned(),
+                    cfg.recorded.clone(),
+                    None,
+                    Some(sha.to_owned()),
+                    Some(runs.clone()),
+                );
                 for notice in cancel_snapshot_runs(api, repo, &snap, &cfg.workflows) {
                     say(notice);
                 }
