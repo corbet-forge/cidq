@@ -293,7 +293,10 @@ pub struct RunState {
     /// The tips which got no verdict in this drain for a reason outside them, and none since: the other
     /// entries go first. Emptied when main moves.
     pub lost: std::collections::HashSet<String>,
-    /// The main tip `lost` belongs to.
+    /// The tips which were red alone while main was red too: judged, but not rejected. The other entries go
+    /// first, one of them may repair main. Emptied when main moves.
+    pub on_red_main: std::collections::HashSet<String>,
+    /// The main tip `lost` and `on_red_main` belong to.
     pub lost_main: String,
     /// The tips which change a workflow file and were in a batch no job of which started, each with whether it was
     /// tried alone since. They go behind the others and into no batch with them.
@@ -1875,29 +1878,34 @@ impl<'a> QueueRun<'a> {
             out.fold(self.again_on_the_new_main(&kept));
             return out;
         }
-        let short: String = base.chars().take(7).collect();
-        match self.main_is_red(&base) {
-            Some(false) => {}
-            Some(true) => {
-                self.say_notice(&cidn::Notice::MainRed {
-                    short,
-                    entries: kept.clone(),
-                });
-                self.state.main_red = true;
-                out.fault = true;
-                return out;
-            }
-            None => {
-                self.say_line(&format!(
-                    "queue: whether main itself is red ({short}) cannot be read or is still being checked: {} stays queued",
-                    kept.join(" ")
-                ));
-                self.state.fault = true;
-                out.fault = true;
-                return out;
-            }
-        }
+        // Only for an entry alone is it asked whether main itself is red: a batch is halved also then, so that the
+        // entry which repairs main lands beside one that cannot.
         if kept.len() == 1 {
+            let short: String = base.chars().take(7).collect();
+            match self.main_is_red(&base) {
+                Some(false) => {}
+                Some(true) => {
+                    self.say_notice(&cidn::Notice::MainRed {
+                        short,
+                        entries: kept.clone(),
+                    });
+                    self.state.main_red = true;
+                    self.state
+                        .on_red_main
+                        .extend(built.iter().flatten().cloned());
+                    out.fault = true;
+                    return out;
+                }
+                None => {
+                    self.say_line(&format!(
+                        "queue: whether main itself is red ({short}) cannot be read or is still being checked: {} stays queued",
+                        kept.join(" ")
+                    ));
+                    self.state.fault = true;
+                    out.fault = true;
+                    return out;
+                }
+            }
             let workflows = self.state.last_red.clone();
             if !self
                 .batch
@@ -2036,6 +2044,7 @@ impl<'a> QueueRun<'a> {
         };
         if main != self.state.lost_main {
             self.state.lost.clear();
+            self.state.on_red_main.clear();
             self.state.lost_main = main;
         }
     }
@@ -2315,6 +2324,7 @@ impl LockRun for QueueRun<'_> {
             run.forget_lost_after_a_new_main();
             let mut behind = run.state.lost.clone();
             behind.extend(run.state.unstarted.keys().cloned());
+            behind.extend(run.state.on_red_main.iter().cloned());
             run.batch.try_waiting_after(&behind)
         })
         .unwrap_or_default()

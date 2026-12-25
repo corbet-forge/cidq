@@ -5426,3 +5426,63 @@ fn a_conflict_with_an_entry_which_does_not_land_rejects_nobody() {
     // Never both in one batch: what lands was checked as it is.
     assert_eq!(batches(&sink), ["a", "b"]);
 }
+
+/// Main is red, `a` is bad and `f` repairs main. In one batch, and with a batch of one: `f` lands, and `a` is judged on
+/// the repaired main.
+#[test]
+fn the_entry_which_repairs_main_lands_beside_a_bad_one() {
+    for max_batch in [20, 1] {
+        let f = Fixture::new();
+        f.add_queue("a", "a.txt", 1);
+        f.add_queue("f", "f2.txt", 2);
+        let main = git_in(&f.work, &["rev-parse", "main"]);
+        let mut script = Script::default();
+        script
+            .runs
+            .push(run_json(8, "ci.yml", "failure", "main", &main));
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let mut cfg = cfg_for(&f, &f.lander("ok"));
+        cfg.max_batch = max_batch;
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg);
+        answer_by_entries(&sink, &forge, |entries| {
+            if entries == "f" {
+                "green"
+            } else {
+                REAL_FAIL
+            }
+        });
+        assert_eq!(drain(&mut q, &f, None), 0);
+        assert!(landed(&f, "f"), "{max_batch}: {}", sink.joined());
+        assert!(rejected(&f, "a"), "{max_batch}: {}", sink.joined());
+    }
+}
+
+/// Nobody repairs main: nobody is rejected, no follow-up run starts, and each entry has its final status.
+#[test]
+fn a_red_main_rejects_nobody_and_tells_everybody() {
+    for max_batch in [20, 1] {
+        let f = Fixture::new();
+        let tips = [f.add_queue("a", "a.txt", 1), f.add_queue("b", "b.txt", 2)];
+        let main = git_in(&f.work, &["rev-parse", "main"]);
+        let mut script = Script::default();
+        script
+            .runs
+            .push(run_json(8, "ci.yml", "failure", "main", &main));
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let mut cfg = cfg_for(&f, &f.lander("ok"));
+        cfg.max_batch = max_batch;
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg);
+        answer_by_entries(&sink, &forge, |_| REAL_FAIL);
+        assert_eq!(drain(&mut q, &f, None), 0);
+        assert!(queued(&f, "a") && queued(&f, "b"), "{}", sink.joined());
+        assert!(!rejected(&f, "a") && !rejected(&f, "b"));
+        let follow_ups = forge.with(|s| s.dispatches.iter().filter(|d| d.0 == "queue.yml").count());
+        assert_eq!(follow_ups, 0, "{max_batch}: {}", sink.joined());
+        for tip in &tips {
+            let last = sink.statuses().into_iter().rev().find(|s| s.0 == *tip);
+            assert_eq!(last.map(|s| s.1), Some("failure".to_owned()), "{max_batch}");
+        }
+    }
+}
