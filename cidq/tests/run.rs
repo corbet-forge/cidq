@@ -2409,6 +2409,10 @@ fn an_unreadable_listing_keeps_the_dead_batch_ref() {
             100,
             run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
         );
+        push_record(&f, "queue-batch/100-1", &tip);
+        script
+            .jobs
+            .insert(11, vec![job_json(111, 11, "ci", "running")]);
         if unreadable == "runs" {
             script.runs_unreadable_sha = Some(tip.clone());
         } else {
@@ -2431,10 +2435,9 @@ fn an_unreadable_listing_keeps_the_dead_batch_ref() {
     }
 }
 
-/// A failed snapshot listing, and a still-going run whose jobs listing is
-/// EMPTY (or missing): both keep the dead batch's ref. Deciding on the cancel's
-/// listing plus two later re-reads let a later failure or an empty answer
-/// permit the deletion.
+/// A failed snapshot listing, and a still-going run (jobs seeded, not empty by
+/// accident): both keep the dead batch's ref. Under the simpler rule a going
+/// run is going, whatever its jobs say.
 #[test]
 fn a_failed_snapshot_or_empty_jobs_keeps_the_dead_batch_ref() {
     for mode in ["snapshot-fails", "empty-jobs"] {
@@ -2466,12 +2469,17 @@ fn a_failed_snapshot_or_empty_jobs_keeps_the_dead_batch_ref() {
             100,
             run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
         );
+        push_record(&f, "queue-batch/100-1", &tip);
+        script
+            .jobs
+            .insert(11, vec![job_json(111, 11, "ci", "running")]);
         if mode == "snapshot-fails" {
             // The (only) snapshot listing of the dead batch's commit fails.
             script.runs_fail_on_call.insert(tip.clone(), 1);
         }
-        // "empty-jobs": run 11 is still going and no jobs are seeded for it, so
-        // its jobs listing answers successfully EMPTY.
+        // "empty-jobs" is kept for the shape of the case: above, the jobs
+        // listing is seeded on purpose, so nothing here is empty by accident;
+        // the going run alone keeps the ref under the simpler rule.
         let sink = TestSink::default();
         let clock = FakeClock::new();
         let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
@@ -2519,6 +2527,7 @@ fn an_unreadable_listing_keeps_a_stale_batch_from_pruning() {
             &format!("{old1}:refs/heads/queue-batch/111-1"),
         ],
     );
+    push_record(&f, "queue-batch/111-1", &old1);
     let lander = f.lander("ok");
     let mut script = Script::default();
     script.runs_unreadable_sha = Some(old1.clone());
@@ -3129,8 +3138,7 @@ fn the_proof_refuses_every_missing_part_of_the_snapshot() {
     let snap = |batch_ref: &str,
                 recorded: Option<String>,
                 head: Option<String>,
-                runs: Option<Vec<cidf::Run>>|
-     -> cidq::ci::BatchSnapshot {
+                runs: Option<Vec<cidf::Run>>| {
         cidq::ci::BatchSnapshot::read(batch_ref.to_owned(), recorded, None, head, runs)
     };
     let going = vec![run(
@@ -3270,6 +3278,51 @@ fn the_proof_refuses_every_missing_part_of_the_snapshot() {
             "{why} must refuse"
         );
     }
+}
+
+/// A failed record push starts nothing: the batch is not dispatched and
+/// its head is not pushed. A record without a head is removed by prune
+/// under the same lease once it stands alone (here: it never stood,
+/// because the push was refused).
+#[test]
+fn a_failed_record_push_starts_nothing() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    exec_file(
+        &f.origin.join("hooks/pre-receive"),
+        "#!/bin/sh\nwhile read -r _old _new ref; do case \"$ref\" in *queue-batches*) exit 1;; esac; done\nexit 0\n",
+    );
+    let mut script = Script::default();
+    script.after_dispatch_runs.insert(
+        bref(1),
+        vec![run_json(7, "ci.yml", "success", &bref(1), &tip)],
+    );
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    let out = q.process(&["a".to_owned()]);
+    assert!(!out.ok(), "a failed record push faults the round: {out:?}");
+    assert!(
+        forge.with(|s| s.dispatches.is_empty()),
+        "nothing was dispatched: {}",
+        sink.joined()
+    );
+    assert!(
+        f.origin_ref(&format!("refs/heads/{}", bref(1))).is_none(),
+        "the head was not pushed: {:?}",
+        f.origin_refs()
+    );
+    assert!(
+        f.origin_ref(&format!("refs/queue-batches/{}", bref(1)))
+            .is_none(),
+        "no record stands: {:?}",
+        f.origin_refs()
+    );
+    assert!(
+        f.origin_ref("refs/heads/queue/a").is_some(),
+        "the entry stays queued"
+    );
 }
 
 /// A moved record is not deleted: the record delete is leased on the

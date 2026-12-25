@@ -1125,18 +1125,38 @@ impl<'a> QueueRun<'a> {
                 );
             }
         }
-        // The batch's own ownership record: a commit whose message names
-        // the merged batch commit, under the batch ref's record name.
-        let record_spec = match self.record_commit(&batch_ref, &sha, &kept, &built) {
-            Some(rc) => format!("{rc}:{BATCHES_REFS}/{batch_ref}"),
-            None => format!("{sha}:{BATCHES_REFS}/{batch_ref}"),
-        };
-        let _ = self.gitq_run(&["push", "-q", "origin", &record_spec]);
+        // The batch's own ownership record, written BEFORE the head is
+        // pushed and before anything is dispatched: a small commit whose
+        // message is the merged batch commit and, on a second line, the
+        // entries with their built tips. A later run proves a batch is
+        // ours (for cancelling and deleting it) only from this ref; a
+        // batch built before it existed carries none. When the push
+        // fails the batch is not started: a fault in the outcome.
+        let record_commit = self.record_commit(&batch_ref, &sha, &kept, &built);
+        let record_ok = record_commit.is_some_and(|rc| {
+            let spec = format!("{rc}:{BATCHES_REFS}/{batch_ref}");
+            self.gitq_run(&["push", "-q", "origin", &spec]) == 0
+        });
+        if !record_ok {
+            println!(
+                "queue: the record of {batch_ref} could not be written, so the batch is not started; its entries stay queued"
+            );
+            self.state.fault = true;
+            out.fault = true;
+            return out;
+        }
         let (_, tree_out) = self.git.capture(&["rev-parse", &format!("{sha}^{{tree}}")]);
         let tree = tree_out.trim().to_owned();
         let vref = self.verdict_ref(&tree);
         let push_spec = format!("{sha}:refs/heads/{batch_ref}");
-        let _ = self.gitq_run(&["push", "-q", "origin", &push_spec]);
+        if self.gitq_run(&["push", "-q", "origin", &push_spec]) != 0 {
+            println!(
+                "queue: the head of {batch_ref} could not be pushed, so the batch is not started; its record stays for the next pass"
+            );
+            self.state.fault = true;
+            out.fault = true;
+            return out;
+        }
 
         let mut outcome = WaitOutcome::Red;
         let mut runner_fault = false;
