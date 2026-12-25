@@ -497,20 +497,23 @@ impl<'a> Batch<'a> {
     }
 
     /// `nothing_to_land REF`: the ref adds nothing to main: said, statused success, and dropped.
+    /// A sibling of the cleanup wrappers: today's tip is put in the place of a recorded
+    /// one only through [`Batch::nothing_to_land_at`] with that recorded tip; this form
+    /// records none, so it drops nothing and names the entry. (Batch-internal uses call
+    /// the `_at` forms with the tips the batch was built from.)
     pub fn nothing_to_land(&mut self, entry: &str) -> bool {
-        let _ = self.nothing_to_land_inner(entry);
+        (self.stderr_sink)(&format!(
+            "queue: queue/{entry} skipped by cleanup: no recorded tip"
+        ));
         true
     }
 
-    fn nothing_to_land_inner(&mut self, entry: &str) -> Option<()> {
-        self.nothing_to_land_at(entry, None)
-    }
-
-    /// Drop `entry` as nothing to land, but only while its tip still is `expected` (when given):
-    /// a ref the batch was built from keeps its new tip in the line when it was pushed again.
-    fn nothing_to_land_at(&mut self, entry: &str, expected: Option<&str>) -> Option<()> {
+    /// Drop `entry` as nothing to land, but only while its tip still is the recorded
+    /// `expected`: a ref the batch was built from keeps its new tip in the line when
+    /// it was pushed again. No recorded tip, no drop (the callers name the skip).
+    fn nothing_to_land_at(&mut self, entry: &str, expected: &str) -> Option<()> {
         let sha = self.queue_sha(entry)?;
-        if expected.is_some_and(|want| want != sha) {
+        if expected != sha {
             return None;
         }
         let _ = cidn::announce(
@@ -546,8 +549,10 @@ impl<'a> Batch<'a> {
     /// main's tree; `false` otherwise, dropped nothing. A ref whose tip moved since the batch was
     /// built keeps its new tip: only the tip the batch held is dropped, by lease on that tip.
     pub fn drop_if_main_holds(&mut self, sha: &str, refs: &[String]) -> bool {
-        // No recorded tips: read each now, as the only tip there is to lease on.
-        let built: Vec<Option<String>> = refs.iter().map(|e| self.queue_sha(e)).collect();
+        // No recorded tips: every entry is skipped and named. Today's tip is never
+        // put in a built tip's place — an old matching tree could then delete a
+        // replacement pushed since the batch was built.
+        let built: Vec<Option<String>> = refs.iter().map(|_| None).collect();
         self.drop_if_main_holds_at(sha, refs, &built)
     }
 
@@ -568,9 +573,12 @@ impl<'a> Batch<'a> {
         }
         for (i, entry) in refs.iter().enumerate() {
             let Some(want) = built.get(i).and_then(Option::as_deref) else {
+                (self.stderr_sink)(&format!(
+                    "queue: queue/{entry} skipped by cleanup: no recorded tip"
+                ));
                 continue;
             };
-            self.nothing_to_land_at(entry, Some(want));
+            self.nothing_to_land_at(entry, want);
         }
         true
     }
@@ -625,7 +633,16 @@ impl<'a> Batch<'a> {
                 continue;
             }
             if self.main_holds_ref(r) {
-                self.nothing_to_land_inner(r);
+                match self.queue_sha(r) {
+                    Some(tip) => {
+                        self.nothing_to_land_at(r, &tip);
+                    }
+                    None => {
+                        (self.stderr_sink)(&format!(
+                            "queue: queue/{r} skipped by cleanup: no recorded tip"
+                        ));
+                    }
+                }
                 continue;
             }
             if self.touches_signed(r) {
@@ -668,8 +685,9 @@ impl<'a> Batch<'a> {
 
     /// `landed_cleanup REF...`: after a landing, delete the queue refs whose tip is on main.
     pub fn landed_cleanup(&mut self, refs: &[String]) {
-        // No recorded tips: read each now, as the only tip there is to lease on.
-        let built: Vec<Option<String>> = refs.iter().map(|e| self.queue_sha(e)).collect();
+        // No recorded tips: every entry is skipped and named (see
+        // [`Batch::drop_if_main_holds`]).
+        let built: Vec<Option<String>> = refs.iter().map(|_| None).collect();
         self.landed_cleanup_at(refs, &built)
     }
 
@@ -680,6 +698,12 @@ impl<'a> Batch<'a> {
     pub fn landed_cleanup_at(&mut self, refs: &[String], built: &[Option<String>]) {
         let _ = self.fetch();
         for (i, entry) in refs.iter().enumerate() {
+            if built.get(i).and_then(Option::as_deref).is_none() {
+                (self.stderr_sink)(&format!(
+                    "queue: queue/{entry} skipped by cleanup: no recorded tip"
+                ));
+                continue;
+            }
             let target = format!("origin/queue/{entry}");
             let (code, out) = self.git.capture(&["rev-parse", &target]);
             if code != 0 {

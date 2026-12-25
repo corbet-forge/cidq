@@ -1135,7 +1135,7 @@ fn main_holds_ref_and_nothing_to_land() {
     assert!(b.main_holds_ref("dup"));
     assert!(!b.main_holds_ref("plain1"));
     // drop_if_main_holds on the dup tip drops it; on a different tree it drops nothing.
-    assert!(b.drop_if_main_holds(&dup_tip, &["dup".to_owned()]));
+    assert!(b.drop_if_main_holds_at(&dup_tip, &["dup".to_owned()], &[Some(dup_tip.clone())]));
     assert!(sink
         .joined()
         .contains("queue: queue/dup: nothing to land, main already holds it"));
@@ -1147,7 +1147,11 @@ fn main_holds_ref_and_nothing_to_land() {
     );
     assert!(f.origin_ref("refs/heads/queue/dup").is_none());
     let plain_tip = f.origin_ref("refs/heads/queue/plain1").unwrap();
-    assert!(!b.drop_if_main_holds(&plain_tip, &["plain1".to_owned()]));
+    assert!(!b.drop_if_main_holds_at(
+        &plain_tip,
+        &["plain1".to_owned()],
+        &[Some(plain_tip.clone())]
+    ));
     assert!(f.origin_ref("refs/heads/queue/plain1").is_some());
 }
 
@@ -1163,7 +1167,10 @@ fn landed_cleanup_deletes_only_refs_on_main() {
     f.fetch();
     let sink = TestSink::default();
     let mut b = f.batch(&sink, signed_cfg());
-    b.landed_cleanup(&["sig1".to_owned(), "plain1".to_owned(), "gone/x".to_owned()]);
+    b.landed_cleanup_at(
+        &["sig1".to_owned(), "plain1".to_owned(), "gone/x".to_owned()],
+        &[Some(sig1.clone()), None, None],
+    );
     assert!(f.origin_ref("refs/heads/queue/sig1").is_none());
     assert!(f.origin_ref("refs/heads/queue/plain1").is_some());
     let st = sink.statuses();
@@ -1214,6 +1221,64 @@ fn cleanup_skips_an_entry_without_a_recorded_tip() {
     assert!(f2.origin_ref("refs/heads/queue/dup").is_some());
     assert!(b2.drop_if_main_holds_at(&dup_tip, &["dup".to_owned()], &[Some(dup_tip.clone())]));
     assert!(f2.origin_ref("refs/heads/queue/dup").is_none());
+}
+
+/// The public wrappers require recorded tips: an entry without one is skipped
+/// and named, never cleaned up against today's tip (an old matching tree
+/// could then delete a replacement pushed since the batch).
+#[test]
+fn the_wrappers_skip_an_entry_without_a_recorded_tip_and_name_it() {
+    let gone = Arc::new(Mutex::new(Vec::new()));
+    let f = signed_fixture();
+    let sig1 = f.origin_ref("refs/heads/queue/sig1").unwrap();
+    git_in(
+        &f.work,
+        &["push", "-q", "origin", &format!("{sig1}:refs/heads/main")],
+    );
+    f.fetch();
+    let sink = TestSink::default();
+    let mut b = f.batch_gone(&sink, signed_cfg(), gone.clone());
+    b.landed_cleanup(&["sig1".to_owned()]);
+    assert!(
+        f.origin_ref("refs/heads/queue/sig1").is_some(),
+        "never deleted"
+    );
+    let said = gone.lock().unwrap().clone();
+    assert!(
+        said.iter()
+            .any(|l| l.contains("sig1") && l.contains("no recorded tip")),
+        "the skipped entry is named: {said:?}"
+    );
+    // The recorded form still cleans it up.
+    b.landed_cleanup_at(&["sig1".to_owned()], &[Some(sig1.clone())]);
+    assert!(f.origin_ref("refs/heads/queue/sig1").is_none());
+
+    // The same for drop_if_main_holds through its wrapper.
+    let f2 = signed_fixture();
+    git_in(&f2.work, &["checkout", "-q", "-b", "dup", "main"]);
+    git_in(&f2.work, &["commit", "-q", "--allow-empty", "-m", "dup"]);
+    let dup_tip = git_in(&f2.work, &["rev-parse", "HEAD"]);
+    git_in(
+        &f2.work,
+        &["push", "-q", "origin", "HEAD:refs/heads/queue/dup"],
+    );
+    git_in(
+        &f2.work,
+        &["update-ref", "refs/remotes/origin/queue/dup", &dup_tip],
+    );
+    git_in(&f2.work, &["checkout", "-q", "main"]);
+    let sink2 = TestSink::default();
+    let gone2 = Arc::new(Mutex::new(Vec::new()));
+    let mut b2 = f2.batch_gone(&sink2, signed_cfg(), gone2.clone());
+    assert!(b2.drop_if_main_holds(&dup_tip, &["dup".to_owned()]));
+    assert!(f2.origin_ref("refs/heads/queue/dup").is_some());
+    let said2 = gone2.lock().unwrap().clone();
+    assert!(
+        said2
+            .iter()
+            .any(|l| l.contains("dup") && l.contains("no recorded tip")),
+        "{said2:?}"
+    );
 }
 
 #[test]
