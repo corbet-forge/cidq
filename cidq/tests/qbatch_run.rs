@@ -1446,3 +1446,37 @@ fn red_after_conflict_on_the_same_tip_counts() {
     }
     assert!(handed <= 2, "handed over {handed} times");
 }
+
+/// A `skip` line may name several chains: retrying one removes only that
+/// chain from the line, the others stay skipped.
+#[test]
+fn retry_removes_only_the_named_chain_from_a_shared_skip_line() {
+    let r = Round::new();
+    let a = r.chain("chain-a", &[("a.nix", "a\n")]);
+    let b = r.chain("chain-b", &[("b.nix", "b\n")]);
+    r.summary(&[
+        ("chain-a".to_owned(), a, "alice"),
+        ("chain-b".to_owned(), b, "bob"),
+    ]);
+    // Both chains held: one shared skip line naming both, as a hand-written
+    // skip file does.
+    write(&r.state.join("skip"), "chain-a chain-b\n");
+    write(
+        &r.state.join("fails"),
+        "chain-a\tx\t2\tsettle:r1:no-verdict\nchain-b\ty\t2\tsettle:r1:no-verdict\n",
+    );
+    assert_eq!(r.retry(&["chain-a"]), 0);
+    let skip = r.read(&r.state.join("skip"));
+    assert_eq!(
+        skip, "chain-b\n",
+        "only chain-a left the shared line: {skip:?}"
+    );
+    let fails = r.read(&r.state.join("fails"));
+    assert!(!fails.contains("chain-a"), "chain-a lifted: {fails}");
+    assert!(fails.contains("chain-b"), "chain-b still held: {fails}");
+    // And the next round takes chain-a's tip again, not chain-b's.
+    assert_eq!(r.round("r2"), 0);
+    let sent = r.names("sent");
+    assert!(sent.contains(&"chain-a".to_owned()), "{sent:?}");
+    assert!(!sent.contains(&"chain-b".to_owned()), "{sent:?}");
+}

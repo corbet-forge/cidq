@@ -49,10 +49,17 @@ pub(crate) fn lift_hold(state: &Path, names: &[&str]) -> Option<String> {
         })
         .map(|line| format!("{line}\n"))
         .collect();
+    // A skip line may name several chains: retry removes only the chain
+    // that is named, never the line (the others stay skipped).
     let skip: String = skip_before
         .lines()
-        .filter(|line| !line.split_whitespace().any(|w| names.contains(&w)))
-        .map(|line| format!("{line}\n"))
+        .filter_map(|line| {
+            let kept_words: Vec<&str> = line
+                .split_whitespace()
+                .filter(|w| !names.contains(w))
+                .collect();
+            (!kept_words.is_empty()).then(|| format!("{}\n", kept_words.join(" ")))
+        })
         .collect();
     if fails != fails_before && !replace(&state.join("fails"), &fails) {
         return None;
