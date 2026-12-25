@@ -1287,6 +1287,35 @@ fn a_ref_pushed_again_since_the_fetch_is_not_renamed_away() {
     assert!(f.origin_ref("refs/heads/queue-rejected/plain1").is_none());
 }
 
+/// The old batch's tree reaches main while a ref is pushed again: the new tip is neither
+/// marked landed nor deleted, however the cleanup is reached.
+#[test]
+fn a_ref_pushed_again_keeps_its_new_tip_through_both_cleanups() {
+    let f = signed_fixture();
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    let judged = f.origin_ref("refs/heads/queue/plain1").unwrap();
+    let new = pushed_since_the_fetch(&f);
+    // The judged tip lands on main: cleanup with the built tip must leave the new one queued
+    // and say no "landed" for it.
+    git_in(
+        &f.work,
+        &["push", "-q", "origin", &format!("{judged}:refs/heads/main")],
+    );
+    b.fetch();
+    b.landed_cleanup_at(&["plain1".to_owned()], &[Some(judged.clone())]);
+    assert_eq!(f.origin_ref("refs/heads/queue/plain1"), Some(new.clone()));
+    assert!(
+        !sink.statuses().iter().any(|(sha, _, _)| sha == &new),
+        "{:?}",
+        sink.statuses()
+    );
+    // And the nothing-to-land path: main now holds the judged tree, so dropping by the batch
+    // sha must not take the new tip either.
+    assert!(b.drop_if_main_holds_at(&judged.clone(), &["plain1".to_owned()], &[Some(judged)]));
+    assert_eq!(f.origin_ref("refs/heads/queue/plain1"), Some(new));
+}
+
 /// The same for the delete of an entry which adds nothing to main.
 #[test]
 fn a_ref_pushed_again_since_the_fetch_is_not_dropped_as_nothing_to_land() {

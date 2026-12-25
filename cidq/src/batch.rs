@@ -486,7 +486,16 @@ impl<'a> Batch<'a> {
     }
 
     fn nothing_to_land_inner(&mut self, entry: &str) -> Option<()> {
+        self.nothing_to_land_at(entry, None)
+    }
+
+    /// Drop `entry` as nothing to land, but only while its tip still is `expected` (when given):
+    /// a ref the batch was built from keeps its new tip in the line when it was pushed again.
+    fn nothing_to_land_at(&mut self, entry: &str, expected: Option<&str>) -> Option<()> {
         let sha = self.queue_sha(entry)?;
+        if expected.is_some_and(|want| want != sha) {
+            return None;
+        }
         let _ = cidn::announce(
             self.sink,
             &cidn::Notice::NothingToLandLog {
@@ -517,16 +526,29 @@ impl<'a> Batch<'a> {
     }
 
     /// `drop_if_main_holds SHA REF...`: `true` (and every ref dropped) when SHA's tree is exactly
-    /// main's tree; `false` otherwise, dropped nothing.
+    /// main's tree; `false` otherwise, dropped nothing. A ref whose tip moved since the batch was
+    /// built keeps its new tip: only the tip the batch held is dropped, by lease on that tip.
     pub fn drop_if_main_holds(&mut self, sha: &str, refs: &[String]) -> bool {
+        self.drop_if_main_holds_at(sha, refs, &[])
+    }
+
+    /// [`Batch::drop_if_main_holds`] with the tips the batch was built from, one per ref (`None`
+    /// where the tip could not be read): a moved tip drops nothing and says nothing.
+    pub fn drop_if_main_holds_at(
+        &mut self,
+        sha: &str,
+        refs: &[String],
+        built: &[Option<String>],
+    ) -> bool {
         let arg = format!("{sha}^{{tree}}");
         let (code_a, tree_a) = self.git.capture(&["rev-parse", &arg]);
         let (code_b, tree_b) = self.git.capture(&["rev-parse", "origin/main^{tree}"]);
         if code_a != 0 || code_b != 0 || tree_a.trim() != tree_b.trim() {
             return false;
         }
-        for entry in refs {
-            self.nothing_to_land_inner(entry);
+        for (i, entry) in refs.iter().enumerate() {
+            let want = built.get(i).and_then(Option::as_deref);
+            self.nothing_to_land_at(entry, want);
         }
         true
     }
@@ -600,8 +622,15 @@ impl<'a> Batch<'a> {
 
     /// `landed_cleanup REF...`: after a landing, delete the queue refs whose tip is on main.
     pub fn landed_cleanup(&mut self, refs: &[String]) {
+        self.landed_cleanup_at(refs, &[]);
+    }
+
+    /// [`Batch::landed_cleanup`] with the tips the batch was built from, one per ref: a ref
+    /// pushed again since then keeps its new tip — never marked landed, never deleted — even
+    /// when the old batch's content reached main. The delete is leased on the built tip.
+    pub fn landed_cleanup_at(&mut self, refs: &[String], built: &[Option<String>]) {
         let _ = self.fetch();
-        for entry in refs {
+        for (i, entry) in refs.iter().enumerate() {
             let target = format!("origin/queue/{entry}");
             let (code, out) = self.git.capture(&["rev-parse", &target]);
             if code != 0 {
@@ -610,6 +639,11 @@ impl<'a> Batch<'a> {
             let sha = out.trim().to_owned();
             if sha.is_empty() {
                 continue;
+            }
+            if let Some(want) = built.get(i).and_then(Option::as_deref) {
+                if want != sha {
+                    continue;
+                }
             }
             if self
                 .git

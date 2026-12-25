@@ -737,6 +737,9 @@ impl<'a> QueueRun<'a> {
         if kept.is_empty() {
             return true;
         }
+        // The tips this batch is made of, read now: every cleanup below compares and leases
+        // against these, so a ref pushed again keeps its new tip however the batch ends.
+        let built: Vec<Option<String>> = kept.iter().map(|e| self.batch.queue_sha(e)).collect();
         let (code, head_out) = self.git.capture(&["rev-parse", "HEAD"]);
         let sha = head_out.trim().to_owned();
         if code != 0 || sha.is_empty() {
@@ -745,10 +748,10 @@ impl<'a> QueueRun<'a> {
         }
         let (_, main_out) = self.git.capture(&["rev-parse", "origin/main"]);
         if sha == main_out.trim() {
-            self.batch.landed_cleanup(&kept);
+            self.batch.landed_cleanup_at(&kept, &built);
             return true;
         }
-        if self.batch.drop_if_main_holds(&sha, &kept) {
+        if self.batch.drop_if_main_holds_at(&sha, &kept, &built) {
             return true;
         }
         self.state.seq += 1;
@@ -758,8 +761,6 @@ impl<'a> QueueRun<'a> {
             entries: kept.clone(),
             sha: sha.clone(),
         });
-        // the tips this batch is made of
-        let built: Vec<Option<String>> = kept.iter().map(|e| self.batch.queue_sha(e)).collect();
         for entry in &kept {
             if let Some(tip) = self.batch.queue_sha(entry) {
                 self.say_status(
@@ -881,7 +882,7 @@ impl<'a> QueueRun<'a> {
                     sha: sha.clone(),
                     entries: kept.clone(),
                 });
-                self.batch.landed_cleanup(&kept);
+                self.batch.landed_cleanup_at(&kept, &built);
                 return true;
             }
             if lrc == 3 {
@@ -908,7 +909,7 @@ impl<'a> QueueRun<'a> {
         }
         // Red: main may have taken the same content meanwhile.
         let _ = self.batch.fetch();
-        if self.batch.drop_if_main_holds(&sha, &kept) {
+        if self.batch.drop_if_main_holds_at(&sha, &kept, &built) {
             return true;
         }
         // A ref alone that was pushed again while it was checked: what the checks say is about the old tip.
