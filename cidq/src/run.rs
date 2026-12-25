@@ -512,8 +512,19 @@ impl<'a> QueueRun<'a> {
             }
             // `%(refname:short)` of a remote-tracking ref is `origin/queue-batch/...`; the batch ref drops it.
             let batch_ref = short.strip_prefix("origin/").unwrap_or(short).to_owned();
-            if self.verdict_of(sha, &batch_ref) == CiVerdict::Running {
-                continue;
+            // An unreadable listing is no proof the batch ended (verdict `none`
+            // over it): prune only on a read verdict.
+            match ci::runs_on(&*self.api, &self.repo, sha) {
+                Some(runs) => {
+                    let scoped: Vec<cidf::Run> = ci::runs_of(&runs, &batch_ref, &[])
+                        .into_iter()
+                        .cloned()
+                        .collect();
+                    if ci::verdict(&scoped, &self.cfg.ci_list()) == CiVerdict::Running {
+                        continue;
+                    }
+                }
+                None => continue,
             }
             let del = format!(":refs/heads/{batch_ref}");
             if self.gitq_quiet(&["push", "-q", "origin", &del]) == 0 {
@@ -557,12 +568,29 @@ impl<'a> QueueRun<'a> {
             if !gone {
                 continue;
             }
+            // ONE snapshot of this commit's runs (and their jobs) decides everything
+            // below: the cancels, the still-going check and the jobs read all come
+            // from it. A later re-read could fail or answer empty over an earlier
+            // success and still permit the deletion — so no part is asked twice,
+            // and any missing part keeps the ref.
+            let Some(runs) = ci::runs_on(&*self.api, &self.repo, sha) else {
+                continue;
+            };
+            let mut jobs: std::collections::HashMap<u64, Option<Vec<cidf::Job>>> =
+                Default::default();
+            for r in runs
+                .iter()
+                .filter(|r| r.git_ref == *batch_ref && !ci::is_finished(&r.status))
+            {
+                jobs.insert(r.id, self.api.run_jobs(&self.repo, r.id).ok().flatten());
+            }
             let said = ci::cancel_runs_workflows(
                 &*self.api,
                 &self.repo,
                 sha,
                 batch_ref,
                 &self.cfg.ci_list(),
+                Some(&runs),
             );
             if !said.is_empty() {
                 println!(
@@ -578,28 +606,27 @@ impl<'a> QueueRun<'a> {
             // A still-going run on the ref which is not a verified batch check (the queue's
             // own workflow, another commit, a short ref, a tag of the same name, an unrelated
             // push) keeps the ref: it was never this batch's to cancel, and deleting under it
-            // would lose it without a cancel. A listing that cannot be read keeps it too.
-            let still_there = match ci::runs_on(&*self.api, &self.repo, sha) {
-                Some(runs) => runs.iter().any(|r| {
-                    r.git_ref == *batch_ref
-                        && !ci::is_finished(&r.status)
-                        && (r.workflow == QUEUE_WORKFLOW
-                            || !self.cfg.ci_list().contains(&r.workflow)
-                            || r.event != "workflow_dispatch"
-                            || r.payload_ref().as_deref()
-                                != Some(format!("refs/heads/{batch_ref}").as_str()))
-                }),
-                None => true,
-            };
-            let unverified_left = still_there;
-            // Either listing unreadable keeps the ref: the runs listing was asked again
-            // above, and the jobs of a still-going run on the ref must be readable, or
-            // nothing proves the checks that were to be cancelled have ended.
-            let jobs_unreadable = ci::runs_on(&*self.api, &self.repo, sha).is_some_and(|runs| {
-                runs.iter()
-                    .filter(|r| r.git_ref == *batch_ref && !ci::is_finished(&r.status))
-                    .any(|r| self.api.run_jobs(&self.repo, r.id).is_err())
+            // would lose it without a cancel. Read from the snapshot above.
+            let unverified_left = runs.iter().any(|r| {
+                r.git_ref == *batch_ref
+                    && !ci::is_finished(&r.status)
+                    && (r.workflow == QUEUE_WORKFLOW
+                        || !self.cfg.ci_list().contains(&r.workflow)
+                        || r.event != "workflow_dispatch"
+                        || r.payload_ref().as_deref()
+                            != Some(format!("refs/heads/{batch_ref}").as_str()))
             });
+            // The jobs of every still-going run on the ref must be PRESENT in the
+            // snapshot: an error, a missing answer or an empty listing proves
+            // nothing about the checks that were to be cancelled.
+            let jobs_unreadable = runs
+                .iter()
+                .filter(|r| r.git_ref == *batch_ref && !ci::is_finished(&r.status))
+                .any(|r| {
+                    jobs.get(&r.id)
+                        .and_then(Option::as_ref)
+                        .is_none_or(|j| j.is_empty())
+                });
             if failed || unverified_left || jobs_unreadable {
                 // A cancel the forge refused is kept for another try: the ref stays, so the
                 // next round cancels again instead of losing the runs under a deleted ref.

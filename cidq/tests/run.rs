@@ -258,6 +258,10 @@ struct Script {
     runs_unreadable_sha: Option<String>,
     /// Run ids whose jobs listing answers 500.
     jobs_unreadable: Vec<u64>,
+    /// The n-th runs listing of a sha (1-based) answers 500.
+    runs_fail_on_call: BTreeMap<String, u32>,
+    /// Runs listing calls per sha, for the snapshot decision.
+    runs_listing_calls: BTreeMap<String, u32>,
 }
 
 struct ScriptedForge {
@@ -409,6 +413,20 @@ impl cidf::http::Http for ForgeHttp {
                 Ok(answer(request, 200, json!(items)))
             }
             (false, ["runs"]) => {
+                if let Some(sha) = q.get("head_sha").cloned() {
+                    let call = {
+                        let c = state.runs_listing_calls.entry(sha.clone()).or_insert(0);
+                        *c += 1;
+                        *c
+                    };
+                    if state.runs_fail_on_call.get(&sha) == Some(&call) {
+                        return Ok(answer(
+                            request,
+                            500,
+                            json!({"message": "unreadable on purpose"}),
+                        ));
+                    }
+                }
                 if state.runs_unreadable_sha.is_some()
                     && state.runs_unreadable_sha.as_deref() == q.get("head_sha").map(String::as_str)
                 {
@@ -2224,6 +2242,11 @@ fn the_checks_of_a_batch_whose_queue_run_is_gone_are_cancelled_and_no_others() {
             .or_default()
             .push(("queue".to_owned(), format!("in batch queue-batch/{r}")));
     }
+    // The dead batch's checks are read (their jobs present in the snapshot);
+    // the batches that stay are never listed for their jobs.
+    script
+        .jobs
+        .insert(11, vec![job_json(111, 11, "ci", "running")]);
     script
         .runs
         .push(run_json(15, "ci.yml", "success", &bref(1), &tip));
@@ -2346,7 +2369,7 @@ fn an_unreadable_listing_keeps_the_dead_batch_ref() {
         }
         let sink = TestSink::default();
         let clock = FakeClock::new();
-        let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
         let _ = q.process(&["a".to_owned()]);
         assert!(
             f.origin_refs()
@@ -2355,7 +2378,114 @@ fn an_unreadable_listing_keeps_the_dead_batch_ref() {
             "{unreadable}: an unreadable listing keeps the dead batch's ref: {:?}",
             f.origin_refs()
         );
+        // The kept outcomes above are what the snapshot decides. (How often this
+        // same commit is listed for the round's own verdicts afterwards is the
+        // poll's business, not the dead batch's.)
     }
+}
+
+/// A failed snapshot listing, and a still-going run whose jobs listing is
+/// EMPTY (or missing): both keep the dead batch's ref. Deciding on the cancel's
+/// listing plus two later re-reads let a later failure or an empty answer
+/// permit the deletion.
+#[test]
+fn a_failed_snapshot_or_empty_jobs_keeps_the_dead_batch_ref() {
+    for mode in ["snapshot-fails", "empty-jobs"] {
+        let f = Fixture::new();
+        let tip = f.add_queue("a", "a.txt", 1);
+        let lander = f.lander("ok");
+        git_in(
+            &f.work,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{tip}:refs/heads/queue-batch/100-1"),
+            ],
+        );
+        let mut script = Script::default();
+        script.runs = vec![
+            dispatched_json(11, "ci.yml", "running", "queue-batch/100-1", &tip),
+            run_json(15, "ci.yml", "success", &bref(1), &tip),
+        ];
+        script
+            .branch_heads
+            .insert("queue-batch/100-1".to_owned(), tip.clone());
+        script.by_sha_statuses.insert(
+            tip.clone(),
+            vec![("queue".to_owned(), "in batch queue-batch/100-1".to_owned())],
+        );
+        script.run_by_id.insert(
+            100,
+            run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
+        );
+        if mode == "snapshot-fails" {
+            // The (only) snapshot listing of the dead batch's commit fails.
+            script.runs_fail_on_call.insert(tip.clone(), 1);
+        }
+        // "empty-jobs": run 11 is still going and no jobs are seeded for it, so
+        // its jobs listing answers successfully EMPTY.
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+        let _ = q.process(&["a".to_owned()]);
+        assert!(
+            f.origin_refs()
+                .iter()
+                .any(|r| r.contains("queue-batch/100-1")),
+            "{mode}: a {mode} snapshot keeps the dead batch's ref: {:?}",
+            f.origin_refs()
+        );
+        if mode == "snapshot-fails" {
+            assert!(
+                forge.with(|s| s.cancelled.clone()).is_empty(),
+                "nothing cancels on an unreadable snapshot"
+            );
+        }
+    }
+}
+
+/// Sibling of the snapshot rule: pruning a stale batch on an unreadable runs
+/// listing (which reads as no verdict) must keep the ref too.
+#[test]
+fn an_unreadable_listing_keeps_a_stale_batch_from_pruning() {
+    let f = Fixture::new();
+    git_in(&f.work, &["checkout", "-q", "-B", "old1", "main"]);
+    write(&f.work.join("old1.txt"), "x\n");
+    git_in(&f.work, &["add", "-A"]);
+    git_in_env(
+        &f.work,
+        &["commit", "-q", "-m", "old1"],
+        &[
+            ("GIT_AUTHOR_DATE", "2024-01-01T00:00:00 +0000"),
+            ("GIT_COMMITTER_DATE", "2024-01-01T00:00:00 +0000"),
+        ],
+    );
+    let old1 = git_in(&f.work, &["rev-parse", "HEAD"]);
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{old1}:refs/heads/queue-batch/111-1"),
+        ],
+    );
+    let lander = f.lander("ok");
+    let mut script = Script::default();
+    script.runs_unreadable_sha = Some(old1.clone());
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &lander);
+    cfg.batch_max_age = 100;
+    let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg);
+    q.prune_stale_batches();
+    assert!(
+        f.origin_ref("refs/heads/queue-batch/111-1").is_some(),
+        "an unreadable listing is no proof the batch ended: {:?}",
+        f.origin_refs()
+    );
 }
 
 #[test]

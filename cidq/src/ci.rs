@@ -859,29 +859,41 @@ fn full_ref(batch_ref: &str) -> String {
 /// wrote (`in batch <batch_ref>`) stands on that commit. A refused cancel is only said, as its
 /// [`cidn::Notice`]. With no batch ref nothing is cancelled. Returns the notices said.
 pub fn cancel_runs(api: &dyn Api, repo: &RepoId, sha: &str, batch_ref: &str) -> Vec<cidn::Notice> {
-    cancel_runs_workflows(api, repo, sha, batch_ref, &[])
+    cancel_runs_workflows(api, repo, sha, batch_ref, &[], None)
 }
 
 /// [`cancel_runs`] narrowed to runs of one of `workflows` (empty: every workflow but `queue.yml`). The
 /// queue's own workflow is never a batch check to cancel, listed or not.
+#[allow(clippy::too_many_arguments)]
 pub fn cancel_runs_workflows(
     api: &dyn Api,
     repo: &RepoId,
     sha: &str,
     batch_ref: &str,
     workflows: &[String],
+    snapshot: Option<&[Run]>,
 ) -> Vec<cidn::Notice> {
     if batch_ref.is_empty() {
         return Vec::new();
     }
     let mut said = Vec::new();
-    let Some(runs) = runs_on(api, repo, sha) else {
-        return said;
+    // `snapshot` is the caller's one listing of this commit: deciding twice over
+    // two listings read what no single moment proves. `None` asks once here.
+    let listed;
+    let runs: &[Run] = match snapshot {
+        Some(r) => r,
+        None => match runs_on(api, repo, sha) {
+            Some(r) => {
+                listed = r;
+                &listed
+            }
+            None => return said,
+        },
     };
     if !branch_at(api, repo, sha, batch_ref) || !ours(api, repo, sha, batch_ref) {
         return said;
     }
-    for run in runs_of(&runs, batch_ref, workflows) {
+    for run in runs_of(runs, batch_ref, workflows) {
         if is_finished(&run.status) {
             continue;
         }
