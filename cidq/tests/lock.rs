@@ -120,10 +120,25 @@ impl Fixture {
 #[test]
 fn two_readers_both_seeing_no_lock_only_one_wins() {
     let f = Fixture::new();
+    // Each thread works in its own checkout of the same origin: the lock
+    // commit is made in the working folder, and sharing one folder raced
+    // the two commits (and, before the enum, the shared scratch ref).
+    let mut works = Vec::new();
+    for name in ["w10", "w20"] {
+        let dir = f.origin.parent().unwrap().join(name);
+        git_in(f.origin.parent().unwrap(), &["init", "-q", name]);
+        git_in(&dir, &["fetch", "-q", f.origin.to_str().unwrap(), "main"]);
+        git_in(&dir, &["checkout", "-q", "-b", "main", "FETCH_HEAD"]);
+        git_in(
+            &dir,
+            &["remote", "add", "origin", f.origin.to_str().unwrap()],
+        );
+        works.push(dir);
+    }
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
     let mut handles = Vec::new();
-    for me in ["10", "20"] {
-        let gitq = f.gitq();
+    for (me, work) in ["10", "20"].into_iter().zip(works) {
+        let gitq = Gitq::in_dir(&work, "");
         let barrier = barrier.clone();
         handles.push(std::thread::spawn(move || {
             let mut run = Stub::new(&["10", "20"], &[]);
