@@ -235,6 +235,8 @@ struct Script {
     dispatch_refused: bool,
     /// The next dispatches answered `502` without reaching the forge.
     dispatch_drops: u32,
+    /// Every dispatch of this workflow is answered `502`, and no listing shows a run of it.
+    dispatch_silent: String,
     /// The next dispatches the forge takes and then answers `502`: the run is there, the answer
     /// is lost.
     dispatch_answers_lost: u32,
@@ -583,6 +585,9 @@ impl cidf::http::Http for ForgeHttp {
             (true, ["workflows", wf, "dispatches"]) => {
                 if state.dispatch_refused {
                     return Ok(answer(request, 500, json!({"message": "refused"})));
+                }
+                if state.dispatch_silent == *wf {
+                    return Ok(answer(request, 502, json!({"message": "bad gateway"})));
                 }
                 if state.dispatch_drops > 0 {
                     state.dispatch_drops -= 1;
@@ -1913,6 +1918,34 @@ fn shadow_dispatched_only_on_red() {
         "the shadow check still has the branch it was started on"
     );
     assert!(f2.origin_ref("refs/heads/queue-rejected/a").is_some());
+}
+
+/// A shadow check whose start got no answer may run all the same: the red batch keeps head and record.
+#[test]
+fn a_shadow_check_of_unknown_start_keeps_the_batch() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let mut script = Script::default();
+    script.runs = vec![run_json(7, "ci.yml", "failure", &bref(1), &tip)];
+    script
+        .jobs
+        .insert(7, vec![job_json(71, 7, "build", "failure")]);
+    script.logs.insert(71, REAL_FAIL.to_owned());
+    script.dispatch_silent = "verify.yml".to_owned();
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &lander);
+    cfg.shadow_workflows = "verify.yml".to_owned();
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg);
+    assert!(drain_round(&mut q, &["a".to_owned()]));
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
+    for name in [
+        format!("refs/heads/{}", bref(1)),
+        format!("refs/queue-batches/{}", bref(1)),
+    ] {
+        assert!(f.origin_ref(&name).is_some(), "{name}");
+    }
 }
 
 #[test]

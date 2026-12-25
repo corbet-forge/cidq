@@ -981,7 +981,7 @@ impl<'a> QueueRun<'a> {
                 ));
             } else {
                 self.say_line(&format!(
-                    "queue: the batch ref {batch_ref} stays: its going runs were cancelled above; the next pass deletes it once they have finished"
+                    "queue: the batch ref {batch_ref} stays: a cancel was asked for its going runs, see above; the next pass deletes it once they have finished"
                 ));
             }
             return;
