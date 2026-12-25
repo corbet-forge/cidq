@@ -61,6 +61,32 @@ pub(crate) fn failures(state: &Path) -> HashMap<(String, String), u32> {
     out
 }
 
+/// The reason word recorded for `(name, chain tip)` in `fails` (the origin's word after
+/// `settle:<round>:`, empty when there is none): what the queue actually said, kept so a
+/// chain set aside for no verdict is not reported as red.
+pub(crate) fn failure_word(state: &Path, name: &str, tip: &str) -> String {
+    let mut word = String::new();
+    for line in read(&state.join("fails")).lines() {
+        let mut fields = line.split('\t');
+        let (Some(n), Some(t), _, Some(origin)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if n == name && t == tip {
+            if let Some(w) = origin
+                .strip_prefix("settle:")
+                .and_then(|rest| rest.rsplit_once(':'))
+                .map(|(_, w)| w)
+                .filter(|w| !w.is_empty() && *w != "red")
+            {
+                word = w.to_owned();
+            }
+        }
+    }
+    word
+}
+
 /// The `(name, chain tip)` whose own entry was red on the main tip `main`.
 pub(crate) fn red_on(state: &Path, main: &str) -> HashSet<(String, String)> {
     read(&state.join("red"))
@@ -289,8 +315,8 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
         if words.contains(&REASON_RED) {
             at_fault.push(&row.tag);
         } else if words.iter().any(|w| HELD_WORDS.contains(w)) {
-            held_words.push(&row.tag);
             let why = words.join("+");
+            held_words.push((&row.tag, why.clone()));
             spared.push((row, why));
         } else {
             let why = if words.is_empty() {
@@ -336,7 +362,10 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
     let origin = format!("settle:{round}");
     let fails: String = read(&state.join("fails"))
         .lines()
-        .filter(|line| line.split('\t').nth(3) != Some(origin.as_str()))
+        .filter(|line| {
+            let o = line.split('\t').nth(3).unwrap_or("");
+            o != origin && !o.starts_with(&format!("{origin}:"))
+        })
         .map(|line| format!("{line}\n"))
         .collect();
     write(replace(&state.join("fails"), &fails))?;
@@ -355,8 +384,12 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
             .collect();
         write(record_failure(state, &chains, sure, &origin))?;
     }
-    // Held by word: weight two whatever the bundle, so the tip is set aside until it changes.
-    for tag in held_words {
+    // Held by word: weight two whatever the bundle, so the tip is set aside until it
+    // changes. The word the queue wrote rides in the origin, so the reason is kept
+    // and printed as itself, never as "red twice". The explicit retry is the existing
+    // one for a held tip: clear its `fails` lines (and take it out of `skip`), then
+    // run a round again — no new command.
+    for (tag, word) in held_words {
         let chains: Vec<(String, String)> = members
             .lines()
             .filter_map(|line| {
@@ -366,7 +399,8 @@ fn settle_round(cfg: &SettleConfig, round: &str) -> Result<String, (i32, String)
                     .flatten()
             })
             .collect();
-        write(record_failure_held(state, &chains, true, true, &origin))?;
+        let at = format!("{origin}:{word}");
+        write(record_failure_held(state, &chains, true, true, &at))?;
     }
     if !held.is_empty() {
         write(append_text(&state.join("held"), &held))?;

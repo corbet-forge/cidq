@@ -1190,7 +1190,20 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>, round: &str, dry: bool, now_lab
         return 2;
     }
     for c in &aside {
-        left(&c.name, "set aside: red twice at this tip");
+        let word = ledger::failure_word(&cfg.state_dir, &c.name, &c.tip);
+        if word == crate::batch::REASON_NO_VERDICT {
+            // The real reason, kept from the settle: no verdict, and the explicit
+            // retry is the existing one — push the ref again (for the queue) / clear
+            // its `fails` lines here and run a round again. No new command.
+            left(
+                &c.name,
+                "set aside: no verdict at this tip (push it again to retry)",
+            );
+        } else if word.is_empty() {
+            left(&c.name, "set aside: red twice at this tip");
+        } else {
+            left(&c.name, &format!("set aside: {word} at this tip"));
+        }
     }
 
     let retries = Retry::from_env(get);

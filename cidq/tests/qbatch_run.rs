@@ -1020,6 +1020,26 @@ fn a_held_rejection_holds_its_tip_until_it_changes() {
         assert!(r.names("sent").is_empty(), "{word}: {:?}", r.names("sent"));
         let out = r.read(&r.state.join("out"));
         assert!(out.contains("set aside"), "{word}: {out}");
+        // The real reason is kept and printed, never said as "red twice".
+        if word == "no-verdict" {
+            assert!(
+                out.contains("set aside: no verdict at this tip (push it again to retry)"),
+                "{out}"
+            );
+            assert!(!out.contains("red twice"), "{out}");
+            // The retry is explicit: clearing the recorded weight, as removing the
+            // chain from `skip` would, takes the same tip again.
+            let fails = r.read(&r.state.join("fails"));
+            let kept: String = fails
+                .lines()
+                .filter(|l| !l.starts_with("chain-a\t"))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            std::fs::write(r.state.join("fails"), kept).unwrap();
+            assert_eq!(r.round("r2b"), 0);
+            assert_eq!(r.names("sent"), vec!["chain-a"], "{word}");
+            return;
+        }
         let repaired = r.chain("chain-a", &[("a.nix", "a2\n")]);
         r.summary(&[("chain-a".to_owned(), repaired, "alice")]);
         assert_eq!(r.round("r3"), 0);
