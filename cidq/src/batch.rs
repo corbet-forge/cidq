@@ -48,6 +48,11 @@ pub const REASONS: &str = "refs/queue-reasons";
 /// is built, beside the `in batch` statuses). This record is the one source
 /// for whose batch a ref is; deleting a batch ref needs it.
 pub const BATCHES_REFS: &str = "refs/queue-batches";
+/// The tree of a batch which was judged red: `<TRIED>/<tree>`, pointing at the batch. Only `cidq run` reads it, so as
+/// not to try the same again on the same red main; `refs/verdicts` stays what it is to everybody: green.
+pub(crate) const TRIED: &str = "refs/tried";
+/// Where a fetch puts [`TRIED`].
+pub(crate) const TRIED_HERE: &str = "refs/remotes/tried";
 
 /// The one word of [`REASONS`] which lies in the change itself; every other says where main or the queue stood,
 /// or (`generator`) leaves open which of them failed.
@@ -183,7 +188,7 @@ impl<'a> Batch<'a> {
         }
     }
 
-    /// The shell's `fetch`: prune, and mirror every head to its remote-tracking ref.
+    /// The shell's `fetch`: prune, and mirror every head to its remote-tracking ref; the marks of [`TRIED`] too.
     pub fn fetch(&self) -> i32 {
         self.git.run(&[
             "fetch",
@@ -191,6 +196,7 @@ impl<'a> Batch<'a> {
             "--prune",
             "origin",
             "+refs/heads/*:refs/remotes/origin/*",
+            &format!("+{TRIED}/*:{TRIED_HERE}/*"),
         ])
     }
 

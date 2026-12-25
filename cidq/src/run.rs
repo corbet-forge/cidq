@@ -11,7 +11,7 @@
 //! or a rejection whose reason the forge did not take.
 //! The lander is `$QUEUE_LAND_CMD`, invoked as `sh -c '<cmd> "$1"' -- <sha>` so an arbitrary command string with
 //! arguments works exactly as the shell's `$QUEUE_LAND_CMD "$sha"`.
-use crate::batch::{Batch, BatchConfig, BATCHES_REFS};
+use crate::batch::{Batch, BatchConfig, BATCHES_REFS, TRIED, TRIED_HERE};
 use crate::ci::{self, CiVerdict, Clock, SettleOutcome, SystemClock, WaitOutcome};
 use crate::gitproc::Git;
 use crate::http::connect;
@@ -19,7 +19,7 @@ use crate::lock::{Gitq, Holder, Run as LockRun};
 use crate::verdict;
 use cidf::http::{Client, Redirects, Settings};
 use cidf::{Api, Forge, Kind, NewDispatch, RepoId, RunStatus, Token};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -1450,10 +1450,10 @@ impl<'a> QueueRun<'a> {
             }
             return out;
         };
-        println!(
+        self.say_line(&format!(
             "queue: {} not tried any more in this run: {why}",
             refs.join(" ")
-        );
+        ));
         self.state.fault = true;
         RoundOutcome {
             fault: true,
@@ -1624,7 +1624,9 @@ impl<'a> QueueRun<'a> {
         let vref = self.verdict_ref(&tree);
         if let Some(left) = self.state.red_main_tries {
             // What was red on this very main is red on it still.
-            if vref.as_ref().is_some_and(|v| self.batch_red(v)) {
+            if self.tried_ref(&tree).is_some_and(|v| self.batch_red(&v)) {
+                // No batch was made, so the one more beyond the hold budget is still open.
+                self.state.over_budget = false;
                 return out;
             }
             self.state.red_main_tries = Some(left - 1);
@@ -1869,7 +1871,7 @@ impl<'a> QueueRun<'a> {
             out.fold(self.again_on_the_new_main(&kept));
             return out;
         }
-        self.set_verdict_ref(&tree, &sha);
+        self.mark_tried(&tree, &sha);
         let short: String = base.chars().take(7).collect();
         let alone = kept.len() == 1;
         match self.main_is_red(&base) {
@@ -2051,8 +2053,9 @@ impl<'a> QueueRun<'a> {
     }
 
     /// Main is red. An entry may repair it, alone or together with others, so at most two batches are made: the newest
-    /// entry which was not tried alone on this commit of main, then all of them together, unless just these were red on it
-    /// before. Nothing is rejected, and the next push begins again.
+    /// entry which was not tried alone on this commit of main, then the oldest such, so that new ones never keep an old
+    /// one from its turn. Where only one is left or none, all of them together, unless just these were red on it before.
+    /// Nothing is rejected, and the next push begins again.
     fn on_a_red_main(&mut self, refs: &[String]) -> RoundOutcome {
         let mut out = RoundOutcome::default();
         self.state.main_red = true;
@@ -2064,10 +2067,26 @@ impl<'a> QueueRun<'a> {
             "--format=%(refname:strip=4)",
             "refs/remotes/origin/queue/",
         ]);
-        for entry in newest_first.lines() {
-            out.fold(self.process_batch(&[entry.to_owned()]));
-            if out.fault || !out.kept.is_empty() || !self.state.tried.is_empty() {
-                break;
+        let mut waiting: VecDeque<&str> = newest_first.lines().collect();
+        for newest in [true, false] {
+            let made = self.state.tried.len();
+            while out.kept.is_empty() && self.state.tried.len() == made {
+                let next = if newest {
+                    waiting.pop_front()
+                } else {
+                    waiting.pop_back()
+                };
+                let Some(entry) = next else {
+                    break;
+                };
+                let one = self.process_batch(&[entry.to_owned()]);
+                let stopped = one.fault && self.state.tried.len() == made;
+                out.fold(one);
+                // No time left, or the forge does not answer: the next entry would fare no better.
+                if stopped {
+                    self.state.red_main_tries = None;
+                    return out;
+                }
             }
         }
         if out.kept.is_empty() && refs.len() > 1 {
@@ -2199,10 +2218,50 @@ impl<'a> QueueRun<'a> {
             .is_some_and(|runs| ci::batch_red(&runs, &self.cfg.ci_list()))
     }
 
-    /// `sha` holds the last verdict on this tree, green or red: whoever reads the ref reads the runs of that commit.
+    /// The checks of `sha` made this tree green; a mark that it was red goes.
     fn set_verdict_ref(&self, tree: &str, sha: &str) {
-        let spec = format!("+{sha}:refs/verdicts/{tree}");
-        let _ = self.gitq_quiet(&["push", "-q", "origin", &spec]);
+        let green = format!("+{sha}:refs/verdicts/{tree}");
+        let red = self.tried_ref(tree).map(|_| format!(":{TRIED}/{tree}"));
+        let mut push = vec!["push", "-q", "origin", &green];
+        push.extend(red.as_deref());
+        let _ = self.gitq_quiet(&push);
+    }
+
+    /// The batch of this tree which was red, as of the last fetch.
+    fn tried_ref(&self, tree: &str) -> Option<String> {
+        let mark = format!("{TRIED_HERE}/{tree}");
+        let (code, out) = self.git.capture(&["rev-parse", "--verify", "-q", &mark]);
+        (code == 0).then(|| out.trim().to_owned())
+    }
+
+    fn mark_tried(&self, tree: &str, sha: &str) {
+        let spec = format!("+{sha}:{TRIED}/{tree}");
+        if self.gitq_quiet(&["push", "-q", "origin", &spec]) != 0 {
+            self.say_line(&format!(
+                "queue: {TRIED}/{tree} cannot be written: on a red main the next run tries the same again"
+            ));
+        }
+    }
+
+    /// Main moved: what was red on another commit of it says nothing any more. A mark whose batch holds this very
+    /// commit of main stays.
+    fn delete_old_marks(&self, main: &str) {
+        let (code, out) = self.git.capture(&[
+            "for-each-ref",
+            "--format=%(refname:strip=3)",
+            "--no-contains",
+            main,
+            TRIED_HERE,
+        ]);
+        let old: Vec<String> = out.lines().map(|t| format!(":{TRIED}/{t}")).collect();
+        if code != 0 || old.is_empty() {
+            return;
+        }
+        let mut push = vec!["push", "-q", "origin"];
+        push.extend(old.iter().map(String::as_str));
+        if self.gitq_quiet(&push) != 0 {
+            self.say_line(&format!("queue: old marks under {TRIED} cannot be deleted"));
+        }
     }
 
     /// Take over what the forge refused of the batch: the round fails.
@@ -2339,13 +2398,14 @@ impl<'a> QueueRun<'a> {
         out
     }
 
-    /// What got no verdict on another main is tried in its old place again.
+    /// What got no verdict on another main is tried in its old place again, and what was red on it is forgotten.
     fn forget_lost_after_a_new_main(&mut self) {
         let Some(main) = self.main_tip() else {
             return;
         };
         if main != self.state.lost_main {
             self.state.lost.clear();
+            self.delete_old_marks(&main);
             self.state.lost_main = main;
         }
     }
