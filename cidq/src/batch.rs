@@ -595,13 +595,6 @@ impl<'a> Batch<'a> {
         &self.refused
     }
 
-    /// Whether the last [`Batch::build`] handed everything either into the batch, out
-    /// of the queue, or into `queue-rejected/`: no rejection was refused on the way.
-    pub fn build_ok(&mut self, refs: &[String]) -> bool {
-        let _ = self.build(refs);
-        self.refused.is_empty()
-    }
-
     /// Record a rejection the forge refused during a build.
     fn refuse(&mut self, entry: &str) {
         if !self.refused.iter().any(|e| e == entry) {
@@ -611,7 +604,7 @@ impl<'a> Batch<'a> {
 
     /// `build REF...`: the batch on branch `batch`, signed refs first. Returns the kept refs in batch
     /// order. Conflicting refs are rejected; a ref main already holds is dropped. A rejection the
-    /// forge refuses is handed up through [`Batch::build_refused`] (see [`Batch::build_ok`]).
+    /// forge refuses is handed up through [`Batch::build_refused`].
     pub fn build(&mut self, refs: &[String]) -> Vec<String> {
         self.refused.clear();
         let _ = self

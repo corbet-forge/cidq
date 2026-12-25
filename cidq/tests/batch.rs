@@ -1061,10 +1061,13 @@ fn a_refused_rejection_inside_build_is_failure_not_success() {
     let sink = TestSink::default();
     let mut b = f.batch(&sink, signed_cfg());
     // sig2 cannot fast-forward onto sig1: it is rejected, but the forge refuses the rename.
-    assert!(
-        !b.build_ok(&["sig1".to_owned(), "sig2".to_owned()]),
+    let kept = b.build(&["sig1".to_owned(), "sig2".to_owned()]);
+    assert_eq!(
+        b.build_refused(),
+        ["sig2"],
         "a refused rejection is handed up through the build, not emptiness as success"
     );
+    assert_eq!(kept, ["sig1"], "the kept entry still builds: {kept:?}");
     assert!(f.origin_ref("refs/heads/queue/sig2").is_some());
     assert!(f.origin_ref("refs/heads/queue-rejected/sig2").is_none());
     assert!(
@@ -1072,11 +1075,15 @@ fn a_refused_rejection_inside_build_is_failure_not_success() {
         "{}",
         sink.joined()
     );
-    // And without the refusal the same build is success (sig2 rejected and gone).
+    // And without the refusal the same build asks for no refusal (sig2 rejected and gone).
     let f2 = signed_fixture();
     let sink2 = TestSink::default();
     let mut b2 = f2.batch(&sink2, signed_cfg());
-    assert!(b2.build_ok(&["sig1".to_owned(), "sig2".to_owned()]));
+    let kept2 = b2.build(&["sig1".to_owned(), "sig2".to_owned()]);
+    assert!(
+        b2.build_refused().is_empty(),
+        "no refusal without one: {kept2:?}"
+    );
     assert!(f2.origin_ref("refs/heads/queue-rejected/sig2").is_some());
 }
 

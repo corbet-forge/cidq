@@ -19,14 +19,6 @@
 //! | `protection_body` | the raw body for `protection_status` |
 //! | `patch_status` | when set, every `PATCH` answers this status (default 200) |
 //! | `patch_fail_after` | when set, the first `patch_fail_after` `PATCH`es answer 200 and later ones answer `patch_status` (so an open can succeed and the close fail) |
-//! | `queue_refs` | JSON value (array or single object) returned by `GET /api/v1/repos/<o>/<n>/git/refs/heads/queue/` |
-//! | `queue_refs_status` | when set, `GET .../git/refs/heads/queue/` answers this status with `queue_refs_body` (default empty) |
-//! | `queue_refs_body` | the raw body for `queue_refs_status` |
-//! | `commits` | an object from a commit sha to the JSON object returned by `GET /api/v1/repos/<o>/<n>/git/commits/<sha>` |
-//! | `commits_status` | when set, every `GET .../git/commits/<sha>` answers this status with `commits_body` (default empty) |
-//! | `commits_body` | the raw body for `commits_status` |
-//! | `commit_statuses` | an object from a commit sha to a status code for that commit |
-//! | `commit_bodies` | an object from a commit sha to the raw body for `commit_statuses[sha]` |
 //! | `run_by_id` | an object from a run id to the run object `GET actions/runs/<id>` answers (absent: 404, gone) |
 //! | `run_by_id_status` | when set, `GET actions/runs/<id>` answers this status with `run_by_id_body` |
 //! | `jobs` | an object from a run id to the list of job objects `GET actions/runs/<id>/jobs` answers |
@@ -144,43 +136,6 @@ fn is_protection_path(target: &str) -> bool {
         && segments[3] == "repos"
         && segments[6] == "branch_protections"
         && !segments[7].is_empty()
-}
-
-/// Whether `path` names the queue ref listing: `/api/v1/repos/<o>/<n>/git/refs/heads/queue/`.
-fn is_queue_refs_path(path: &str) -> bool {
-    let segments: Vec<&str> = path.split('/').collect();
-    segments.len() == 11
-        && segments[0].is_empty()
-        && segments[1] == "api"
-        && segments[2] == "v1"
-        && segments[3] == "repos"
-        && !segments[4].is_empty()
-        && !segments[5].is_empty()
-        && segments[6] == "git"
-        && segments[7] == "refs"
-        && segments[8] == "heads"
-        && segments[9] == "queue"
-        && segments[10].is_empty()
-}
-
-/// The commit sha from `/api/v1/repos/<o>/<n>/git/commits/<sha>`, if `path` matches.
-fn commit_sha_from_path(path: &str) -> Option<&str> {
-    let segments: Vec<&str> = path.split('/').collect();
-    if segments.len() == 9
-        && segments[0].is_empty()
-        && segments[1] == "api"
-        && segments[2] == "v1"
-        && segments[3] == "repos"
-        && !segments[4].is_empty()
-        && !segments[5].is_empty()
-        && segments[6] == "git"
-        && segments[7] == "commits"
-        && !segments[8].is_empty()
-    {
-        Some(segments[8])
-    } else {
-        None
-    }
 }
 
 fn answer(
@@ -336,44 +291,6 @@ fn answer(
             "200 OK",
             json!({"total_count": all.len(), "workflow_runs": shown}).to_string(),
         );
-    }
-    if method == "GET" && is_queue_refs_path(path) {
-        if let Some(status) = script.get("queue_refs_status").and_then(Value::as_u64) {
-            let body = script
-                .get("queue_refs_body")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            return (reason(status), body.to_owned());
-        }
-        if let Some(refs) = script.get("queue_refs") {
-            return ("200 OK", refs.to_string());
-        }
-    }
-    if method == "GET" {
-        if let Some(sha) = commit_sha_from_path(path) {
-            if let Some(status) = script.get("commits_status").and_then(Value::as_u64) {
-                let body = script
-                    .get("commits_body")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                return (reason(status), body.to_owned());
-            }
-            if let Some(status) = script
-                .get("commit_statuses")
-                .and_then(|m| m.get(sha))
-                .and_then(Value::as_u64)
-            {
-                let body = script
-                    .get("commit_bodies")
-                    .and_then(|m| m.get(sha))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                return (reason(status), body.to_owned());
-            }
-            if let Some(commit) = script.get("commits").and_then(|m| m.get(sha)) {
-                return ("200 OK", commit.to_string());
-            }
-        }
     }
     if is_protection_path(target) {
         if method == "GET" {
@@ -745,95 +662,5 @@ mod tests {
         if std::env::var_os("FAKEFORGE_MAIN_CHILD").is_some() {
             main();
         }
-    }
-
-    #[test]
-    fn queue_refs_endpoint_serves_array_object_and_configured_status() {
-        let arr_script = json!({
-            "token": "tok",
-            "queue_refs": [{"ref": "refs/heads/queue/a/b", "object": {"sha": "abc"}}]
-        });
-        let path = "/api/v1/repos/o/r/git/refs/heads/queue/";
-        assert_eq!(
-            answer(&arr_script, "GET", path, "", b"").0,
-            "401 Unauthorized"
-        );
-        let (status, body) = answer(&arr_script, "GET", path, "token tok", b"");
-        assert_eq!(status, "200 OK");
-        let parsed: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(parsed[0]["object"]["sha"], "abc");
-
-        let obj_script = json!({
-            "queue_refs": {"ref": "refs/heads/queue/a/b", "object": {"sha": "def"}}
-        });
-        let (status, body) = answer(&obj_script, "GET", path, "", b"");
-        assert_eq!(status, "200 OK");
-        let parsed: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(parsed["object"]["sha"], "def");
-
-        let err_script = json!({"queue_refs_status": 502, "queue_refs_body": "bad"});
-        assert_eq!(
-            answer(&err_script, "GET", path, "", b""),
-            ("502 Bad Gateway", "bad".to_owned())
-        );
-
-        let nf_script = json!({"queue_refs_status": 404});
-        assert_eq!(
-            answer(&nf_script, "GET", path, "", b""),
-            ("404 Not Found", String::new())
-        );
-    }
-
-    #[test]
-    fn git_commits_endpoint_serves_commit_and_configured_errors() {
-        let script = json!({
-            "token": "tok",
-            "commits": {"aaa": {"commit": {"committer": {"date": "2026-01-01T00:00:00Z"}}}},
-            "commit_statuses": {"bbb": 500},
-            "commit_bodies": {"bbb": "boom"}
-        });
-        assert_eq!(
-            answer(&script, "GET", "/api/v1/repos/o/r/git/commits/aaa", "", b"").0,
-            "401 Unauthorized"
-        );
-        let (status, body) = answer(
-            &script,
-            "GET",
-            "/api/v1/repos/o/r/git/commits/aaa",
-            "token tok",
-            b"",
-        );
-        assert_eq!(status, "200 OK");
-        let parsed: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(
-            parsed["commit"]["committer"]["date"],
-            "2026-01-01T00:00:00Z"
-        );
-        assert_eq!(
-            answer(
-                &script,
-                "GET",
-                "/api/v1/repos/o/r/git/commits/bbb",
-                "token tok",
-                b""
-            ),
-            ("500 Internal Server Error", "boom".to_owned())
-        );
-        assert_eq!(
-            answer(
-                &script,
-                "GET",
-                "/api/v1/repos/o/r/git/commits/missing",
-                "token tok",
-                b""
-            )
-            .0,
-            "404 Not Found"
-        );
-        let down = json!({"commits_status": 502, "commits_body": "gw"});
-        assert_eq!(
-            answer(&down, "GET", "/api/v1/repos/o/r/git/commits/aaa", "", b""),
-            ("502 Bad Gateway", "gw".to_owned())
-        );
     }
 }
