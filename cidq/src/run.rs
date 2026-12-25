@@ -1598,26 +1598,25 @@ impl LockRun for QueueRun<'_> {
         self.run_active(run_id)
     }
 
-    fn say_unreadable_holder(&mut self, holder: &str, sha: &str) {
-        if sha.is_empty() && holder.is_empty() {
-            // A shared lock whose holder text is empty: the commit was seen, so the
-            // leased delete names it exactly as for any unreadable shared holder.
+    fn say_unreadable_holder(&mut self, unreadable: &crate::lock::UnreadableLock) {
+        let commit = &unreadable.commit;
+        if commit.is_empty() {
+            // A per-id lock: no commit was read for it, so the message
+            // names the run whose lock it is, from the reason.
             println!(
-                "queue: the shared lock (commit {sha}) cannot be read (its end is not proven), so it stays; \
-                 if you have proven yourself that its holder stopped, delete it by its lease: \
-                 git push origin --force-with-lease=refs/meta/queue-lock:{sha} :refs/meta/queue-lock"
-            );
-        } else if sha.is_empty() {
-            println!(
-                "queue: the lock of run {holder} cannot be read (its end is not proven), so it stays; \
-                 if you have proven yourself that run {holder} stopped, delete it by its lease: \
-                 git push origin --force-with-lease=refs/queue-lock/{holder}:<its-tip> :refs/queue-lock/{holder}"
+                "queue: {why} (its end is not proven), so it stays; \
+                 if you have proven yourself that its run stopped, delete it by its lease: \
+                 git push origin --force-with-lease=refs/meta/queue-lock:<its-commit> :refs/meta/queue-lock",
+                why = unreadable.why
             );
         } else {
+            // The message always holds the full commit, for the shared lock
+            // and for a held one alike.
             println!(
-                "queue: the lock held by run {holder} (commit {sha}) cannot be read (its end is not proven), so it stays; \
-                 if you have proven yourself that run {holder} stopped, delete it by its lease: \
-                 git push origin --force-with-lease=refs/meta/queue-lock:{sha} :refs/meta/queue-lock"
+                "queue: the lock (commit {commit}) cannot be read ({why}; its end is not proven), so it stays; \
+                 if you have proven yourself that its holder stopped, delete it by its lease: \
+                 git push origin --force-with-lease=refs/meta/queue-lock:{commit} :refs/meta/queue-lock",
+                why = unreadable.why
             );
         }
     }

@@ -42,7 +42,7 @@ pub trait Run {
     fn active(&mut self, run_id: &str) -> bool;
     /// Say why a holder whose end cannot be read keeps the lock, naming the holder and
     /// the exact command an operator uses after proving himself that it stopped.
-    fn say_unreadable_holder(&mut self, _holder: &str, _sha: &str) {}
+    fn say_unreadable_holder(&mut self, _unreadable: &UnreadableLock) {}
     /// The clock in seconds. `QUEUE_NOW` (seconds) overrides the system clock; anything unparseable is ignored.
     fn now(&mut self) -> i64 {
         env_now(&|name| std::env::var(name).ok())
@@ -147,43 +147,67 @@ impl Gitq {
         let _ = self.run(&["push", "-q", &lease, "origin", &dst]);
     }
 
-    /// The shared lock's `(sha, holder)` now on the origin: `None` when there is none or it cannot
-    /// be read whole. The holder is the commit message's first line; an EMPTY holder text is kept
-    /// as `(sha, "")`, never `None` — the commit was still seen, so the caller can name it and its
-    /// leased delete instead of failing every create for ever in silence.
-    fn shared_lock(&self) -> Option<(String, String)> {
+    /// Read the shared lock now on the origin as one enum: [`SharedLock::Free`]
+    /// (no such ref), [`SharedLock::Held`] (its commit read, holder named by
+    /// its message's first line), or [`SharedLock::Unreadable`] (the commit
+    /// was seen but its holder could not be read whole — the full commit is
+    /// always named, so the leased delete can name it exactly). Only `Free`
+    /// leads to a creation. The holder commit is fetched by commit into no
+    /// shared local ref, so two readers never overwrite each other's read.
+    fn shared_lock(&self) -> SharedLock {
         let (code, out) = self.capture(&["ls-remote", "origin", SHARED_REF]);
         if code != 0 {
-            return None;
+            return SharedLock::Unreadable(UnreadableLock {
+                commit: String::new(),
+                why: "the shared lock cannot be listed".to_owned(),
+            });
         }
-        let sha = out.lines().find_map(|l| {
+        let Some(sha) = out.lines().find_map(|l| {
             let mut p = l.split_whitespace();
             match (p.next(), p.next()) {
                 (Some(s), Some(name)) if name == SHARED_REF => Some(s.to_owned()),
                 _ => None,
             }
-        })?;
+        }) else {
+            return SharedLock::Free;
+        };
         if sha.is_empty() {
-            return None;
+            return SharedLock::Unreadable(UnreadableLock {
+                commit: sha,
+                why: "the shared lock names no commit".to_owned(),
+            });
         }
-        let (code, _) = self.capture(&[
-            "fetch",
-            "-q",
-            "origin",
-            &format!("{sha}:refs/queue-lock-cur"),
-        ]);
+        // Fetch the holder commit by commit, into no shared local ref: a
+        // forced refspec into a scratch ref would let a second reader's
+        // fetch overwrite the first's read between the fetch and the log.
+        let (code, _) = self.capture(&["fetch", "-q", "origin", &sha]);
         if code != 0 {
-            return None;
+            return SharedLock::Unreadable(UnreadableLock {
+                commit: sha,
+                why: "the holder commit cannot be fetched".to_owned(),
+            });
         }
-        let (code, msg) = self.capture(&["log", "-1", "--format=%B", "refs/queue-lock-cur"]);
+        let (code, msg) = self.capture(&["log", "-1", "--format=%B", &sha]);
         if code != 0 {
-            return None;
+            return SharedLock::Unreadable(UnreadableLock {
+                commit: sha,
+                why: "the holder commit cannot be read".to_owned(),
+            });
         }
         let holder = msg.lines().next().unwrap_or("").trim().to_owned();
-        Some((sha, holder))
+        if holder.is_empty() {
+            return SharedLock::Unreadable(UnreadableLock {
+                commit: sha,
+                why: "the holder commit names no holder".to_owned(),
+            });
+        }
+        SharedLock::Held {
+            commit: sha,
+            holder,
+        }
     }
 
-    /// A commit naming `me` as holder, made in this checkout and stored under a scratch ref.
+    /// A commit naming `me` as holder, made in this checkout.
     fn lock_commit(&self, me: &str) -> Option<String> {
         let (code, tree) = self.capture(&["mktree"]);
         if code != 0 {
@@ -205,19 +229,47 @@ impl Gitq {
         }
         let sha = sha.trim().to_owned();
         if sha.is_empty() {
-            return None;
-        }
-        let (code, _) = self.capture(&["update-ref", "refs/queue-lock-cur", &sha]);
-        if code == 0 {
-            Some(sha)
-        } else {
             None
+        } else {
+            Some(sha)
         }
     }
 }
 
 /// The one shared lock ref; a commit on it names its holder in its message.
 const SHARED_REF: &str = "refs/meta/queue-lock";
+
+/// A shared lock that could not be read whole: `commit` is the full commit
+/// the shared ref was seen at (empty only when the listing itself failed),
+/// `why` says what could not be read.
+#[derive(Debug, Clone)]
+pub struct UnreadableLock {
+    pub commit: String,
+    pub why: String,
+}
+
+/// One reading of the shared lock. `None` is gone: only [`SharedLock::Free`]
+/// leads to a creation; a held or unreadable lock is busy, and an unreadable
+/// one is named with its full commit and the leased delete for it.
+#[derive(Debug, Clone)]
+pub enum SharedLock {
+    /// No shared lock ref stands on the origin.
+    Free,
+    /// The lock's commit was read; `holder` is its message's first line.
+    Held { commit: String, holder: String },
+    /// The lock stands but could not be read whole.
+    Unreadable(UnreadableLock),
+}
+
+impl SharedLock {
+    /// The holder this reading names, if it read whole.
+    pub fn holder(&self) -> Option<&str> {
+        match self {
+            SharedLock::Held { holder, .. } => Some(holder),
+            _ => None,
+        }
+    }
+}
 
 /// The lock ids currently on the forge (`refs/queue-lock/*` with the prefix removed), in `ls-remote` order. A
 /// failing `ls-remote` gives an EMPTY list, no error: so no stale lock is removed and the push is still tried.
@@ -359,28 +411,39 @@ fn acquire_with<R: Run>(
             continue;
         }
         if run.active(&other) {
-            run.say_unreadable_holder(&other, "");
+            // A per-id lock has no commit read here; its tip is named by
+            // the operator's own listing in the message.
+            run.say_unreadable_holder(&UnreadableLock {
+                commit: String::new(),
+                why: format!("the lock of run {other} is held by an active run"),
+            });
             return false;
         }
         run.say(&format!("removing the stale lock of run {other}"));
         git.push_delete(&other);
     }
-    if let Some((sha, holder)) = git.shared_lock() {
-        if holder == me {
-            return true;
+    match git.shared_lock() {
+        SharedLock::Free => {}
+        SharedLock::Held { commit, holder } => {
+            if holder == me {
+                return true;
+            }
+            if run.active(&holder) {
+                run.say_unreadable_holder(&UnreadableLock {
+                    commit: commit.clone(),
+                    why: format!("the lock is held by run {holder}, which is still active"),
+                });
+                return false;
+            }
+            run.say(&format!("removing the stale lock of run {holder}"));
+            git.push_delete_shared(&commit);
         }
-        // An empty holder text is an unreadable holder whose commit was still seen: never
-        // stale-take it, never create over it — say how to delete it by its lease.
-        if holder.is_empty() {
-            run.say_unreadable_holder(&holder, &sha);
+        SharedLock::Unreadable(unreadable) => {
+            // Never create over an unreadable lock, never stale-take it:
+            // say how to delete it by its lease, naming the full commit.
+            run.say_unreadable_holder(&unreadable);
             return false;
         }
-        if run.active(&holder) {
-            run.say_unreadable_holder(&holder, &sha);
-            return false;
-        }
-        run.say(&format!("removing the stale lock of run {holder}"));
-        git.push_delete_shared(&sha);
     }
     // The race window: the shared lock was read above and its creation is tried below.
     // (The simultaneous-push test puts its barrier exactly here.)
@@ -395,15 +458,15 @@ fn acquire_with<R: Run>(
     if git.run(&["push", "-q", &lease, "origin", &refspec]) == 0 {
         return true;
     }
-    matches!(git.shared_lock(), Some((_, holder)) if holder == me)
+    matches!(git.shared_lock(), SharedLock::Held { holder, .. } if holder == me)
 }
 
 /// Release the lock of `run_id`. Swallows every error and says nothing (`2>/dev/null || true` in the shell).
 /// The shared ref goes only while it still names `run_id`; a per-id ref of the old shape goes too.
 pub fn lock_release(git: &Gitq, run_id: &str) {
-    if let Some((sha, holder)) = git.shared_lock() {
+    if let SharedLock::Held { commit, holder } = git.shared_lock() {
         if holder == run_id {
-            git.push_delete_shared(&sha);
+            git.push_delete_shared(&commit);
         }
     }
     let refspec = format!(":refs/queue-lock/{run_id}");
@@ -632,7 +695,7 @@ mod tests {
         // Modelled by clearing the shared read through the real listing shape:
         // the holder is read back after the failed create and found active.
         assert!(!acquire_with(&mut run, &git, "7", &lock_refs, &|| {}));
-        assert_eq!(git.shared_lock().map(|(_, h)| h), Some("abc".to_owned()));
+        assert_eq!(git.shared_lock().holder(), Some("abc"));
         assert_eq!(lock_refs(&git), Vec::<String>::new());
     }
 }

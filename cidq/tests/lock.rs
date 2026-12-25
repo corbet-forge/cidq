@@ -2,7 +2,9 @@
 //! Rust test each, plus the named scenarios of the cq6 brief. Every test names its outcome: the return code, the
 //! lines said, and which lock refs exist afterwards.
 use cidq::gitproc::Git;
-use cidq::lock::{acquire_race, lock_acquire, lock_refs, lock_release, queue_drain, Gitq, Run};
+use cidq::lock::{
+    acquire_race, lock_acquire, lock_refs, lock_release, queue_drain, Gitq, Run, UnreadableLock,
+};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -223,7 +225,10 @@ fn a_crashed_holder_is_replaced_an_unreadable_one_is_not() {
     assert!(!lock_acquire(&mut blind, &f2.gitq(), "30"));
     assert_eq!(f2.holders(), "20 ");
     assert!(
-        blind.said.iter().any(|s| s.contains("read")),
+        blind
+            .said
+            .iter()
+            .any(|s| s.contains("20") && s.contains("active")),
         "the unreadable holder is named: {:?}",
         blind.said
     );
@@ -383,16 +388,18 @@ impl Run for Stub {
         self.said.push(text.to_owned());
     }
 
-    fn say_unreadable_holder(&mut self, holder: &str, sha: &str) {
+    fn say_unreadable_holder(&mut self, unreadable: &UnreadableLock) {
+        let sha = &unreadable.commit;
         if sha.is_empty() {
             self.said.push(format!(
-                "the lock of run {holder} cannot be read, so it stays; delete it by its lease: \
-                 git push origin --force-with-lease=refs/queue-lock/{holder}:<its-tip> :refs/queue-lock/{holder}"
+                "{why}: delete it by its lease: git push origin --force-with-lease=refs/meta/queue-lock:<its-commit> :refs/meta/queue-lock",
+                why = unreadable.why
             ));
         } else {
             self.said.push(format!(
-                "the lock held by run {holder} (commit {sha}) cannot be read, so it stays; delete it by its lease: \
-                 git push origin --force-with-lease=refs/meta/queue-lock:{sha} :refs/meta/queue-lock"
+                "the lock (commit {sha}: {why}) cannot be read, so it stays; delete it by its lease: \
+                 git push origin --force-with-lease=refs/meta/queue-lock:{sha} :refs/meta/queue-lock",
+                why = unreadable.why
             ));
         }
     }
@@ -676,8 +683,9 @@ fn acquire_shared_lock_holder_reasking_keeps_it_another_holder_is_busy() {
     );
     let held = git_in(&f.origin, &["rev-parse", "refs/meta/queue-lock"]);
     git_in(&f.origin, &["update-ref", "refs/meta/queue-lock", &other]);
+    // Another run asking: its holder reads back as run 93, still active, so busy.
     let mut run2 = Stub::new(&["93"], &[]);
-    assert!(!lock_acquire(&mut run2, &f.gitq(), "93"));
+    assert!(!lock_acquire(&mut run2, &f.gitq(), "94"));
     let now = git_in(&f.origin, &["rev-parse", "refs/meta/queue-lock"]);
     assert_eq!(now, other);
     let _ = held;
@@ -749,9 +757,18 @@ fn ls_fail_gives_empty_list_and_the_push_is_still_tried() {
     assert_eq!(lock_refs(&gitq), Vec::<String>::new());
     let mut run = Stub::new(&["96"], &[]);
     assert!(!lock_acquire(&mut run, &gitq, "96"));
+    // A listing that cannot be read is Unreadable, never Free: busy, and
+    // the reason is said (no stale removal was attempted).
     assert!(
-        run.said.is_empty(),
+        run.said
+            .iter()
+            .all(|s| !s.contains("removing the stale lock")),
         "no stale removal was attempted: {:?}",
+        run.said
+    );
+    assert!(
+        run.said.iter().any(|s| s.contains("cannot be listed")),
+        "the unreadable listing is named: {:?}",
         run.said
     );
     let _ = Git::here();
