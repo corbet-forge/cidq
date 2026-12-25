@@ -411,13 +411,21 @@ impl<'a> QueueRun<'a> {
         false
     }
 
-    /// `run_active`: the Actions run of this id is still `running` or `waiting`. Gone (404, `Ok(None)`) is
-    /// `false`; an unreadable answer is `true` — never take over a lock on a guess.
+    /// `run_active`: the Actions run of this id is still going — that is, no status that
+    /// proves its end (`success`, `failure`, `cancelled`, `skipped`) was read. Gone (404),
+    /// an unreadable or malformed answer, and every other status keep the lock: only a
+    /// proven end frees it.
     pub fn run_active(&self, run_id: &str) -> bool {
         match run_id.parse::<u64>() {
             Ok(id) => match self.api.run(&self.repo, id) {
-                Ok(Some(run)) => matches!(run.status, RunStatus::Running | RunStatus::Waiting),
-                Ok(None) => false,
+                Ok(Some(run)) => !matches!(
+                    run.status,
+                    RunStatus::Success
+                        | RunStatus::Failure
+                        | RunStatus::Cancelled
+                        | RunStatus::Skipped
+                ),
+                Ok(None) => true,
                 Err(_) => true,
             },
             Err(_) => true,
@@ -1349,6 +1357,22 @@ impl LockRun for QueueRun<'_> {
 
     fn active(&mut self, run_id: &str) -> bool {
         self.run_active(run_id)
+    }
+
+    fn say_unreadable_holder(&mut self, holder: &str, sha: &str) {
+        if sha.is_empty() {
+            println!(
+                "queue: the lock of run {holder} cannot be read (its end is not proven), so it stays; \
+                 if you have proven yourself that run {holder} stopped, delete it by its lease: \
+                 git push origin --force-with-lease=refs/queue-lock/{holder}:<its-tip> :refs/queue-lock/{holder}"
+            );
+        } else {
+            println!(
+                "queue: the lock held by run {holder} (commit {sha}) cannot be read (its end is not proven), so it stays; \
+                 if you have proven yourself that run {holder} stopped, delete it by its lease: \
+                 git push origin --force-with-lease=refs/meta/queue-lock:{sha} :refs/meta/queue-lock"
+            );
+        }
     }
 
     fn now(&mut self) -> i64 {

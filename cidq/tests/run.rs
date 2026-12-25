@@ -1498,7 +1498,7 @@ fn live_lock_busy_and_stale_takeover_through_the_drain() {
     assert_eq!(cidq::lock::queue_drain(&mut q, &gitq, RUN_ID, None), 1);
     assert!(f.origin_ref("refs/heads/queue/a").is_some(), "untouched");
 
-    // Stale: the lock's run is gone (404) -> taken over, queue drained (empty of batches: just lock churn).
+    // Stale: the lock's run ended in failure -> taken over, queue drained.
     let f2 = Fixture::new();
     let head2 = git_in(&f2.work, &["rev-parse", "HEAD"]);
     git_in(
@@ -1513,13 +1513,11 @@ fn live_lock_busy_and_stale_takeover_through_the_drain() {
     let lander2 = f2.lander("ok");
     let sink2 = TestSink::default();
     let clock2 = FakeClock::new();
-    let (mut q2, _forge2) = queue_run(
-        &f2,
-        Script::default(),
-        &sink2,
-        &clock2,
-        cfg_for(&f2, &lander2),
-    );
+    let mut stale = Script::default();
+    stale
+        .run_by_id
+        .insert(9999, run_json(9999, "queue.yml", "failure", "main", &head2));
+    let (mut q2, _forge2) = queue_run(&f2, stale, &sink2, &clock2, cfg_for(&f2, &lander2));
     let gitq2 = cidq::lock::Gitq::in_dir(&f2.work, "");
     assert_eq!(cidq::lock::queue_drain(&mut q2, &gitq2, RUN_ID, None), 0);
     assert!(
@@ -1554,8 +1552,24 @@ fn run_active_fails_closed_on_unreadable() {
     assert!(q.run_active("5"));
     assert!(!q.run_active("6"));
     assert!(q.run_active("7"), "unreadable counts as active");
-    assert!(!q.run_active("404"), "gone is not active");
+    // A 404 (gone) proves nothing about the end: the lock stays.
+    assert!(q.run_active("404"), "gone keeps the lock");
     assert!(q.run_active("not-a-number"), "unparseable fails closed");
+    // Only a status that proves the end frees it.
+    for (word, active) in [
+        ("failure", false),
+        ("cancelled", false),
+        ("skipped", false),
+        ("error", true),
+        ("blocked", true),
+        ("queued", true),
+    ] {
+        let mut s2 = Script::default();
+        s2.run_by_id
+            .insert(9, run_json(9, "queue.yml", word, "main", &sha));
+        let (q2, _) = queue_run(&f, s2, &sink, &clock, cfg_for(&f, &lander));
+        assert_eq!(q2.run_active("9"), active, "{word}");
+    }
 }
 
 #[test]

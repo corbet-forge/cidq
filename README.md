@@ -98,8 +98,13 @@ The first three have no defaults: unset or empty ends with exit 1 before anythin
 ## The queue lock (`cidq::lock`)
 
 At most one queue run works at a time: a run takes a lock ref `refs/queue-lock/<run id>` on the forge by a
-non-force push and ends at once when another active run holds it; a lock whose run is no longer running or
-waiting is stale and is removed by the next run. The holder's loop ([`queue_drain`](cidq/src/lock.rs)) re-reads
+non-force push and ends at once when another active run holds it; a lock is stale only when a status that
+proves the end (`success`, `failure`, `cancelled`, `skipped`) was read for its run, and is then removed by
+the next run. A holder that cannot be read — gone, unreadable or malformed — keeps the lock, and the run
+says so, naming the holder and the exact command an operator uses after proving himself that the holder
+stopped: for the shared lock, `git push origin --force-with-lease=refs/meta/queue-lock:<commit> :refs/meta/queue-lock`
+(with the commit the message names); for a per-id lock, the same with `refs/queue-lock/<run id>` and its tip.
+The holder's loop ([`queue_drain`](cidq/src/lock.rs)) re-reads
 the waiting refs before every round, hands over after 50 rounds or when the hold budget `QUEUE_HOLD_MAX` is
 spent, and gives up when the same refs fail again on the same picture. The protocol is byte-identical to the
 shell's (`queue-lock.sh`), so an old shell run and a new Rust run can overlap while the queue switches:

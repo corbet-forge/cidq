@@ -35,9 +35,14 @@ pub trait Run {
     /// The holder ends with refs still waiting (the 50-round cap or the hold budget): it hands them to a fresh
     /// run (in the shell: one dispatched queue run, an event, not a timer).
     fn handover(&mut self, refs: &[String]);
-    /// Whether the Actions run of this id is still `running` or `waiting`. An unreadable answer counts as active:
-    /// never take over on a guess.
+    /// Whether no status that proves the end of the Actions run of this id was read.
+    /// `true` unless `success`, `failure`, `cancelled` or `skipped` was read: an unreadable
+    /// or malformed answer, a gone run and every other status count as active — never take
+    /// over a lock on a guess.
     fn active(&mut self, run_id: &str) -> bool;
+    /// Say why a holder whose end cannot be read keeps the lock, naming the holder and
+    /// the exact command an operator uses after proving himself that it stopped.
+    fn say_unreadable_holder(&mut self, _holder: &str, _sha: &str) {}
     /// The clock in seconds. `QUEUE_NOW` (seconds) overrides the system clock; anything unparseable is ignored.
     fn now(&mut self) -> i64 {
         env_now(&|name| std::env::var(name).ok())
@@ -359,6 +364,7 @@ fn acquire_with<R: Run>(
             continue;
         }
         if run.active(&other) {
+            run.say_unreadable_holder(&other, "");
             return false;
         }
         run.say(&format!("removing the stale lock of run {other}"));
@@ -369,6 +375,7 @@ fn acquire_with<R: Run>(
             return true;
         }
         if run.active(&holder) {
+            run.say_unreadable_holder(&holder, &sha);
             return false;
         }
         run.say(&format!("removing the stale lock of run {holder}"));
