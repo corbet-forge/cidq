@@ -896,8 +896,9 @@ impl<'a> QueueRun<'a> {
 
         let _ = self.gitq_quiet(&["push", "-q", "origin", &delete_batch]);
         if runner_fault {
-            self.state.fault = true;
-            return false;
+            // The re-run bound is spent: judged nothing, so the entry is set aside and the
+            // line goes on rather than holding up what waits behind it.
+            return self.no_verdict(&kept);
         }
         if outcome == WaitOutcome::Timeout {
             self.say_notice(&cidn::Notice::CiTimedOut {
@@ -930,9 +931,13 @@ impl<'a> QueueRun<'a> {
         ) {
             Some(ci::Unjudged::TimeLimit { minutes }) => return self.time_limited(&kept, minutes),
             Some(ci::Unjudged::Stopped) => {
-                println!("queue: the checks of {} were stopped from outside, which is no verdict; the refs stay queued", kept.join(" "));
-                self.state.fault = true;
-                return false;
+                // Stopped from outside judges nothing: set the entry aside (halving a batch
+                // first) so a runner which keeps being killed never holds up the line.
+                println!(
+                    "queue: the checks of {} were stopped from outside, which is no verdict",
+                    kept.join(" ")
+                );
+                return self.no_verdict(&kept);
             }
             None => {}
         }
@@ -962,9 +967,10 @@ impl<'a> QueueRun<'a> {
                 entries: kept.clone(),
             });
             self.state.main_red = true;
-            // A log which was dropped or cannot be read says nothing about the sources: tried again like a fault.
+            // A log which was dropped or cannot be read says nothing about the sources: set
+            // aside (halving a batch first) and go on, as after the repeat below.
             if logs != ci::RedLogs::Judged {
-                self.state.fault = true;
+                return self.no_verdict(&kept);
             }
             return false;
         }

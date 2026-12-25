@@ -1131,7 +1131,7 @@ fn did_not_run_rerun_once_then_green() {
 }
 
 #[test]
-fn did_not_run_twice_stays_queued_as_runner_fault() {
+fn did_not_run_twice_is_set_aside_and_the_line_goes_on() {
     let f = Fixture::new();
     let tip = f.add_queue("a", "a.txt", 1);
     let lander = f.lander("ok");
@@ -1150,8 +1150,9 @@ fn did_not_run_twice_stays_queued_as_runner_fault() {
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
     assert!(
-        !q.process(&["a".to_owned()]),
-        "runner fault fails the round"
+        q.process(&["a".to_owned()]),
+        "the round goes on: {}",
+        sink.joined()
     );
     assert_eq!(
         forge.with(|s| s.reruns.clone()),
@@ -1164,14 +1165,18 @@ fn did_not_run_twice_stays_queued_as_runner_fault() {
         sink.joined()
     );
     assert!(
-        f.origin_ref("refs/heads/queue/a").is_some(),
-        "stays queued, never rejected"
+        f.origin_ref("refs/heads/queue/a").is_none(),
+        "set aside, never held up"
     );
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
+    assert!(f
+        .origin_ref(&format!("refs/queue-reasons/{tip}/no-verdict"))
+        .is_some());
     assert!(q.state.last_red.contains("runner fault"));
 }
 
 #[test]
-fn did_not_run_rerun_refused_stays_queued() {
+fn did_not_run_rerun_refused_is_set_aside() {
     let f = Fixture::new();
     let tip = f.add_queue("a", "a.txt", 1);
     let lander = f.lander("ok");
@@ -1185,14 +1190,15 @@ fn did_not_run_rerun_refused_stays_queued() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    assert!(!q.process(&["a".to_owned()]));
+    assert!(q.process(&["a".to_owned()]), "{}", sink.joined());
     assert_eq!(forge.with(|s| s.reruns.clone()), vec![71]);
     assert!(
         sink.joined().contains("could not re-run"),
         "{}",
         sink.joined()
     );
-    assert!(f.origin_ref("refs/heads/queue/a").is_some());
+    assert!(f.origin_ref("refs/heads/queue/a").is_none());
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
 }
 
 #[test]
@@ -1688,9 +1694,10 @@ fn main_red_keeps_the_ref_queued() {
     assert_eq!(disp.last().unwrap().0, "queue.yml");
 }
 
-/// A red which is still unreadable or dropped after its repeat says nothing about the sources, main red or not.
+/// A red which is still unreadable or dropped after its repeat says nothing about the sources, main red or not:
+/// the entry is set aside and the line goes on.
 #[test]
-fn a_red_nobody_could_judge_on_a_red_main_gets_a_follow_up_run() {
+fn a_red_nobody_could_judge_on_a_red_main_is_set_aside() {
     for log in [None, Some(TRANSIENT_LOG)] {
         let f = Fixture::new();
         let tip = f.add_queue("a", "a.txt", 1);
@@ -1702,14 +1709,13 @@ fn a_red_nobody_could_judge_on_a_red_main_gets_a_follow_up_run() {
             .push(run_json(9, "ci.yml", "failure", "main", &main_tip));
         let sink = TestSink::default();
         let clock = FakeClock::new();
-        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-        assert!(!q.process(&["a".to_owned()]));
-        assert!(f.origin_ref("refs/heads/queue/a").is_some(), "stays queued");
-        let before = forge.with(|s| s.dispatches.len());
-        q.queue_gave_up(&["a".to_owned()]);
-        let dispatches = forge.with(|s| s.dispatches.clone());
-        assert_eq!(dispatches.len(), before + 1, "{}", sink.joined());
-        assert_eq!(dispatches.last().unwrap().0, "queue.yml");
+        let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+        assert!(q.process(&["a".to_owned()]), "{}", sink.joined());
+        assert!(f.origin_ref("refs/heads/queue/a").is_none(), "set aside");
+        assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
+        assert!(f
+            .origin_ref(&format!("refs/queue-reasons/{tip}/no-verdict"))
+            .is_some());
     }
 }
 
@@ -2054,7 +2060,7 @@ fn the_checks_of_a_batch_whose_queue_run_is_gone_are_cancelled_and_no_others() {
 }
 
 #[test]
-fn a_stop_from_outside_judges_nothing_and_leaves_no_mark() {
+fn a_stop_from_outside_is_set_aside_and_leaves_no_mark() {
     let killed = "2026-12-24T17:00:00Z ccid: check verify failed: the command [\"x\"] failed: signal: 9 (SIGKILL)\n";
     for (run_status, job_status, log) in [
         ("failure", "failure", Some(killed)),
@@ -2074,9 +2080,17 @@ fn a_stop_from_outside_judges_nothing_and_leaves_no_mark() {
         let sink = TestSink::default();
         let clock = FakeClock::new();
         let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-        assert!(!q.process(&["a".to_owned()]), "{run_status}");
+        assert!(
+            q.process(&["a".to_owned()]),
+            "{run_status}: {}",
+            sink.joined()
+        );
         assert_eq!(forge.with(|s| s.dispatches.len()), 1);
-        assert!(f.origin_ref("refs/heads/queue/a").is_some(), "{run_status}");
+        assert!(f.origin_ref("refs/heads/queue/a").is_none(), "{run_status}");
+        assert!(
+            f.origin_ref("refs/heads/queue-rejected/a").is_some(),
+            "{run_status}"
+        );
         assert!(marks(&f).is_empty());
     }
 }
