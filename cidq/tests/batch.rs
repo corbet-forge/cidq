@@ -4,9 +4,11 @@
 //! `landed_cleanup` and signed-path refusal in `regen_after_merge`. Every test names its outcome:
 //! the kept refs, the lines and statuses said, and which refs exist on the origin afterwards.
 
+mod common;
+
 use cidq::batch::{Batch, BatchConfig, REASON_NO_VERDICT};
+use common::exec_file;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,13 +68,6 @@ fn write(path: &Path, text: &str) {
         fs::create_dir_all(parent).unwrap();
     }
     fs::write(path, text).unwrap();
-}
-
-fn exec_file(path: &Path, text: &str) {
-    write(path, text);
-    let mut perm = fs::metadata(path).unwrap().permissions();
-    perm.set_mode(0o755);
-    fs::set_permissions(path, perm).unwrap();
 }
 
 /// A sink that keeps what it is told; `refuse` makes every status fail (the forge refused it).
@@ -1417,13 +1412,10 @@ fn a_refused_status_is_said_and_never_fatal() {
 fn a_refused_reason_is_named_and_the_entry_still_rejected() {
     let f = signed_fixture();
     let hook = f.origin.join("hooks/pre-receive");
-    fs::create_dir_all(f.origin.join("hooks")).unwrap();
-    fs::write(
+    exec_file(
         &hook,
         "#!/bin/sh\nwhile read -r _old _new ref; do case \"$ref\" in refs/queue-reasons/*) exit 1;; esac; done\nexit 0\n",
-    )
-    .unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let sink = TestSink::default();
     let mut b = f.batch(&sink, signed_cfg());
     b.build(&["sig1".to_owned(), "sig2".to_owned()]);

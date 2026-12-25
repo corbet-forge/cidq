@@ -6,17 +6,20 @@
 //! The lander is a shell script in the scratch dir: it fast-forwards `main` to the batch sha on exit 0 (the
 //! real lander's job, re-checked there), or exits with a scripted code (3: main moved — the script first moves
 //! main; 1: refused).
+
 #![allow(clippy::field_reassign_with_default)]
+
+mod common;
 
 use cidf::http::{Method, Request, Response};
 use cidf::testing::FakeForgejo;
 use cidf::{connect, Api, Forge, Kind, RepoId, Token};
 use cidq::ci::{Clock, SystemClock};
 use cidq::run::{land, Config, QueueRun};
+use common::exec_file;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -65,13 +68,6 @@ fn write(path: &Path, text: &str) {
         fs::create_dir_all(parent).unwrap();
     }
     fs::write(path, text).unwrap();
-}
-
-fn exec_file(path: &Path, text: &str) {
-    write(path, text);
-    let mut perm = fs::metadata(path).unwrap().permissions();
-    perm.set_mode(0o755);
-    fs::set_permissions(path, perm).unwrap();
 }
 
 /// A bare origin and a work checkout on one base commit.

@@ -12,7 +12,10 @@
 //! The check and the hand-over are stub scripts; the clone origin is a local bare
 //! repository. No forge and no nix is involved.
 
+mod common;
+
 use cidq::qbatch::{group_entries, utc_label, Candidate, Kind};
+use common::exec_file;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -57,13 +60,6 @@ fn write(path: &Path, text: &str) {
         fs::create_dir_all(parent).unwrap();
     }
     fs::write(path, text).unwrap();
-}
-
-fn exec(path: &Path, text: &str) {
-    write(path, text);
-    let mut perm = fs::metadata(path).unwrap().permissions();
-    perm.set_mode(0o755);
-    fs::set_permissions(path, perm).unwrap();
 }
 
 fn cand(name: &str, kind: Kind) -> Candidate {
@@ -242,7 +238,7 @@ impl Round {
         // red chain plants (`red.txt`). It runs in the work checkout with the checkout and
         // the tip as its arguments.
         let check_stub = root.join("check-stub.sh");
-        exec(
+        exec_file(
             &check_stub,
             "#!/bin/sh\n\
              test \"$(git -C \"$1\" rev-parse HEAD)\" = \"$2\" || { echo 'not the tip'; exit 9; }\n\
@@ -251,7 +247,7 @@ impl Round {
         // The push command: the driver runs it as `sh -c '<cmd> "$1" "$2"' -- <tag> <tip>`.
         // It queues the entry on the origin, as a real hand-over does, and notes it.
         let push_stub = root.join("push-stub.sh");
-        exec(
+        exec_file(
             &push_stub,
             &format!(
                 "#!/bin/sh\ngit push -q -f origin \"$2:refs/heads/queue/lane/$1\" && printf '%s %s\\n' \"$1\" \"$2\" >> {}\n",
@@ -1097,7 +1093,7 @@ fn a_dropped_hand_over_is_tried_again_and_is_no_verdict() {
     r.summary(&[("chain-a".to_owned(), a, "alice")]);
     let tries = r.state.parent().unwrap().join("tries");
     let flaky = r.state.parent().unwrap().join("flaky.sh");
-    exec(
+    exec_file(
         &flaky,
         &format!(
             "#!/bin/sh\necho t >> {t}\n[ \"$(wc -l < {t})\" -ge 3 ] || exit 35\nexec {push} \"$@\"\n",
@@ -1193,7 +1189,7 @@ fn a_check_that_cannot_run_counts_against_nobody() {
     let plain = r.state.parent().unwrap().join("not-executable");
     write(&plain, "#!/bin/sh\n");
     let killed = r.state.parent().unwrap().join("killed");
-    exec(&killed, "#!/bin/sh\nkill -KILL $$\n");
+    exec_file(&killed, "#!/bin/sh\nkill -KILL $$\n");
     let checks = [
         "/nonexistent/check".to_owned(),
         plain.display().to_string(),
@@ -1253,7 +1249,7 @@ fn a_red_with_main_red_too_is_checked_again_on_the_same_main() {
     r.summary(&[("chain-one".to_owned(), tip, "bob")]);
     let ill = r.state.parent().unwrap().join("ill");
     let stub = r.state.parent().unwrap().join("ill-check.sh");
-    exec(&stub, &format!("#!/bin/sh\n[ ! -e {} ]\n", ill.display()));
+    exec_file(&stub, &format!("#!/bin/sh\n[ ! -e {} ]\n", ill.display()));
     let mut vars = r.vars();
     vars.insert(
         "QUEUE_QBATCH_CHECK_CMD".to_owned(),
