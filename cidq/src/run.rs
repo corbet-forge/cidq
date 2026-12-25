@@ -806,14 +806,17 @@ impl<'a> QueueRun<'a> {
         }
         let kept = self.batch.build(&refs);
         self.state.kept = kept.clone();
-        if !self.batch.build_refused().is_empty() {
-            // A rejection the forge refused keeps its entry queued: failure, not an
-            // empty batch read as success.
+        // One refused rejection (the forge refused its rename, so it stays queued)
+        // must not abort the kept entries: they are checked and landed, and the
+        // refusal rides along separately — the round ends as failed for that entry
+        // alone, not for the others. With nothing kept it is failure, not an empty
+        // batch read as success.
+        let refused = !self.batch.build_refused().is_empty();
+        if refused {
             self.state.fault = true;
-            return false;
         }
         if kept.is_empty() {
-            return true;
+            return !refused;
         }
         // The tips this batch is made of, read now: every cleanup below compares and leases
         // against these, so a ref pushed again keeps its new tip however the batch ends.
@@ -827,10 +830,10 @@ impl<'a> QueueRun<'a> {
         let (_, main_out) = self.git.capture(&["rev-parse", "origin/main"]);
         if sha == main_out.trim() {
             self.batch.landed_cleanup_at(&kept, &built);
-            return true;
+            return !refused;
         }
         if self.batch.drop_if_main_holds_at(&sha, &kept, &built) {
-            return true;
+            return !refused;
         }
         self.state.seq += 1;
         let batch_ref = format!("queue-batch/{}-{}", self.cfg.run_id, self.state.seq);
@@ -961,11 +964,11 @@ impl<'a> QueueRun<'a> {
                     entries: kept.clone(),
                 });
                 self.batch.landed_cleanup_at(&kept, &built);
-                return true;
+                return !refused;
             }
             if lrc == 3 {
                 self.say_notice(&cidn::Notice::MainMoved);
-                return self.process(&kept);
+                return self.process(&kept) && !refused;
             }
             self.say_notice(&cidn::Notice::LanderRefused { exit: lrc });
             self.state.fault = true;
@@ -976,7 +979,7 @@ impl<'a> QueueRun<'a> {
         if runner_fault {
             // The re-run bound is spent: judged nothing, so the entry is set aside and the
             // line goes on rather than holding up what waits behind it.
-            return self.no_verdict(&kept);
+            return self.no_verdict(&kept) && !refused;
         }
         if outcome == WaitOutcome::Timeout {
             self.say_notice(&cidn::Notice::CiTimedOut {

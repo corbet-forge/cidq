@@ -1411,6 +1411,67 @@ fn lander_exit_1_refuses_and_the_ref_stays_queued() {
     assert!(f.origin_ref("refs/heads/queue/a").is_some());
 }
 
+/// One permanently refused rejection inside a mixed batch: the kept entries are
+/// still checked and landed; only that entry's refusal makes the round read as
+/// failed, and the entry stays queued.
+#[test]
+fn a_refused_rejection_in_a_mixed_batch_does_not_abort_the_kept_entries() {
+    let f = Fixture::new();
+    write(&f.work.join("secrets/machines/a"), "0\n");
+    git_in(&f.work, &["add", "-A"]);
+    git_in(&f.work, &["commit", "-q", "-m", "signed base"]);
+    git_in(&f.work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    git_in(&f.work, &["fetch", "-q", "origin"]);
+    let sig1 = f.add_queue("sig1", "secrets/machines/a", 1);
+    f.add_queue("sig2", "secrets/machines/a", 2);
+    let plain = f.add_queue("plain", "plain.txt", 3);
+    exec_file(
+        &f.origin.join("hooks/pre-receive"),
+        "#!/bin/sh\nwhile read -r _old _new ref; do case \"$ref\" in *queue-rejected/sig2*) exit 1;; esac; done\nexit 0\n",
+    );
+    let lander = f.lander("ok");
+    let batch_sha = {
+        git_in(&f.work, &["checkout", "-q", "-B", "expect", "main"]);
+        git_in(&f.work, &["merge", "-q", "--ff-only", &sig1]);
+        git_in(
+            &f.work,
+            &["merge", "-q", "--no-edit", "-m", "queue: plain", &plain],
+        );
+        let s = git_in(&f.work, &["rev-parse", "HEAD"]);
+        git_in(&f.work, &["checkout", "-q", "main"]);
+        s
+    };
+    let mut script = Script::default();
+    script.runs = vec![run_json(7, "ci.yml", "success", &bref(1), &batch_sha)];
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &lander);
+    cfg.signed_paths = "secrets/machines".to_owned();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg);
+    assert!(
+        !q.process(&["sig1".to_owned(), "sig2".to_owned(), "plain".to_owned()]),
+        "the round ends as failed for the refused entry: {}",
+        sink.joined()
+    );
+    assert_eq!(
+        forge.with(|s| s.dispatches.clone()),
+        vec![("ci.yml".to_owned(), bref(1), vec![])],
+        "the kept batch was checked: {}",
+        sink.joined()
+    );
+    assert!(
+        f.origin_ref("refs/heads/queue/sig1").is_none()
+            && f.origin_ref("refs/heads/queue/plain").is_none(),
+        "the kept entries landed: {:?}",
+        f.origin_refs()
+    );
+    assert!(
+        f.origin_ref("refs/heads/queue/sig2").is_some(),
+        "refused stays queued"
+    );
+    assert!(f.origin_ref("refs/heads/queue-rejected/sig2").is_none());
+}
+
 #[test]
 fn prune_stale_batches_deletes_only_old_inactive() {
     let f = Fixture::new();
