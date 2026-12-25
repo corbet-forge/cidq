@@ -281,6 +281,8 @@ fn sort_key(s: &str) -> i128 {
 // ---- the shell test's stubs, as one Run double ----
 
 struct Stub {
+    /// every read of the queue failed
+    blind: bool,
     active: Vec<String>,
     queue: Vec<String>,
     /// Per `waiting` call, the queue to answer (a fresh read each time, as the shell's process substitution).
@@ -327,6 +329,7 @@ impl Stub {
             now: 0,
             clock_per_process: 0,
             said: Vec::new(),
+            blind: false,
             reads: 0,
             race_on_read: None,
             clock_on_call: None,
@@ -344,6 +347,10 @@ impl Stub {
 impl Run for Stub {
     fn cleanup(&mut self) {
         self.now += self.clock_in_cleanup;
+    }
+
+    fn blind(&mut self) -> bool {
+        self.blind
     }
 
     fn waiting(&mut self) -> Vec<String> {
@@ -798,13 +805,12 @@ fn drain_codes_reacquire_after_release_fails_is_zero() {
 }
 
 #[test]
-fn fetch_failure_reads_as_empty_queue() {
-    // A waiting() that failed its fetch answers empty (the shell's process substitution ends); the drain says
-    // the queue is empty and returns 0. Modelled by a plan of empties.
+fn a_failed_read_of_the_queue_is_not_an_empty_queue() {
+    // A waiting() that failed its fetch answers empty and says it is blind: the drain releases and ends stranded.
     let f = Fixture::new();
     let mut run = Stub::new(&["95"], &[]);
-    assert_eq!(queue_drain(&mut run, &f.gitq(), "95", None), 0);
-    assert_eq!(run.said, vec!["the queue is empty".to_owned()]);
+    run.blind = true;
+    assert_eq!(queue_drain(&mut run, &f.gitq(), "95", None), 2);
     assert_eq!(run.calls, 0);
     assert_eq!(f.holders(), "");
 }

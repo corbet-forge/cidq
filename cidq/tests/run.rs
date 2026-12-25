@@ -1723,8 +1723,8 @@ fn run_active_fails_closed_on_unreadable() {
     assert!(q.run_active("5"));
     assert!(!q.run_active("6"));
     assert!(q.run_active("7"), "unreadable counts as active");
-    // A run the forge no longer has cannot be working: its lock is stale.
-    assert!(!q.run_active("404"), "a run which is gone holds nothing");
+    // The forge also answers 404 for a run this login cannot see: it proves no end, the lock stays.
+    assert!(q.run_active("404"), "a 404 takes nothing over");
     assert!(q.run_active("not-a-number"), "unparseable fails closed");
     // Only a status that proves the end frees it.
     for (word, active) in [
@@ -4380,5 +4380,226 @@ fn a_run_whose_lock_is_refused_ends_in_failure() {
     );
     let mut cfg = cfg_for(&f, &f.lander("ok"));
     cfg.forge = running_forge();
-    assert_ne!(cidq::run::run_with(cfg, &f.work, &SystemClock), 0);
+    assert_eq!(cidq::run::run_with(cfg, &f.work, &SystemClock), 2);
+}
+
+/// The forge answers 404 also for a run which this login cannot see: nothing is taken over.
+#[test]
+fn the_lock_of_a_run_the_forge_does_not_show_is_not_taken_over() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    let tree = git_in(&f.work, &["rev-parse", "main^{tree}"]);
+    let held = git_in(&f.work, &["commit-tree", &tree, "-m", "404"]);
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{held}:refs/meta/queue-lock"),
+        ],
+    );
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, _) = queue_run(&f, Script::default(), &sink, &clock, cfg_for(&f, &lander));
+    let gitq = cidq::lock::Gitq::in_dir(&f.work, "");
+    assert_eq!(
+        cidq::lock::queue_drain(&mut q, &gitq, RUN_ID, None),
+        2,
+        "{}",
+        sink.joined()
+    );
+    assert_eq!(
+        f.origin_ref("refs/meta/queue-lock"),
+        Some(held),
+        "untouched"
+    );
+    assert!(f.origin_ref("refs/heads/queue/a").is_some());
+}
+
+/// The run, with something done right after its first round: what arrives after the last tip check of a round.
+struct After<'q, 'a> {
+    q: &'q mut QueueRun<'a>,
+    then: Option<Box<dyn FnOnce()>>,
+}
+
+impl cidq::lock::Run for After<'_, '_> {
+    fn waiting(&mut self) -> Vec<String> {
+        self.q.waiting()
+    }
+    fn process(&mut self, refs: &[String]) -> bool {
+        let ok = cidq::lock::Run::process(self.q, refs);
+        if let Some(then) = self.then.take() {
+            then();
+        }
+        ok
+    }
+    fn signature(&mut self) -> String {
+        self.q.signature()
+    }
+    fn gave_up(&mut self, refs: &[String]) {
+        self.q.gave_up(refs);
+    }
+    fn handover(&mut self, refs: &[String]) {
+        self.q.handover(refs);
+    }
+    fn active(&mut self, run_id: &str) -> bool {
+        self.q.active(run_id)
+    }
+    fn blind(&mut self) -> bool {
+        self.q.blind()
+    }
+    fn say(&mut self, text: &str) {
+        self.q.say(text);
+    }
+    fn stranded(&mut self) {
+        self.q.stranded();
+    }
+}
+
+/// A tip pushed to the same ref after a failed round was never tested: it is checked, not given up on.
+#[test]
+fn a_new_tip_after_a_failed_round_is_checked_and_gets_no_failure_status() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let mut script = silent_reds(&[(1, ""), (2, "")], Some(TRANSIENT_LOG));
+    script
+        .runs
+        .push(run_json(30, "ci.yml", "success", &bref(3), ""));
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = cfg_for(&f, &lander);
+    cfg.attempt = 2;
+    let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg);
+    git_in(&f.work, &["checkout", "-q", "-B", "again", "main"]);
+    write(&f.work.join("a2.txt"), "again\n");
+    git_in(&f.work, &["add", "-A"]);
+    git_in(&f.work, &["commit", "-q", "-m", "a again"]);
+    let new_tip = git_in(&f.work, &["rev-parse", "HEAD"]);
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    let (work, pushed) = (f.work.clone(), new_tip.clone());
+    let mut run = After {
+        q: &mut q,
+        then: Some(Box::new(move || {
+            git_in(
+                &work,
+                &[
+                    "push",
+                    "-q",
+                    "-f",
+                    "origin",
+                    &format!("{pushed}:refs/heads/queue/a"),
+                ],
+            );
+        })),
+    };
+    let gitq = cidq::lock::Gitq::in_dir(&f.work, "");
+    assert_eq!(cidq::lock::queue_drain(&mut run, &gitq, RUN_ID, None), 0);
+    assert!(
+        !sink
+            .statuses()
+            .iter()
+            .any(|(sha, state, _)| *sha == new_tip && state == "failure"),
+        "{}",
+        sink.joined()
+    );
+    assert!(
+        f.origin_ref("refs/heads/queue/a").is_none(),
+        "{}",
+        sink.joined()
+    );
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_none());
+}
+
+/// A lander which says "main moved" (3), after `then` (a shell script run in a clone of its own). It counts its calls
+/// and refuses from the sixth on, so that a queue without a bound ends too.
+fn moved_lander(f: &Fixture, then: &str) -> (String, PathBuf) {
+    let other = f.root.join("other");
+    let calls = f.root.join("calls");
+    let script = f.root.join("moved.sh");
+    exec_file(
+        &script,
+        &format!(
+            "#!/bin/sh\necho x >> '{calls}'\n[ $(wc -l < '{calls}') -lt 6 ] || exit 1\n[ -d '{other}' ] || git clone -q '{origin}' '{other}'\ncd '{other}' || exit 1\n{then}\nexit 3\n",
+            calls = calls.display(),
+            other = other.display(),
+            origin = f.origin.display(),
+        ),
+    );
+    (script.display().to_string(), calls)
+}
+
+const MOVE_MAIN: &str = "git fetch -q origin && git checkout -q --detach origin/main && echo moved >> m.txt && git add m.txt && git -c user.name=t -c user.email=t@example.invalid commit -qm moved && git push -q origin HEAD:refs/heads/main";
+
+fn green_batches(n: u32) -> Script {
+    let mut script = Script::default();
+    for i in 1..=n {
+        script.runs.push(run_json(
+            u64::from(i) * 10,
+            "ci.yml",
+            "success",
+            &bref(i),
+            "",
+        ));
+    }
+    script
+}
+
+fn count(calls: &std::path::Path) -> usize {
+    fs::read_to_string(calls).unwrap().lines().count()
+}
+
+#[test]
+fn after_main_moved_nothing_is_rebuilt_on_a_main_which_cannot_be_fetched() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    let lock = f.work.join(".git/refs/remotes/origin/main.lock");
+    let (lander, calls) = moved_lander(&f, &format!("{MOVE_MAIN} && : > '{}'", lock.display()));
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, _) = queue_run(&f, green_batches(8), &sink, &clock, cfg_for(&f, &lander));
+    let gitq = cidq::lock::Gitq::in_dir(&f.work, "");
+    assert_eq!(
+        cidq::lock::queue_drain(&mut q, &gitq, RUN_ID, None),
+        2,
+        "{}",
+        sink.joined()
+    );
+    assert_eq!(count(&calls), 1);
+    assert!(f.origin_ref("refs/heads/queue/a").is_some());
+}
+
+#[test]
+fn main_moved_with_an_unmoved_main_is_not_rebuilt() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    let (lander, calls) = moved_lander(&f, "true");
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, _) = queue_run(&f, green_batches(8), &sink, &clock, cfg_for(&f, &lander));
+    assert!(!drain_round(&mut q, &["a".to_owned()]), "{}", sink.joined());
+    assert_eq!(count(&calls), 1);
+}
+
+#[test]
+fn the_rebuilds_of_one_round_are_bounded() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    let (lander, calls) = moved_lander(&f, MOVE_MAIN);
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, _) = queue_run(&f, green_batches(8), &sink, &clock, cfg_for(&f, &lander));
+    assert!(drain_round(&mut q, &["a".to_owned()]), "{}", sink.joined());
+    assert_eq!(
+        count(&calls),
+        4,
+        "once and three rebuilds: {}",
+        sink.joined()
+    );
+    assert!(
+        f.origin_ref("refs/heads/queue/a").is_some(),
+        "the next round takes it"
+    );
 }

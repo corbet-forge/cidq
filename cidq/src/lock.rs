@@ -29,7 +29,8 @@ pub trait Run {
     /// Process one round of waiting refs. `true` succeeded (the refs are taken); `false` failed (they stay queued
     /// and the round's signature is remembered).
     fn process(&mut self, refs: &[String]) -> bool;
-    /// What a failure depends on besides the refs (in the shell: the tip of `main`).
+    /// What a failure depends on besides the names of the refs: the tip of `main` and the tip of every waiting ref,
+    /// so that a ref pushed again is never taken for the one which failed.
     fn signature(&mut self) -> String;
     /// The same refs failed again on the same picture: the holder stops. In the shell this starts one follow-up
     /// run and then stops with a status.
@@ -57,7 +58,8 @@ pub trait Run {
             Holder::Ended
         }
     }
-    /// Whether the last [`Run::waiting`] could not be read: its empty list then says nothing about the queue.
+    /// Whether the last read of the queue failed, in [`Run::waiting`] or inside a round: nothing then says what
+    /// waits.
     fn blind(&mut self) -> bool {
         false
     }
@@ -77,9 +79,10 @@ pub trait Run {
 pub enum Holder {
     /// The forge says it works: the queue is taken care of.
     Active,
-    /// It has ended, or the forge no longer has it: the lock is stale.
+    /// It has ended: the lock is stale.
     Ended,
-    /// Nothing can be said. The lock stays.
+    /// Nothing can be said (also: the forge answers 404, as it does for a run this login cannot see). The lock
+    /// stays.
     Unknown,
 }
 
@@ -382,7 +385,7 @@ fn acquire_with<R: Run>(
             run.say_unreadable_holder(&UnreadableLock {
                 refname: format!("refs/queue-lock/{other}"),
                 commit: String::new(),
-                why: format!("the lock of run {other} is held by an active run"),
+                why: held_why(&other, holder),
             });
             return refused(holder);
         }
@@ -400,7 +403,7 @@ fn acquire_with<R: Run>(
                 run.say_unreadable_holder(&UnreadableLock {
                     refname: SHARED_REF.to_owned(),
                     commit: commit.clone(),
-                    why: format!("the lock is held by run {holder}, which is still active"),
+                    why: held_why(&holder, state),
                 });
                 return refused(state);
             }
@@ -470,6 +473,15 @@ fn acquire_with<R: Run>(
         SharedLock::Held { holder, .. } => refused(run.holder(&holder)),
         // no lock and yet no push: the forge does not take it
         SharedLock::Free | SharedLock::Unreadable(_) => Acquire::Unproven,
+    }
+}
+
+fn held_why(run_id: &str, holder: Holder) -> String {
+    match holder {
+        Holder::Active => format!("the lock is held by run {run_id}, which is still active"),
+        Holder::Ended | Holder::Unknown => {
+            format!("the forge does not say that run {run_id}, which holds the lock, has ended")
+        }
     }
 }
 
@@ -568,7 +580,13 @@ pub fn queue_drain<R: Run>(run: &mut R, git: &Gitq, run_id: &str, hold_max: Opti
                 return 0;
             }
         }
-        if run.process(&refs) {
+        let ok = run.process(&refs);
+        // The round needed a fresh read of the forge and did not get one.
+        if run.blind() {
+            lock_release(git, run_id);
+            return stranded(run);
+        }
+        if ok {
             failed_sig.clear();
         } else {
             failed_sig = sig;

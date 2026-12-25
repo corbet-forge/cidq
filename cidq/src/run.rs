@@ -282,8 +282,10 @@ pub struct RunState {
     pub halving: bool,
     /// This round left entries queued for a red batch on a red main: nothing to run again by itself.
     pub main_red: bool,
-    /// The last read of the waiting entries failed, also at the last try.
+    /// The last read of the queue failed, also at the last try.
     pub blind: bool,
+    /// How often this round rebuilt a batch because main had moved.
+    pub rebuilds: u32,
     /// This round left entries queued for a transport or machine fault, or anything else than a red main.
     pub fault: bool,
     /// The red jobs of the last red batch (`LAST_RED`); empty until a batch is red (the shell's `:-unknown`
@@ -627,14 +629,14 @@ impl<'a> QueueRun<'a> {
     }
 
     /// `run_active`: the Actions run of this id may still be going — that is, neither a status that proves its
-    /// end (`success`, `failure`, `cancelled`, `skipped`) was read, nor that the forge no longer has it (404).
+    /// end (`success`, `failure`, `cancelled`, `skipped`) was read. A 404 proves none.
     /// An unreadable or malformed answer and every other status keep the lock.
     pub fn run_active(&self, run_id: &str) -> bool {
         self.run_holder(run_id) != Holder::Ended
     }
 
-    /// [`Self::run_active`] in full: whether the forge says the run works, has ended (or no longer exists), or
-    /// says nothing to rely on.
+    /// [`Self::run_active`] in full: whether the forge says the run works, has ended, or says nothing to rely on.
+    /// The forge answers 404 also for a run this login cannot see, so that is nothing to rely on.
     pub fn run_holder(&self, run_id: &str) -> Holder {
         let Ok(id) = run_id.parse::<u64>() else {
             return Holder::Unknown;
@@ -648,8 +650,7 @@ impl<'a> QueueRun<'a> {
                 RunStatus::Running | RunStatus::Waiting => Holder::Active,
                 _ => Holder::Unknown,
             },
-            Ok(None) => Holder::Ended,
-            Err(_) => Holder::Unknown,
+            Ok(None) | Err(_) => Holder::Unknown,
         }
     }
 
@@ -1224,6 +1225,56 @@ impl<'a> QueueRun<'a> {
         self.process_inner(refs_in)
     }
 
+    /// Fetch what the forge has now, tried [`DISPATCH_TRIES`] times. `false` leaves [`RunState::blind`] set.
+    fn refresh(&mut self) -> bool {
+        for attempt in 1..=DISPATCH_TRIES {
+            if self.batch.fetch() == 0 {
+                self.state.blind = false;
+                return true;
+            }
+            self.say_line(&format!(
+                "queue: the queue cannot be read (try {attempt} of {DISPATCH_TRIES})"
+            ));
+            if attempt < DISPATCH_TRIES {
+                self.clock.sleep(DISPATCH_PAUSE);
+            }
+        }
+        self.state.blind = true;
+        false
+    }
+
+    /// The lander said that main moved: the batch `sha`, built on main `base`, is built again, at most
+    /// [`DISPATCH_TRIES`] times in a round. After that the refs wait for the next round of the holder, which has
+    /// its own bounds. Where main did not move at all, the lander's answer is a fault: the same batch would come
+    /// back for ever.
+    fn rebuild(&mut self, kept: &[String], sha: &str, base: &str) -> RoundOutcome {
+        let mut out = RoundOutcome::default();
+        if !self.refresh() {
+            self.state.fault = true;
+            out.fault = true;
+            return out;
+        }
+        let (_, now) = self.git.capture(&["rev-parse", "origin/main"]);
+        if now.trim() == base {
+            self.say_line(&format!(
+                "queue: the lander says main moved under {sha}, but main is where it was; the round fails"
+            ));
+            self.state.fault = true;
+            out.fault = true;
+            return out;
+        }
+        if self.state.rebuilds >= DISPATCH_TRIES {
+            self.say_line(&format!(
+                "queue: main moved {} times in one round; {} waits for the next",
+                self.state.rebuilds + 1,
+                kept.join(" ")
+            ));
+            return out;
+        }
+        self.state.rebuilds += 1;
+        self.process(kept)
+    }
+
     /// The round's success, computed in one place from its outcome: the
     /// drain reads this and nothing else.
     pub fn process_outcome(&mut self, refs_in: &[String]) -> bool {
@@ -1235,7 +1286,12 @@ impl<'a> QueueRun<'a> {
         if refs_in.is_empty() {
             return out;
         }
-        let _ = self.batch.fetch();
+        // Every batch, and every rebuild of one, is made on what the forge says now or not at all.
+        if self.state.blind || !self.refresh() {
+            self.state.fault = true;
+            out.fault = true;
+            return out;
+        }
         let refs: Vec<String> = refs_in
             .iter()
             .filter(|r| self.batch.queue_sha(r).is_some())
@@ -1489,13 +1545,16 @@ impl<'a> QueueRun<'a> {
                     sha: sha.clone(),
                     entries: kept.clone(),
                 });
-                self.batch.landed_cleanup_at(&kept, &built);
+                // without a fresh read the queue refs stay: the next run finds them in main
+                if self.refresh() {
+                    self.batch.landed_cleanup_at(&kept, &built);
+                }
                 out.kept.extend(kept.iter().cloned());
                 return out;
             }
             if lrc == 3 {
                 self.say_notice(&cidn::Notice::MainMoved);
-                out.fold(self.process(&kept));
+                out.fold(self.rebuild(&kept, &sha, main_out.trim()));
                 return out;
             }
             self.say_notice(&cidn::Notice::LanderRefused { exit: lrc });
@@ -1528,7 +1587,11 @@ impl<'a> QueueRun<'a> {
             return out;
         }
         // Red: main may have taken the same content meanwhile.
-        let _ = self.batch.fetch();
+        if !self.refresh() {
+            self.state.fault = true;
+            out.fault = true;
+            return out;
+        }
         if self.batch.drop_if_main_holds_at(&sha, &kept, &built) {
             out.kept.extend(kept.iter().cloned());
             return out;
@@ -1946,21 +2009,13 @@ impl<'a> QueueRun<'a> {
 
 impl LockRun for QueueRun<'_> {
     fn waiting(&mut self) -> Vec<String> {
-        for attempt in 1..=DISPATCH_TRIES {
-            if self.batch.fetch() == 0 {
-                if let Some(refs) = self.batch.try_waiting() {
-                    self.state.blind = false;
-                    return refs;
-                }
+        if self.refresh() {
+            if let Some(refs) = self.batch.try_waiting() {
+                self.state.blind = false;
+                return refs;
             }
-            self.say_line(&format!(
-                "queue: the queue cannot be read (try {attempt} of {DISPATCH_TRIES})"
-            ));
-            if attempt < DISPATCH_TRIES {
-                self.clock.sleep(DISPATCH_PAUSE);
-            }
+            self.state.blind = true;
         }
-        self.state.blind = true;
         Vec::new()
     }
 
@@ -2000,14 +2055,22 @@ impl LockRun for QueueRun<'_> {
     }
 
     fn process(&mut self, refs: &[String]) -> bool {
+        self.state.blind = false;
+        self.state.rebuilds = 0;
         self.state.main_red = false;
         self.state.fault = false;
         self.isolate_and_process(refs).ok()
     }
 
     fn signature(&mut self) -> String {
-        let (_, out) = self.git.capture(&["rev-parse", "origin/main"]);
-        out.trim().to_owned()
+        let (_, main) = self.git.capture(&["rev-parse", "origin/main"]);
+        let (_, tips) = self.git.capture(&[
+            "for-each-ref",
+            "--format=%(refname:strip=4)=%(objectname)",
+            "refs/remotes/origin/queue/",
+        ]);
+        let tips: Vec<&str> = tips.lines().collect();
+        format!("{} {}", main.trim(), tips.join(" "))
     }
 
     fn gave_up(&mut self, refs: &[String]) {

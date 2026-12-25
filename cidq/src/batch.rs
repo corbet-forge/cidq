@@ -700,7 +700,11 @@ impl<'a> Batch<'a> {
     /// when the old batch's content reached main. An entry without a recorded tip is skipped.
     /// The delete is leased on the built tip.
     pub fn landed_cleanup_at(&mut self, refs: &[String], built: &[Option<String>]) {
-        let _ = self.fetch();
+        // never on stale tracking refs: what stays is found by the next run
+        if self.fetch() != 0 {
+            (self.stderr_sink)("queue: no cleanup after the landing: the fetch failed");
+            return;
+        }
         for (i, entry) in refs.iter().enumerate() {
             if built.get(i).and_then(Option::as_deref).is_none() {
                 (self.stderr_sink)(&format!(
