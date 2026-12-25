@@ -299,20 +299,34 @@ impl cidf::http::Http for ScriptedHttp {
                             json!({"message": "unreadable on purpose"}),
                         ));
                     }
-                    let empty: Vec<Value> = Vec::new();
-                    let source = if status == "running" {
-                        &state.running
+                    // The orphan tables answer their own status; a
+                    // snapshot asks by an unfinished status and is
+                    // answered from the runs table, narrowed by that
+                    // status word, as a forge narrows it.
+                    let mut source: Vec<Value> = Vec::new();
+                    if status == "running" {
+                        source.extend(state.running.iter().cloned());
                     } else if status == "waiting" {
-                        &state.waiting
-                    } else {
-                        &empty
-                    };
+                        source.extend(state.waiting.iter().cloned());
+                    }
+                    let seen: Vec<Value> = source.iter().map(|s| s["id"].clone()).collect();
+                    source.extend(
+                        state
+                            .runs
+                            .iter()
+                            .filter(|r| {
+                                r["status"].as_str() == Some(status.as_str())
+                                    && !seen.iter().any(|id| *id == r["id"])
+                            })
+                            .cloned(),
+                    );
                     let page: usize = q.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
                     let limit: usize = q.get("limit").and_then(|p| p.parse().ok()).unwrap_or(30);
                     let start = (page.saturating_sub(1)) * limit;
                     let shown: Vec<Value> =
                         source.iter().skip(start).take(limit).cloned().collect();
-                    (shown, source.len())
+                    let total = source.len();
+                    (shown, total)
                 } else if let Some(sha) = q.get("head_sha") {
                     if state.runs_unreadable {
                         return Ok(answer(
@@ -603,23 +617,28 @@ fn case_2_a_failed_job_is_red_at_once_and_cancels_only_the_batch_run() {
     cfg9.snapshot = Some({
         // The fresh reading the wait cancels from: this test's own forge,
         // made through the one reading function over the forge interface,
-        // never by hand from parts.
+        // never by hand from parts. It carries the record commit and sha
+        // this run published, for the one guard.
         let api2 = forge.api();
         let repo2 = repo();
-        Arc::new(move || {
-            BatchSnapshot::read(
-                &*api2,
-                &repo2,
-                "queue-batch/9-1".to_owned(),
-                Some(BatchRecord {
-                    commit: "r".repeat(40),
-                    sha: SHA.to_owned(),
-                    branch: "queue-batch/9-1".to_owned(),
-                    entries: Vec::new(),
-                }),
-                Some(SHA.to_owned()),
-            )
-        })
+        (
+            Arc::new(move || {
+                BatchSnapshot::read(
+                    &*api2,
+                    &repo2,
+                    "queue-batch/9-1".to_owned(),
+                    Some(BatchRecord {
+                        commit: "r".repeat(40),
+                        sha: SHA.to_owned(),
+                        branch: "queue-batch/9-1".to_owned(),
+                        entries: Vec::new(),
+                    }),
+                    Some(SHA.to_owned()),
+                )
+            }),
+            "r".repeat(40),
+            SHA.to_owned(),
+        )
     });
     let outcome = wait_ci(
         &*api,

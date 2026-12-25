@@ -258,7 +258,7 @@ struct Script {
     runs_fail_on_call: BTreeMap<String, u32>,
     /// Runs listing calls per sha, for the snapshot decision.
     runs_listing_calls: BTreeMap<String, u32>,
-    /// The branch-wide runs listing (no `head_sha`, no `status`) answers 500.
+    /// The branch-wide runs listing (asked by an unfinished status) answers 500.
     branch_unreadable: bool,
 }
 
@@ -436,7 +436,10 @@ impl cidf::http::Http for ForgeHttp {
                 }
                 if state.branch_unreadable
                     && !q.contains_key("head_sha")
-                    && !q.contains_key("status")
+                    && matches!(
+                        q.get("status").map(String::as_str),
+                        Some("waiting" | "blocked" | "running")
+                    )
                 {
                     return Ok(answer(
                         request,
@@ -631,15 +634,18 @@ impl cidf::http::Http for ForgeHttp {
     }
 }
 
-/// A clock that never sleeps (the suite finishes at once); `now` is fixed unless advanced.
+/// A clock that never sleeps (the suite finishes at once); `now` is fixed unless advanced. The epoch is
+/// handed in: a test that judges a record's age sets it, instead of a process-wide variable.
 struct FakeClock {
     now: Mutex<Instant>,
+    epoch: Mutex<i64>,
 }
 
 impl FakeClock {
     fn new() -> Self {
         Self {
             now: Mutex::new(Instant::now()),
+            epoch: Mutex::new(1_700_000_100),
         }
     }
 }
@@ -651,6 +657,9 @@ impl Clock for FakeClock {
     fn sleep(&self, _dur: Duration) {
         // Advancing by the slept duration keeps wait_ci's timeout honest without waiting.
         *self.now.lock().unwrap() += _dur;
+    }
+    fn epoch_secs(&self) -> i64 {
+        *self.epoch.lock().unwrap()
     }
 }
 
@@ -741,9 +750,6 @@ fn queue_run<'a>(
     let _ = http;
     (q, forge)
 }
-
-/// Serialises the tests that set `QUEUE_NOW` (the legacy-record age).
-static QUEUE_NOW_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The drain's round for these refs: the clean-up the holder loop runs
 /// once the lock is taken, then the round itself.
@@ -3418,76 +3424,6 @@ fn a_failed_record_push_starts_nothing() {
     );
 }
 
-/// A moved record is not deleted: the record delete is leased on the
-/// commit the record stood at when the snapshot was read, so a record
-/// that moved after the head went stays for the next pass.
-#[test]
-fn a_moved_record_is_not_deleted() {
-    let f = Fixture::new();
-    let tip = f.add_queue("a", "a.txt", 1);
-    let other = f.add_queue("b", "b.txt", 2);
-    let lander = f.lander("ok");
-    git_in(
-        &f.work,
-        &[
-            "push",
-            "-q",
-            "origin",
-            &format!("{tip}:refs/heads/queue-batch/100-1"),
-        ],
-    );
-    let record = push_record(&f, "queue-batch/100-1", &tip);
-    // The record moves to a commit naming another batch commit: prune
-    // reads it fresh, so the proof refuses (head != recorded) and
-    // neither ref goes. The move itself is a force push, as an operator
-    // would make it.
-    let moved = git_in(
-        &f.work,
-        &[
-            "-c",
-            "user.name=queue-record",
-            "-c",
-            "user.email=queue-record@invalid",
-            "commit-tree",
-            &git_in(&f.work, &["rev-parse", &format!("{other}^{{tree}}")]),
-            "-m",
-            &format!("{other}\nbranch: queue-batch/100-1\nentries:"),
-        ],
-    );
-    assert_ne!(moved, record);
-    git_in(
-        &f.work,
-        &[
-            "push",
-            "-q",
-            "-f",
-            "origin",
-            &format!("{moved}:refs/queue-batches/queue-batch/100-1"),
-        ],
-    );
-    let sink = TestSink::default();
-    let clock = FakeClock::new();
-    let cfg = cfg_for(&f, &lander);
-    let mut script = Script::default();
-    script.run_by_id.insert(
-        100,
-        run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
-    );
-    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg);
-    cleanup_all(&mut q);
-    assert!(
-        f.origin_ref("refs/heads/queue-batch/100-1").is_some(),
-        "a moved record keeps its head: {:?}",
-        f.origin_refs()
-    );
-    assert_eq!(
-        f.origin_ref("refs/queue-batches/queue-batch/100-1"),
-        Some(moved.clone()),
-        "the moved record is not deleted: {:?}",
-        f.origin_refs()
-    );
-}
-
 /// A refused rejection in the build is carried by the outcome: the kept
 /// entries land, the round reads failed, and the refusal names its entry.
 #[test]
@@ -3706,9 +3642,9 @@ fn a_living_batch_between_its_record_push_and_its_head_push_survives() {
 
 /// A legacy record (no `branch:` line, as written before 0.2.1) with
 /// head matching the recorded sha: an old one (committer date over a
-/// day before `QUEUE_NOW`) with no unfinished run on the branch is
-/// cleaned up; a fresh one, or one with an unfinished run on the
-/// branch, stays with the manual leased-delete line.
+/// day before the handed-in clock's epoch) with no unfinished run on
+/// the branch is cleaned up; a fresh one, or one with an unfinished
+/// run on the branch, stays with the manual leased-delete line.
 #[test]
 fn a_legacy_record_without_branch_is_cleaned_only_when_old_and_idle() {
     for case in ["old-idle", "fresh-idle", "old-busy"] {
@@ -3768,17 +3704,9 @@ fn a_legacy_record_without_branch_is_cleaned_only_when_old_and_idle() {
             script.runs = vec![run_json(11, "ci.yml", "running", "queue-batch/100-1", &tip)];
         }
         let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-        // `record_older_than_a_day` reads QUEUE_NOW; set it only for this
-        // cleanup, restoring the prior value after.
-        let prior = std::env::var("QUEUE_NOW").ok();
-        let _guard = QUEUE_NOW_LOCK.lock().unwrap();
-        std::env::set_var("QUEUE_NOW", now.to_string());
+        // The clock handed in reads `now`: `record_older_than_a_day`
+        // judges the record against it, with no process-wide variable.
         cleanup_all(&mut q);
-        match prior {
-            Some(v) => std::env::set_var("QUEUE_NOW", v),
-            None => std::env::remove_var("QUEUE_NOW"),
-        }
-        drop(_guard);
         if case == "old-idle" {
             assert!(
                 f.origin_ref("refs/heads/queue-batch/100-1").is_none(),
@@ -3905,9 +3833,13 @@ fn an_empty_queue_with_a_leftover_batch_clears_it() {
     );
 }
 
-/// A ref moved after the snapshot survives the delete, against the real
-/// test remote: the head moved (pushed again) after the listing read
-/// it, so its leased delete fails and the new head stays.
+/// A head moved after the snapshot survives the delete, against the
+/// real test remote: the snapshot read the head and the record, no
+/// line was printed until the batch was judged cleaned up, and on
+/// that line the head is pushed again — between the judgement and
+/// the delete — so the leased delete fails and the new head stays.
+/// Without `--force-with-lease` on that delete the new head would
+/// go, and this test would be red.
 #[test]
 fn a_head_moved_after_the_snapshot_survives_the_delete() {
     let f = Fixture::new();
@@ -3925,6 +3857,24 @@ fn a_head_moved_after_the_snapshot_survives_the_delete() {
     let record = push_record(&f, "queue-batch/100-1", &tip);
     let lander = f.lander("ok");
     let sink = TestSink::default();
+    let work = f.work.clone();
+    let moved_to = other.clone();
+    let mut done = false;
+    *sink.on_line.lock().unwrap() = Some(Box::new(move |line: &str| {
+        if !done && line.contains("cleaned up the batch refs of queue-batch/100-1") {
+            done = true;
+            git_in(
+                &work,
+                &[
+                    "push",
+                    "-q",
+                    "-f",
+                    "origin",
+                    &format!("{moved_to}:refs/heads/queue-batch/100-1"),
+                ],
+            );
+        }
+    }));
     let clock = FakeClock::new();
     let mut script = Script::default();
     script.run_by_id.insert(
@@ -3932,37 +3882,28 @@ fn a_head_moved_after_the_snapshot_survives_the_delete() {
         run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
     );
     let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    // Move the head after the record was written but before the pass:
-    // the snapshot reads head != recorded, so nothing is deleted.
-    git_in(
-        &f.work,
-        &[
-            "push",
-            "-q",
-            "-f",
-            "origin",
-            &format!("{other}:refs/heads/queue-batch/100-1"),
-        ],
-    );
     cleanup_all(&mut q);
     assert_eq!(
         f.origin_ref("refs/heads/queue-batch/100-1"),
         Some(other.clone()),
-        "the moved head survives: {:?}",
+        "the head moved between the judgement and the delete survives: {:?}",
         f.origin_refs()
     );
     assert_eq!(
         f.origin_ref("refs/queue-batches/queue-batch/100-1"),
         Some(record.clone()),
-        "the record stays too: {:?}",
+        "the record stays too, the head's delete having failed: {:?}",
         f.origin_refs()
     );
 }
 
 /// A record moved after the snapshot survives the delete, against the
-/// real test remote: the record named another branch when read, so
-/// the snapshot drops it and neither ref is deleted. (The lease itself
-/// is covered by `a_moved_record_is_not_deleted`.)
+/// real test remote: the snapshot read the record standing at its
+/// commit and judged the batch cleaned up, and on that line the
+/// record is rewritten — between the judgement and the record's
+/// delete — so the leased delete fails and the moved record stays.
+/// Without `--force-with-lease` on that delete the moved record
+/// would go, and this test would be red.
 #[test]
 fn a_record_moved_after_the_snapshot_survives_the_delete() {
     let f = Fixture::new();
@@ -3978,17 +3919,8 @@ fn a_record_moved_after_the_snapshot_survives_the_delete() {
         ],
     );
     let record = push_record(&f, "queue-batch/100-1", &tip);
-    let lander = f.lander("ok");
-    let sink = TestSink::default();
-    let clock = FakeClock::new();
-    let mut script = Script::default();
-    script.run_by_id.insert(
-        100,
-        run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
-    );
-    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    // Rewrite the record to name another commit after the snapshot's
-    // listing would have read it: head != recorded, so both stay.
+    // The record the move puts there: another commit, naming the same
+    // branch and another batch commit.
     let moved = git_in(
         &f.work,
         &[
@@ -4003,27 +3935,155 @@ fn a_record_moved_after_the_snapshot_survives_the_delete() {
         ],
     );
     assert_ne!(moved, record);
-    git_in(
-        &f.work,
-        &[
-            "push",
-            "-q",
-            "-f",
-            "origin",
-            &format!("{moved}:refs/queue-batches/queue-batch/100-1"),
-        ],
+    let lander = f.lander("ok");
+    let sink = TestSink::default();
+    let work = f.work.clone();
+    let moved2 = moved.clone();
+    let mut done = false;
+    *sink.on_line.lock().unwrap() = Some(Box::new(move |line: &str| {
+        if !done && line.contains("cleaned up the batch refs of queue-batch/100-1") {
+            done = true;
+            git_in(
+                &work,
+                &[
+                    "push",
+                    "-q",
+                    "-f",
+                    "origin",
+                    &format!("{moved2}:refs/queue-batches/queue-batch/100-1"),
+                ],
+            );
+        }
+    }));
+    let clock = FakeClock::new();
+    let mut script = Script::default();
+    script.run_by_id.insert(
+        100,
+        run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
     );
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
     cleanup_all(&mut q);
-    assert_eq!(
-        f.origin_ref("refs/heads/queue-batch/100-1"),
-        Some(tip.clone()),
-        "the head survives a moved record: {:?}",
+    assert!(
+        f.origin_ref("refs/heads/queue-batch/100-1").is_none(),
+        "the head went, judged before the move: {:?}",
         f.origin_refs()
     );
     assert_eq!(
         f.origin_ref("refs/queue-batches/queue-batch/100-1"),
         Some(moved.clone()),
-        "the moved record survives: {:?}",
+        "the record moved between the judgement and its delete survives: {:?}",
+        f.origin_refs()
+    );
+}
+
+/// This run's own batch, its record rewritten by another run of the
+/// same branch after the red (another record commit, another sha):
+/// nothing is cancelled and nothing is deleted, and the one line
+/// says so.
+#[test]
+fn a_record_rewritten_by_another_run_of_the_same_branch_cancels_and_deletes_nothing() {
+    let f = Fixture::new();
+    let tip_a = f.add_queue("a", "a.txt", 1);
+    let tip_b = f.add_queue("b", "b.txt", 2);
+    let lander = f.lander("ok");
+    // The merged batch commit of a+b, as build() makes it (merge a, then b).
+    let batch_sha = {
+        git_in(&f.work, &["checkout", "-q", "-B", "expect2", "main"]);
+        git_in(&f.work, &["merge", "-q", "--ff-only", &tip_a]);
+        git_in(
+            &f.work,
+            &["merge", "-q", "--no-edit", "-m", "queue: b", &tip_b],
+        );
+        let s = git_in(&f.work, &["rev-parse", "HEAD"]);
+        git_in(&f.work, &["checkout", "-q", "main"]);
+        s
+    };
+    let mut script = Script::default();
+    script.runs = vec![
+        run_json(7, "ci.yml", "running", &bref(1), &batch_sha),
+        dispatched_json(8, "ci.yml", "running", &bref(1), &batch_sha),
+        run_json(9, "ci.yml", "success", &bref(2), &batch_sha),
+        run_json(10, "ci.yml", "success", &bref(3), &batch_sha),
+    ];
+    script
+        .jobs
+        .insert(7, vec![job_json(71, 7, "build", "failure")]);
+    script.logs.insert(71, REAL_FAIL.to_owned());
+    script
+        .jobs
+        .insert(8, vec![job_json(81, 8, "build", "running")]);
+    script.branch_heads.insert(bref(1), batch_sha.clone());
+    script.by_sha_statuses.insert(
+        batch_sha.clone(),
+        vec![("queue".to_owned(), format!("in batch {}", bref(1)))],
+    );
+    let sink = TestSink::default();
+    let work = f.work.clone();
+    let mut done = false;
+    *sink.on_line.lock().unwrap() = Some(Box::new(move |line: &str| {
+        if !done && line.contains("red without waiting") {
+            done = true;
+            // Another run of the same branch rewrites the record: a
+            // new commit naming another sha, the same branch.
+            let rewritten = git_in(
+                &work,
+                &[
+                    "-c",
+                    "user.name=queue-record",
+                    "-c",
+                    "user.email=queue-record@invalid",
+                    "commit-tree",
+                    &git_in(&work, &["rev-parse", &format!("{tip_b}^{{tree}}")]),
+                    "-m",
+                    &format!("{tip_b}\nbranch: {}\nentries:", bref(1)),
+                ],
+            );
+            git_in(
+                &work,
+                &[
+                    "push",
+                    "-q",
+                    "-f",
+                    "origin",
+                    &format!("{rewritten}:refs/queue-batches/{}", bref(1)),
+                ],
+            );
+        }
+    }));
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
+    assert!(
+        drain_round(&mut q, &["a".to_owned(), "b".to_owned()]),
+        "{}",
+        sink.joined()
+    );
+    assert!(
+        forge.with(|s| s.cancelled.clone()).is_empty(),
+        "the rewritten record cancels nothing: {:?}",
+        forge.with(|s| s.cancelled.clone())
+    );
+    assert!(
+        !sink.joined().contains("cancelled run 8"),
+        "no cancel was said: {}",
+        sink.joined()
+    );
+    assert!(
+        sink.joined().contains(&format!(
+            "queue: the batch ref {} stays: its record is not the one this run published, so nothing is cancelled or deleted",
+            bref(1)
+        )),
+        "the one line is said: {}",
+        sink.joined()
+    );
+    assert!(
+        f.origin_ref(&format!("refs/heads/{}", bref(1))).is_some(),
+        "the head is not deleted: {:?}",
+        f.origin_refs()
+    );
+    assert!(
+        f.origin_ref(&format!("refs/queue-batches/{}", bref(1)))
+            .is_some(),
+        "the rewritten record is not deleted: {:?}",
         f.origin_refs()
     );
 }

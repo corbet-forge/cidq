@@ -61,6 +61,12 @@ impl WaitOutcome {
 pub trait Clock {
     fn now(&self) -> Instant;
     fn sleep(&self, dur: Duration);
+    /// Seconds since the epoch, for the age and budget questions: the
+    /// system time by default. A test hands in its own, so no test sets
+    /// a process-wide clock.
+    fn epoch_secs(&self) -> i64 {
+        crate::lock::system_now()
+    }
 }
 
 /// The real clock: the system monotonic clock, slept on.
@@ -74,7 +80,19 @@ impl Clock for SystemClock {
     fn sleep(&self, dur: Duration) {
         std::thread::sleep(dur);
     }
+
+    fn epoch_secs(&self) -> i64 {
+        crate::lock::env_now(&|name| std::env::var(name).ok())
+    }
 }
+
+/// Reads a fresh snapshot of the batch being waited on from the forge,
+/// with the record commit and sha this run published for it.
+pub type SnapshotRead = (
+    std::sync::Arc<dyn Fn() -> BatchSnapshot + Send + Sync>,
+    String,
+    String,
+);
 
 /// The conditions [`wait_ci`] and its helpers need beyond the forge: the wanted workflows, the budget and the poll
 /// interval. `ci_wait` and `poll` are the shell's `QUEUE_CI_WAIT` (3600) and `QUEUE_POLL` (15).
@@ -90,9 +108,10 @@ pub struct CiConfig {
     pub token: Option<cidf::Token>,
     /// Reads a fresh snapshot of the batch being waited on from the forge
     /// (its record and head as they stand now), for the cancel after a
-    /// gating job failed. `None` (the default) cancels nothing: ownership
-    /// is never guessed, and no snapshot is built by hand.
-    pub snapshot: Option<std::sync::Arc<dyn Fn() -> BatchSnapshot + Send + Sync>>,
+    /// gating job failed, together with the record commit and sha this
+    /// run published for it. `None` (the default) cancels nothing:
+    /// ownership is never guessed, and no snapshot is built by hand.
+    pub snapshot: Option<SnapshotRead>,
 }
 
 impl std::fmt::Debug for CiConfig {
@@ -822,15 +841,25 @@ pub fn runs_on(api: &dyn Api, repo: &RepoId, sha: &str) -> Option<Vec<Run>> {
     api.all_runs(repo, &filter).ok()
 }
 
-/// Every run on `batch_ref`, whatever commit it is on: the listing is
-/// asked for with no commit filter and narrowed by the branch the forge
-/// prints for the run. `None` when the listing cannot be read.
+/// The unfinished runs on `batch_ref`, whatever commit they are on: the
+/// one question a clean-up asks ("is anything still going on this
+/// branch?"). `RunFilter` has no branch field, so each unfinished
+/// status is asked for one by one — never a long list, so the 1000-run
+/// bound of `all_runs` is not reached for a branch's going runs — and
+/// the answers are narrowed by the branch the forge prints for the
+/// run. `None` when any listing cannot be read: a cut-off answer keeps
+/// the batch, as before.
 pub fn runs_on_branch(api: &dyn Api, repo: &RepoId, batch_ref: &str) -> Option<Vec<Run>> {
-    api.all_runs(repo, &RunFilter::default()).ok().map(|runs| {
-        runs.into_iter()
-            .filter(|r| r.git_ref == batch_ref)
-            .collect()
-    })
+    let mut runs = Vec::new();
+    for status in [RunStatus::Waiting, RunStatus::Blocked, RunStatus::Running] {
+        let filter = RunFilter {
+            status: Some(status),
+            ..RunFilter::default()
+        };
+        let page = api.all_runs(repo, &filter).ok()?;
+        runs.extend(page.into_iter().filter(|r| r.git_ref == batch_ref));
+    }
+    Some(runs)
 }
 
 /// The runs of `batch_ref` on `sha`: [`runs_on`] narrowed by [`runs_of`]. `None` when the listing cannot be read.
@@ -875,8 +904,8 @@ impl BatchRecord {
 
 /// The one snapshot of a batch on the forge: its own record
 /// ([`BatchRecord`], written where the batch is built), the present
-/// commit of its head ref, and every run on the batch branch, whatever
-/// commit it is on. One reading decides cancelling and deleting alike;
+/// commit of its head ref, and the unfinished runs on the batch branch,
+/// whatever commit they are on. One reading decides cancelling and deleting alike;
 /// no part is asked twice over two readings, and a missing, unreadable
 /// or moved part is no proof — each is `None` here and a refusal where
 /// the snapshot is acted on.
@@ -896,9 +925,9 @@ impl BatchSnapshot {
     /// rule in `run` to judge, and for nothing that trusts a branch
     /// name). A record of another branch is no record of this batch,
     /// so no run is read for it and nothing cancelling or deleting can
-    /// act on it. Every run on the batch branch is read here from
-    /// `api`, narrowed to the branch: a run of another sha keeps the
-    /// batch all the same. The one reader that reads record and head
+    /// act on it. The unfinished runs on the batch branch are read here
+    /// from `api`, narrowed to the branch: a run of another sha keeps
+    /// the batch all the same. The one reader that reads record and head
     /// from the forge is in `run`.
     pub(crate) fn assembled(
         api: &dyn Api,
@@ -950,10 +979,21 @@ impl BatchSnapshot {
         self.head.as_deref()
     }
 
-    /// Every run on the batch branch, whatever commit it is on.
-    /// `None`: could not be read.
+    /// The unfinished runs on the batch branch, whatever commit they
+    /// are on. `None`: could not be read.
     pub fn runs(&self) -> Option<&[Run]> {
         self.runs.as_deref()
+    }
+
+    /// The one guard for this run's own batch: the record read is the
+    /// one this run published — the same record commit and the same
+    /// sha — else nothing is cancelled and nothing is deleted. The
+    /// clean-up, the post-red cancel and the wait's cancel all ask
+    /// this one question.
+    pub fn published(&self, commit: &str, sha: &str) -> bool {
+        self.record
+            .as_ref()
+            .is_some_and(|r| r.commit == commit && r.sha == sha)
     }
 
     /// Whether the record of this snapshot is a legacy one: it names
@@ -1138,9 +1178,11 @@ pub fn wait_ci(
             // Cancelling rides on a fresh snapshot read from the forge
             // (record and head as they stand now); with none supplied
             // nothing is cancelled, and no snapshot is built by hand here.
-            if let Some(read) = &cfg.snapshot {
+            // The same guard as the clean-up: only the record this run
+            // published proves ownership, else nothing is cancelled.
+            if let Some((read, commit, sha)) = &cfg.snapshot {
                 let snap = read();
-                if snap.batch_ref == batch_ref {
+                if snap.batch_ref == batch_ref && snap.published(commit, sha) {
                     for notice in cancel_snapshot_runs(api, repo, &snap, &cfg.workflows) {
                         say(notice);
                     }

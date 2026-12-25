@@ -754,6 +754,15 @@ impl<'a> QueueRun<'a> {
         }
     }
 
+    /// The one line for this run's own batch when the record read is
+    /// not the one this run published: nothing is cancelled, nothing
+    /// is deleted.
+    fn say_not_published(&self, batch_ref: &str) {
+        self.say_line(&format!(
+            "queue: the batch ref {batch_ref} stays: its record is not the one this run published, so nothing is cancelled or deleted"
+        ));
+    }
+
     /// The owner question of a clean-up pass: the queue run that made
     /// this batch is known to the forge as finished, and it is not this
     /// run. `None`: a reason the batch stays, printed by the caller.
@@ -876,10 +885,8 @@ impl<'a> QueueRun<'a> {
         // sha, is another batch's record now: cancel nothing, delete
         // nothing, and say so in one line.
         if let Some((_, published_commit, published_sha)) = own {
-            if record.commit != published_commit || record.sha != published_sha {
-                self.say_line(&format!(
-                    "queue: the batch ref {batch_ref} stays: its record is not the one this run published, so nothing is cancelled or deleted"
-                ));
+            if !snap.published(published_commit, published_sha) {
+                self.say_not_published(batch_ref);
                 return;
             }
         }
@@ -940,9 +947,13 @@ impl<'a> QueueRun<'a> {
             }
             return;
         }
-        // Delete head, then record, each leased on the commit just read;
-        // a delete that fails is printed and leaves the rest. A ref
-        // moved since the listing fails its lease and stays.
+        // The batch is judged cleaned up; the line is said before the
+        // leased deletes, so what happens in between them is the
+        // deletes' own business (a ref moved since the listing fails
+        // its lease below and stays). Delete head, then record, each
+        // leased on the commit just read; a delete that fails is
+        // printed and leaves the rest.
+        self.say_line(&format!("queue: cleaned up the batch refs of {batch_ref}"));
         if let Some(head_sha) = &head {
             if !self.delete_ref(&format!("refs/heads/{batch_ref}"), head_sha) {
                 self.say_line(&format!(
@@ -955,9 +966,7 @@ impl<'a> QueueRun<'a> {
             self.say_line(&format!(
                 "queue: the head of {batch_ref} is gone but its record stays: the leased delete of {BATCHES_REFS}/{batch_ref} failed, the next pass removes it"
             ));
-            return;
         }
-        self.say_line(&format!("queue: cleaned up the batch refs of {batch_ref}"));
     }
 
     /// Whether the record commit is older than 24 hours by the committer
@@ -972,7 +981,7 @@ impl<'a> QueueRun<'a> {
         let Ok(at) = out.trim().parse::<i64>() else {
             return false;
         };
-        crate::lock::env_now(&|n| std::env::var(n).ok()) - at > 24 * 60 * 60
+        self.clock.epoch_secs() - at > 24 * 60 * 60
     }
 
     /// For the tests only: make the clean-up's listing of batch heads
@@ -994,8 +1003,15 @@ impl<'a> QueueRun<'a> {
     /// the same clean-up for its own name: the record commit and the
     /// sha this run published prove ownership, so a record rewritten
     /// since (another commit, another sha) cancels and deletes
-    /// nothing.
+    /// nothing. The guard comes first, before any fetch or listing of
+    /// the clean-up: a record that is missing or not the published one
+    /// gives the one line and nothing else happens.
     fn delete_own_batch(&self, batch_ref: &str, published_commit: &str, published_sha: &str) {
+        let snap = self.snapshot(batch_ref, None);
+        if !snap.published(published_commit, published_sha) {
+            self.say_not_published(batch_ref);
+            return;
+        }
         self.cleanup_batches(Some((
             batch_ref.to_owned(),
             published_commit.to_owned(),
@@ -1306,10 +1322,17 @@ impl<'a> QueueRun<'a> {
             ci_cfg.snapshot = Some({
                 // A fresh reading through the one reader: the closure
                 // owns its clone, so it can be called whenever the wait
-                // cancels.
+                // cancels. It carries the record commit and sha this
+                // run published, for the one guard.
                 let reader = self.reader.clone();
                 let batch_ref = batch_ref.clone();
-                Arc::new(move || reader.read(&batch_ref, None))
+                let published = record_commit.as_deref().unwrap_or_default().to_owned();
+                let sha2 = sha.clone();
+                (
+                    Arc::new(move || reader.read(&batch_ref, None)),
+                    published,
+                    sha2,
+                )
             });
             let sink: &dyn cidn::Sink = self.sink;
             let mut say = |n: cidn::Notice| {
@@ -1358,22 +1381,14 @@ impl<'a> QueueRun<'a> {
                 // must still be the one this run published. A rewritten
                 // record cancels nothing and says so in one line.
                 let published = record_commit.as_deref().unwrap_or_default();
-                match snap.record() {
-                    Some(rec) if rec.commit == published && rec.sha == sha => {
-                        for notice in ci::cancel_snapshot_runs(
-                            &*self.api,
-                            &self.repo,
-                            &snap,
-                            &self.cfg.ci_list(),
-                        ) {
-                            self.say_notice(&notice);
-                        }
+                if snap.published(published, &sha) {
+                    for notice in
+                        ci::cancel_snapshot_runs(&*self.api, &self.repo, &snap, &self.cfg.ci_list())
+                    {
+                        self.say_notice(&notice);
                     }
-                    _ => {
-                        self.say_line(&format!(
-                            "queue: the batch ref {batch_ref} stays: its record is not the one this run published, so nothing is cancelled or deleted"
-                        ));
-                    }
+                } else {
+                    self.say_not_published(&batch_ref);
                 }
             }
             if outcome == WaitOutcome::Green {
@@ -1885,7 +1900,7 @@ impl LockRun for QueueRun<'_> {
     }
 
     fn now(&mut self) -> i64 {
-        crate::lock::env_now(&|n| std::env::var(n).ok())
+        self.clock.epoch_secs()
     }
 
     fn say(&mut self, text: &str) {
