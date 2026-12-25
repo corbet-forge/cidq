@@ -7,27 +7,14 @@ use std::process::Command;
 
 const CCID: &str = r#"#!/bin/sh
 set -eu
-if [ "$1" = runtime-run ]; then
-  while [ "$1" != -- ]; do shift; done
-  shift
-  exec "$@"
-fi
-check=
 while [ $# -gt 0 ]; do
-  case "$1" in --source|--repo) source=$2; shift ;; --check) check=$2; shift ;; esac
+  case "$1" in --source) source=$2; shift ;; --job) job=$2; shift ;; esac
   shift
 done
 cd "$source"
 if [ "$(git remote get-url origin)" != "$(git config remote.origin.url)" ]; then
   echo 'ccid: Repository identity requires an HTTP(S) or SSH forge URL' >&2
   exit 2
-fi
-if [ -n "$check" ] && [ "$check" != build ]; then
-  if [ -e ".ci/red-$check" ] || grep -qs "red-$check" src/lib.rs; then
-    echo "ccid: check $check failed: $check" >&2
-    exit 1
-  fi
-  exit 0
 fi
 mkdir -p target
 if [ -e .ci/exit-two ]; then exit 2; fi
@@ -40,10 +27,19 @@ if [ -e .ci/killed-always ]; then kill -9 $$; fi
 if [ -e .ci/killed-once ] && [ ! -e target/killed ]; then : > target/killed; kill -9 $$; fi
 if [ -e .ci/no-runner ]; then echo 'ccid job-run: the runner cannot build this' >&2; exit 1; fi
 if [ -e .ci/undo-lock ]; then git checkout --quiet Cargo.lock; fi
-if ! RUSTC_WRAPPER= CARGO_TARGET_DIR="$source/target" cargo build --quiet --locked; then
-  echo "ccid: check ${check:-verify} failed: cargo build" >&2
-  exit 2
-fi
+checks=$(sed -n "/^\[jobs.$job\]/,\$ s/^checks *= *\[\(.*\)\]/\1/p" .ci/ccid.toml | tr -d '" ' | tr ',' ' ')
+# As `ccid check`: the checks in their order, up to the first that fails.
+for check in ${checks:-verify}; do
+  if [ "$check" = build ] || [ "$check" = verify ]; then
+    if ! RUSTC_WRAPPER= CARGO_TARGET_DIR="$source/target" cargo build --quiet --locked; then
+      echo "ccid: check $check failed: cargo build" >&2
+      exit 1
+    fi
+  elif [ -e ".ci/red-$check" ] || grep -qs "red-$check" src/lib.rs; then
+    echo "ccid: check $check failed: $check" >&2
+    exit 1
+  fi
+done
 "#;
 
 fn call(program: &str, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
@@ -79,6 +75,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
     full.extend(args);
     call("git", dir, &full, &env)
 }
+
+const VERDICT: &str =
+    "[jobs.verify]\nchecks = [\"verify\"]\ncommand = [\"ccid:run-declared-checks\"]\n";
 
 struct Forge {
     dir: tempfile::TempDir,
@@ -157,7 +156,7 @@ impl Forge {
             &[
                 ("Cargo.toml", &manifest),
                 ("src/lib.rs", lib),
-                (".ci/ccid.toml", "[jobs.verify]\nruns_on = \"linux\"\n"),
+                (".ci/ccid.toml", VERDICT),
                 (".gitignore", "target\n"),
             ],
         );
@@ -277,7 +276,10 @@ fn a_removed_function_breaks_its_users_and_no_one_else() {
         assert!(has(&out, &line), "{out}");
     }
     assert!(has(&out, "ok o/second: passes with the change"), "{out}");
-    assert!(out.contains("ALREADY RED o/broken verify: "), "{out}");
+    assert!(
+        out.contains("ALREADY RED o/broken verify check verify: "),
+        "{out}"
+    );
     assert!(
         out.contains("2 fine, 1 already red, 2 broken by the change, 0 not judged"),
         "{out}"
@@ -295,7 +297,10 @@ fn a_dependent_that_was_red_before_does_not_refuse() {
     let (change, commit) = forge.candidate("o/p", &[("src/lib.rs", SAME)]);
     let (code, out, err) = forge.test(&[&change]);
     assert_eq!(code, 0, "{out}{err}");
-    assert!(out.contains("ALREADY RED o/broken verify: "), "{out}");
+    assert!(
+        out.contains("ALREADY RED o/broken verify check verify: "),
+        "{out}"
+    );
     for consumer in ["first", "indirect"] {
         let lock = forge
             .store()
@@ -338,7 +343,10 @@ fn a_changed_repository_that_fails_without_the_change_too_judges_nothing() {
     let (change, _) = forge.candidate("o/p", &[("README.md", "p\n")]);
     let (code, out, err) = forge.test(&[&change]);
     assert_eq!(code, 3, "{out}{err}");
-    assert!(out.contains("ALREADY RED o/p verify: "), "{out}");
+    assert!(
+        out.contains("ALREADY RED o/p verify check verify: "),
+        "{out}"
+    );
     assert!(
         out.contains("refused: the changed repository cannot be judged"),
         "{out}"
@@ -370,10 +378,6 @@ fn a_dependent_whose_check_cannot_run_is_not_judged() {
     for (marker, reason) in [
         (".ci/exit-two", "job verify: ccid ended with 2"),
         (".ci/killed-always", "job verify was killed twice"),
-        (
-            ".ci/no-runner",
-            "job verify fails with and without the change, and not in a check both times",
-        ),
     ] {
         let forge = forge();
         forge.on_main("o/second", &[(marker, "")]);
@@ -510,12 +514,11 @@ if [ -e .ci/lint-red ]; then echo 'ccid: check lint failed: lint' >&2; exit 1; f
     assert_ne!(code, 0, "the change broke the build of first: {out}{err}");
 }
 
-const CHECKS: &str = "[jobs.verify]\nchecks = [\"lint\", \"build\", \"docs\"]\n";
+const CHECKS: &str = "[jobs.verify]\nchecks = [\"lint\", \"build\", \"docs\"]\ncommand = [\"ccid:run-declared-checks\"]\n";
 
-/// A check which was red before must not hide a later one that the change breaks; `ccid` stops at its first failure,
-/// so each check is run by itself.
+/// `ccid` stops at its first failing check: what stands behind a check which was red before has not run.
 #[test]
-fn a_red_check_does_not_hide_a_broken_one() {
+fn a_check_which_was_red_before_and_leaves_others_unrun_is_red() {
     let forge = forge();
     forge.on_main(
         "o/first",
@@ -524,30 +527,74 @@ fn a_red_check_does_not_hide_a_broken_one() {
     let (change, _) = forge.candidate("o/p", &[("src/lib.rs", "pub fn two() {}\n")]);
     let (code, out, err) = forge.test(&[&change]);
     assert_eq!(code, 1, "{out}{err}");
+    let line =
+        "RED o/first verify: fails with the change, cannot tell: no check after lint has run";
+    assert!(has(&out, line), "{out}");
+}
+
+#[test]
+fn the_last_check_red_before_and_after_is_already_red_and_named() {
+    let forge = forge();
+    forge.on_main(
+        "o/second",
+        &[(".ci/ccid.toml", CHECKS), (".ci/red-docs", "")],
+    );
+    let (change, _) = forge.candidate("o/p", &[("src/lib.rs", SAME)]);
+    let (code, out, err) = forge.test(&[&change]);
+    assert_eq!(code, 0, "{out}{err}");
     assert!(
-        has(
-            &out,
-            "RED o/first build: fails with the change, passes without it"
-        ),
+        out.contains("ALREADY RED o/second verify check docs: "),
         "{out}"
     );
 }
 
 #[test]
-fn the_checks_which_were_red_before_are_named() {
+fn a_failure_outside_any_check_is_red() {
     let forge = forge();
-    forge.on_main(
-        "o/second",
-        &[
-            (".ci/ccid.toml", CHECKS),
-            (".ci/red-lint", ""),
-            (".ci/red-docs", ""),
-        ],
-    );
+    forge.on_main("o/second", &[(".ci/no-runner", "")]);
     let (change, _) = forge.candidate("o/p", &[("src/lib.rs", SAME)]);
     let (code, out, err) = forge.test(&[&change]);
-    assert_eq!(code, 0, "{out}{err}");
-    assert!(out.contains("ALREADY RED o/second lint, docs: "), "{out}");
+    assert_eq!(code, 1, "{out}{err}");
+    let line =
+        "RED o/second verify: fails with the change, cannot tell: no check is named as failed";
+    assert!(has(&out, line), "{out}");
+}
+
+#[test]
+fn a_user_with_a_manifest_and_no_lock_is_not_judged() {
+    let mut forge = forge();
+    forge.crate_("open", "pub fn go() {}\n", &[]);
+    let manifest = std::fs::read_to_string(forge.work("o/open").join("Cargo.toml")).unwrap()
+        + &format!(
+            "p = {{ git = \"{}\", branch = \"main\" }}\n",
+            forge.url("o/p")
+        );
+    std::fs::remove_file(forge.work("o/open").join("Cargo.lock")).unwrap();
+    forge.on_main("o/open", &[("Cargo.toml", &manifest)]);
+    let (change, _) = forge.candidate("o/p", &[("src/lib.rs", SAME)]);
+    let (code, out, err) = forge.test(&[&change]);
+    assert_eq!(code, 3, "{out}{err}");
+    assert!(
+        out.contains("NOT JUDGED o/open: Cargo.toml takes o/p"),
+        "{out}"
+    );
+}
+
+/// Only what this command made is removed.
+#[test]
+fn the_checkout_of_a_repository_which_takes_nothing_any_more_is_removed() {
+    let forge = forge();
+    let (change, _) = forge.candidate("o/p", &[("src/lib.rs", SAME)]);
+    forge.test(&[&change]);
+    let work = forge.store().join("work/o");
+    assert!(work.join("second/.git/cidq-dependent").is_file());
+    let gone = work.join("gone");
+    let foreign = work.join("foreign");
+    std::fs::create_dir_all(gone.join(".git")).unwrap();
+    std::fs::write(gone.join(".git/cidq-dependent"), "").unwrap();
+    std::fs::create_dir_all(&foreign).unwrap();
+    forge.test(&[&change]);
+    assert!(!gone.exists() && foreign.exists() && work.join("second").exists());
 }
 
 /// The user takes another package of the repository on the way: the change is in none of its locks, whatever they are

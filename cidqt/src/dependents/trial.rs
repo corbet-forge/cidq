@@ -2,13 +2,13 @@
 //!
 //! The candidates reach a build through git's own address override: a local mirror of each changed repository whose
 //! main is the candidate, and `url.<mirror>.insteadOf` for every spelling the locks use. In a checkout of the
-//! repository the lock entries of the changed repositories are moved to it, and the checks of the jobs that give the
-//! repository's verdict are run one by one (`ccid check`; a job without checks with `ccid job-run --local`). What fails is run a second time without the candidates: it is
-//! broken by the change only when it passes there, and already red only when a check fails both times. Whatever else
-//! happens judges nothing.
+//! repository the lock entries of the changed repositories are moved to it, and the jobs that give the repository's
+//! verdict are run as its CI runs them (`ccid job-run --local`). A job that fails is run a second time without the
+//! candidates. It is already red only when the same named check fails both times and no other check is left unrun;
+//! every other failure counts against the change. A call that gives no answer judges nothing.
 //!
 //! Everything is written below the store: `mirrors/`, `work/<owner>/<name>` (kept, with its build output, for the
-//! next run), `logs/` and, for a passing repository, the lock files it was tested with in `tested/<owner>/<name>/`.
+//! next run; removed when the repository takes nothing any more), `logs/` and, for a passing repository, the lock files it was tested with in `tested/<owner>/<name>/`.
 use super::graph::{dir_of, git_source, Spec};
 use super::store::{self, git, Repo, Store, GIT_PLACE};
 use super::{Change, Fleet, Plan, PREFIX};
@@ -22,6 +22,12 @@ use toml::{Table, Value};
 
 /// How many lines of a failed job's errors are printed.
 const ERROR_LINES: usize = 3;
+
+/// In the `.git` of a checkout this command made and may remove.
+const MARK: &str = "cidq-dependent";
+
+/// The command of a job which runs its declared checks, one after another, up to the first that fails.
+const DECLARED: &str = "ccid:run-declared-checks";
 
 /// One changed repository's mirror and the addresses that are rewritten to it.
 struct Override {
@@ -53,38 +59,18 @@ struct Entry<'a> {
     candidate: &'a str,
 }
 
-/// One thing to run: a declared check of a verdict job, or a job which declares none.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Step {
-    Check(String),
-    Job(String),
+/// A job which gives the repository's verdict.
+struct Job {
+    name: String,
+    /// The declared checks in the order they run; empty for a job with a command of its own.
+    checks: Vec<String>,
 }
 
-impl Step {
-    fn name(&self) -> &str {
-        match self {
-            Self::Check(name) | Self::Job(name) => name,
-        }
-    }
-}
-
-impl std::fmt::Display for Step {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let kind = match self {
-            Self::Check(_) => "check",
-            Self::Job(_) => "job",
-        };
-        write!(out, "{kind} {}", self.name())
-    }
-}
-
-/// One run of a step.
+/// One run of a job.
 enum Run {
     Passed,
-    /// Checks ran and failed: `ccid` says so by name.
-    CheckFailed(BTreeSet<String>),
-    /// It failed outside any check: a runner which cannot build it, a fetch, a generated file.
-    Failed,
+    /// It failed, with the checks `ccid` names; none when it failed outside any check.
+    Failed(BTreeSet<String>),
     /// No answer: it did not start, `ccid` refused the call, or it was killed again.
     NoAnswer(String),
 }
@@ -92,13 +78,13 @@ enum Run {
 /// How one repository came out against the change.
 enum Outcome {
     Passed,
-    /// Fails with the change, and not the same way without it.
+    /// Fails with the change, and nothing shows that it did so before.
     Broken {
-        how: &'static str,
+        how: String,
         job: String,
         errors: Vec<String>,
     },
-    /// A check fails with the change and without it.
+    /// The same check fails with the change and without it, and none is left unrun.
     AlreadyRed {
         job: String,
     },
@@ -144,9 +130,8 @@ fn lock_files(dir: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// What the verdict jobs of the repository in `dir` run. A job's declared checks are run by themselves: `job-run` also
-/// compares the generated adapters, which says nothing about a change of a library.
-fn verdict_steps(dir: &Path) -> Result<Vec<Step>, String> {
+/// The jobs which give the verdict of the repository in `dir`.
+fn verdict_jobs(dir: &Path) -> Result<Vec<Job>, String> {
     let text = std::fs::read_to_string(dir.join(".ci/ccid.toml"))
         .map_err(|error| format!(".ci/ccid.toml: {error}"))?;
     let table: Table =
@@ -159,29 +144,69 @@ fn verdict_steps(dir: &Path) -> Result<Vec<Step>, String> {
             .filter_map(|item| item.as_str().map(str::to_owned))
             .collect()
     };
-    let mut jobs = strings(table.get("verdict").and_then(|verdict| verdict.get("jobs")));
-    if jobs.is_empty() {
-        jobs.push("verify".to_owned());
+    let mut names = strings(table.get("verdict").and_then(|verdict| verdict.get("jobs")));
+    if names.is_empty() {
+        names.push("verify".to_owned());
     }
     let declared = table.get("jobs").and_then(Value::as_table);
-    let mut steps = Vec::new();
-    for job in jobs {
-        let Some(found) = declared.and_then(|declared| declared.get(&job)) else {
-            return Err(format!(".ci/ccid.toml declares no job `{job}`"));
+    let mut jobs: Vec<Job> = Vec::new();
+    for name in names {
+        let Some(found) = declared.and_then(|declared| declared.get(&name)) else {
+            return Err(format!(".ci/ccid.toml declares no job `{name}`"));
         };
-        let checks = strings(found.get("checks"));
-        let new: Vec<Step> = if checks.is_empty() {
-            vec![Step::Job(job)]
+        let checks = if strings(found.get("command")) == [DECLARED] {
+            strings(found.get("checks"))
         } else {
-            checks.into_iter().map(Step::Check).collect()
+            Vec::new()
         };
-        for step in new {
-            if !steps.contains(&step) {
-                steps.push(step);
-            }
+        if jobs.iter().all(|job| job.name != name) {
+            jobs.push(Job { name, checks });
         }
     }
-    Ok(steps)
+    Ok(jobs)
+}
+
+/// Why a job which fails with the change (`with`) and without it (`without`) counts against the change; `None` when it
+/// was already red: each check named with the change is named without it too, and none was left unrun after it.
+fn against(job: &Job, with: &BTreeSet<String>, without: &BTreeSet<String>) -> Option<String> {
+    if without.is_empty() {
+        return Some("cannot tell: without it no check is named as failed".to_owned());
+    }
+    if !with.is_subset(without) {
+        return Some("another check fails without it".to_owned());
+    }
+    let last = job.checks.last();
+    with.iter()
+        .find(|name| last != Some(*name))
+        .map(|name| format!("cannot tell: no check after {name} has run"))
+}
+
+/// Remove the checkouts of repositories which take nothing from another one any more. Only what lies below `work/`
+/// and carries this command's mark.
+fn prune(store: &Store, kept: &BTreeSet<Repo>) -> Result<(), String> {
+    let folders = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            // A link is not followed.
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
+            .collect()
+    };
+    let work = store.root().join("work");
+    for dir in folders(&work).iter().flat_map(|owner| folders(owner)) {
+        let repo = dir
+            .strip_prefix(&work)
+            .ok()
+            .and_then(Path::to_str)
+            .and_then(Repo::parse);
+        let Some(repo) = repo else { continue };
+        if !kept.contains(&repo) && dir.join(".git").join(MARK).is_file() {
+            std::fs::remove_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// The first lines of a log that name an error, else its last lines.
@@ -450,6 +475,8 @@ impl<'a> Trial<'a> {
                     utf8(&dir)?,
                 ],
             )?;
+            std::fs::write(dir.join(".git").join(MARK), "")
+                .map_err(|error| format!("{}: {error}", dir.display()))?;
         }
         let (source, revision) = match candidate {
             Some((git_dir, revision)) => {
@@ -595,13 +622,13 @@ impl<'a> Trial<'a> {
         }
     }
 
-    /// Run one step in the checkout; a run killed by signal 9 is made once more. The output of each call is added to
-    /// `log`, which lies at `path`.
-    fn step(
+    /// Run one job in the checkout as CI runs it; a run killed by signal 9 is made once more. The output of each call
+    /// is added to `log`, which lies at `path`.
+    fn job(
         &self,
         repo: &Repo,
         dir: &Path,
-        step: &Step,
+        job: &str,
         candidates: bool,
         (log, path): (&File, &Path),
     ) -> Result<Run, String> {
@@ -613,27 +640,14 @@ impl<'a> Trial<'a> {
             let mut command = Command::new("ccid");
             command.current_dir(dir);
             self.configure(&mut command, repo, candidates)?;
-            match step {
-                Step::Check(check) => {
-                    command
-                        .args(["runtime-run", "--repo"])
-                        .arg(dir)
-                        .args(["--", "ccid", "check", "--repo"])
-                        .arg(dir)
-                        .args(["--check", check])
-                        .env("CI_COMMIT_SHA", &sha)
-                        .env("CCID_SOURCE_REVISION", &sha)
-                        // The build output stays in the checkout for the next run.
-                        .env("CARGO_TARGET_DIR", dir.join("target"));
-                }
-                Step::Job(job) => {
-                    command
-                        .args(["job-run", "--local", "--source"])
-                        .arg(dir)
-                        .args(["--job", job, "--repository", &slug, "--sha", &sha])
-                        .args(["--server-url", self.store.forge(), "--owner", owner]);
-                }
-            }
+            command
+                .args(["job-run", "--local", "--source"])
+                .arg(dir)
+                .args(["--job", job, "--repository", &slug, "--sha", &sha])
+                .args(["--server-url", self.store.forge(), "--owner", owner])
+                .env("CI_COMMIT_SHA", &sha)
+                // The build output stays in the checkout for the next run.
+                .env("CARGO_TARGET_DIR", dir.join("target"));
             let before = std::fs::metadata(path).map_or(0, |found| found.len());
             let status = logged(command, log)?;
             if status.success() {
@@ -647,23 +661,20 @@ impl<'a> Trial<'a> {
                     again = false;
                     continue;
                 }
-                return Ok(Run::NoAnswer(format!("{step} was killed twice")));
+                return Ok(Run::NoAnswer(format!("job {job} was killed twice")));
             }
             let mut checks = failed_checks(&output);
             // cargo refusing the lock compiled nothing: that check says nothing, with or without the change.
             if output.contains("because --locked was passed") {
                 checks.clear();
             }
-            // A check run by itself speaks only for itself.
-            if let Step::Check(check) = step {
-                checks.retain(|name| name == check);
-            }
             // A check which `ccid` names as failed ran, whatever the exit code; 2 is also a refused call.
             return Ok(match status.code() {
-                None => Run::NoAnswer(format!("{step} was ended by a signal")),
-                Some(_) if !checks.is_empty() => Run::CheckFailed(checks),
-                Some(2) => Run::NoAnswer(format!("{step}: ccid ended with 2")),
-                Some(_) => Run::Failed,
+                None => Run::NoAnswer(format!("job {job} was ended by a signal")),
+                Some(2) if checks.is_empty() => {
+                    Run::NoAnswer(format!("job {job}: ccid ended with 2"))
+                }
+                Some(_) => Run::Failed(checks),
             });
         }
     }
@@ -682,7 +693,7 @@ impl<'a> Trial<'a> {
             .and_then(|change| change.candidate.as_ref())
             .map(|revision| (revision.git_dir.as_path(), revision.revision.as_str()));
         let dir = self.checkout(repo, candidate)?;
-        let steps = verdict_steps(&dir)?;
+        let jobs = verdict_jobs(&dir)?;
         let with = path("candidate");
         let log = create(&with)?;
         self.relock(repo, &dir, true, &log)?;
@@ -691,14 +702,13 @@ impl<'a> Trial<'a> {
                 return Ok(outcome);
             }
         }
-        // Every step is run: one which was red before must not hide a later one that the change breaks.
+        // Every job is run: one which was red before must not hide another that the change breaks.
         let mut failed = Vec::new();
         let mut unanswered = None;
-        for step in &steps {
-            match self.step(repo, &dir, step, true, (&log, &with))? {
+        for job in &jobs {
+            match self.job(repo, &dir, &job.name, true, (&log, &with))? {
                 Run::Passed => {}
-                Run::CheckFailed(checks) => failed.push((step, checks)),
-                Run::Failed => failed.push((step, BTreeSet::new())),
+                Run::Failed(checks) => failed.push((job, checks)),
                 Run::NoAnswer(reason) => unanswered = unanswered.or(Some(reason)),
             }
         }
@@ -706,7 +716,7 @@ impl<'a> Trial<'a> {
             if let Some(reason) = unanswered {
                 return Ok(Outcome::NotJudged(reason));
             }
-            // A step may move locks of its own accord.
+            // A job may move locks of its own accord.
             for lock in lock_files(&dir)? {
                 self.holds(&dir, &lock)?;
             }
@@ -714,33 +724,31 @@ impl<'a> Trial<'a> {
             return Ok(Outcome::Passed);
         }
         let errors = errors(&with);
+        let broken = |job: &Job, how: String| Outcome::Broken {
+            how,
+            job: job.name.clone(),
+            errors: errors.clone(),
+        };
+        if let Some((job, _)) = failed.iter().find(|(_, checks)| checks.is_empty()) {
+            let how = "cannot tell: no check is named as failed".to_owned();
+            return Ok(broken(job, how));
+        }
         // The same without any candidate: the repository's own main against the producers' mains.
         let dir = self.checkout(repo, None)?;
         let without = path("main");
         let log = create(&without)?;
         self.relock(repo, &dir, false, &log)?;
         let mut already = Vec::new();
-        for (step, checks) in failed {
-            let broken = |how| Outcome::Broken {
-                how,
-                job: step.name().to_owned(),
-                errors: errors.clone(),
-            };
-            let unjudged = || {
-                format!("{step} fails with and without the change, and not in a check both times")
-            };
-            match self.step(repo, &dir, step, false, (&log, &without))? {
-                Run::Passed => return Ok(broken("passes without it")),
-                // Red before only when each check which fails with the change fails without it too.
-                Run::CheckFailed(before) if !checks.is_empty() => {
-                    if !checks.is_subset(&before) {
-                        return Ok(broken("another check fails without it"));
+        for (job, checks) in failed {
+            match self.job(repo, &dir, &job.name, false, (&log, &without))? {
+                Run::Passed => return Ok(broken(job, "passes without it".to_owned())),
+                Run::Failed(before) => match against(job, &checks, &before) {
+                    Some(how) => return Ok(broken(job, how)),
+                    None => {
+                        let checks: Vec<String> = checks.into_iter().collect();
+                        already.push(format!("{} check {}", job.name, checks.join(", ")));
                     }
-                    already.push(step.name().to_owned());
-                }
-                Run::CheckFailed(_) | Run::Failed => {
-                    unanswered = unanswered.or_else(|| Some(unjudged()));
-                }
+                },
                 Run::NoAnswer(reason) => {
                     unanswered =
                         unanswered.or_else(|| Some(format!("without the change, {reason}")));
@@ -750,7 +758,7 @@ impl<'a> Trial<'a> {
         Ok(match unanswered {
             Some(reason) => Outcome::NotJudged(reason),
             None => Outcome::AlreadyRed {
-                job: already.join(", "),
+                job: already.join("; "),
             },
         })
     }
@@ -818,7 +826,7 @@ impl Count {
             Outcome::AlreadyRed { job } => {
                 self.already += 1;
                 say(format!(
-                    "ALREADY RED {repo} {job}: a check fails with and without the change; log {}",
+                    "ALREADY RED {repo} {job}: fails with and without the change; log {}",
                     log("main")
                 ))
             }
@@ -851,6 +859,15 @@ pub(super) fn run(
         writeln!(out, "{PREFIX}: {line}").map_err(|error| error.to_string())
     };
     let trial = Trial::new(store, fleet, changes, &plan.dependents, env)?;
+    let kept = fleet
+        .graph
+        .uses
+        .iter()
+        .map(|used| used.consumer.clone())
+        .chain(changes.iter().map(|change| change.repo.clone()))
+        .chain(fleet.unread.keys().cloned())
+        .collect();
+    prune(store, &kept)?;
     let logs = store.root().join("logs");
     let mut count = Count::default();
     for change in changes {
@@ -872,6 +889,10 @@ pub(super) fn run(
     for repo in &plan.dependents {
         let outcome = trial.test(repo, None);
         count.add(repo, outcome, &logs, &mut say)?;
+    }
+    // A manifest with no lock cannot be moved to the change: nobody has judged it.
+    for (repo, why) in &plan.unlocked {
+        count.add(repo, Ok(Outcome::NotJudged(why.clone())), &logs, &mut say)?;
     }
     let Count {
         fine,

@@ -358,6 +358,8 @@ struct Plan {
     lines: Vec<String>,
     /// How many repositories follow or pin a changed one, directly or through another.
     users: usize,
+    /// The users with a manifest which has no lock, and are not tested otherwise; with what to say of each.
+    unlocked: BTreeMap<Repo, String>,
     dependents: BTreeSet<Repo>,
 }
 
@@ -540,9 +542,24 @@ fn survey(store: &Store, fleet: &Fleet, changes: &[Change], forge: &str) -> Resu
         fleet.without_main,
         fleet.unread.len()
     ));
+    let unlocked = fleet
+        .graph
+        .unseen
+        .iter()
+        .filter(|(consumer, _, producer)| {
+            !members.contains(consumer)
+                && !tested.contains_key(consumer)
+                && (members.contains(producer) || tested.contains_key(producer))
+        })
+        .map(|(consumer, path, producer)| {
+            let why = format!("{path} takes {producer} and has no Cargo.lock");
+            (consumer.clone(), why)
+        })
+        .collect();
     Ok(Plan {
         lines,
         users: users.len(),
+        unlocked,
         dependents: tested.keys().map(|repo| (*repo).clone()).collect(),
     })
 }

@@ -396,25 +396,30 @@ repository passes itself.
 The candidates reach a build through git's address override: a mirror below the store whose main is the candidate, and
 `url.<mirror>.insteadOf` for each spelling the locks use. In a checkout below the store the lock entries of the changed
 repositories, and of the dependents on the way to them, are moved with `cargo update`. A dependent whose locks then
-hold no package of the change is skipped; one which holds such a package from another address is not judged. For the jobs of `[verdict] jobs` in `.ci/ccid.toml`, else `verify`, every declared check
-is run by itself (`ccid runtime-run -- ccid check --check <name>`), so the comparison of generated adapters is left out;
-a job without checks is run with `ccid job-run --local`. Events the job declares are not asked; what these do not build
-is not tested. `ccid`, `cargo` and `git` are taken from `PATH`; `ccid check` needs the fleet data named by `CCID_FLEET_FILE` where a
-repository floats dependencies. The store keeps the checkouts and their build output for
-the next run.
+hold no package of the change is skipped; one which holds such a package from another address is not judged. Each job of `[verdict] jobs` in `.ci/ccid.toml`, else
+`verify`, is run as its CI runs it (`ccid job-run --local`: the job's command, environment and tools, and the comparison
+of generated adapters). Events the job declares are not asked; what these jobs do not build is not tested. `ccid`,
+`cargo` and `git` are taken from `PATH`; `ccid` needs the fleet data named by `CCID_FLEET_FILE` where a repository
+floats dependencies.
 
-What does not pass is run again without the candidates. A check ran and failed when `ccid` names it
-(`ccid: check <name> failed`); it was red before only when the same check fails without the change too. A check which cargo
-stopped at the lock compiled nothing and is not red before. After the update one `cargo metadata` settles the lock. A run
-killed by signal 9 is repeated once.
+The store keeps one checkout with its build output per repository, `work/<owner>/<name>`, for the next run. A run first
+removes the checkouts of repositories which take nothing from another one any more; only below `work/`, and only those
+this command made.
+
+A job which fails is run again without the candidates. `ccid` stops at the first check which fails and names it
+(`ccid: check <name> failed`). A job was already red only when the same check fails without the candidates too and it is
+the last check of the job: whatever stands behind it has not run. A job which fails outside a named check, or has a
+command of its own, cannot be told apart and counts against the change. A check which cargo stopped at the lock compiled
+nothing and names nothing. After the update one `cargo metadata` settles the lock. A run killed by signal 9 is repeated
+once.
 
 | Line | Meaning |
 |---|---|
 | `ok <repo>: passes with the change` | the lock files it passed with are kept in `<store>/tested/<repo>/` |
-| `RED <repo> <check>: fails with the change, passes without it` (or `another check fails without it`) | broken by the change; the first errors and the log follow |
-| `ALREADY RED <repo> <checks>: a check fails with and without the change` | the same checks fail without it; does not refuse |
+| `RED <repo> <job>: fails with the change, <why>` | `passes without it`, `another check fails without it` or `cannot tell: …`; the first errors and the log follow |
+| `ALREADY RED <repo> <job> check <name>: fails with and without the change` | the last check of the job fails both times; does not refuse |
 | `skip <repo>: no lock of it holds a package of the change` | nothing to run; does not refuse |
-| `NOT JUDGED <repo>: <reason>` | no answer: no verdict job, a checkout, lock or runner that fails outside a check, `ccid` ending with 2 and naming no failed check, two kills, a lock that does not name the candidate |
+| `NOT JUDGED <repo>: <reason>` | no answer: no verdict job, a checkout or lock that cannot be prepared, `ccid` ending with 2 and naming no failed check, two kills, a lock that does not name the candidate, a manifest which takes a tested repository and has no lock |
 | `refused: <why>; no dependent was tested` | a changed repository did not pass itself |
 
 | Exit | Meaning |
