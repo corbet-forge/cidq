@@ -3375,36 +3375,15 @@ fn a_failed_listing_deletes_nothing() {
         run_json(100, "queue.yml", "cancelled", "queue/a", &tip),
     );
     let (q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
-    // Break the listing only, with a PATH stub that fails `ls-remote`
-    // and passes everything else to the real git: deleting stays
-    // possible (the pushes go through), so a clean-up that ignored the
-    // failed listing and deleted on the strength of an empty read
-    // would turn this test red.
-    let bin = f.root.join("bin");
-    std::fs::create_dir(&bin).unwrap();
-    let real_git = std::env::var("PATH")
-        .unwrap_or_default()
-        .split(':')
-        .map(PathBuf::from)
-        .find_map(|d| {
-            let p = d.join("git");
-            p.is_file().then_some(p)
-        })
-        .expect("a git on PATH");
-    exec_file(
-        &bin.join("git"),
-        &format!(
-            "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = ls-remote ]; then echo \"stub: ls-remote refused\" >&2; exit 1; fi; done\nexec {} \"$@\"\n",
-            real_git.display()
-        ),
-    );
-    let saved_path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::set_var(
-        "PATH",
-        format!("{}:{}", bin.display(), saved_path.to_string_lossy()),
-    );
+    // Break the listing only: `ls-remote` needs upload-pack, a delete does
+    // not. A clean-up that ignores the failed listing does not say so.
+    git_in(&f.work, &["config", "remote.origin.uploadpack", "false"]);
     q.cleanup_batches(None);
-    std::env::set_var("PATH", saved_path);
+    assert!(
+        sink.joined()
+            .contains("the batch refs cannot be listed, so no batch is cleaned up"),
+        "the failed listing is said"
+    );
     assert!(
         f.origin_ref("refs/heads/queue-batch/100-1").is_some(),
         "nothing deleted on a failed listing: {:?}",
