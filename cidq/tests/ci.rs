@@ -1432,6 +1432,52 @@ fn case_10_isolate_partition_keeps_order_and_never_asks_a_single_ref() {
     );
 }
 
+/// The forge names the event of a run the queue started in `trigger_event` alone and leaves `event` empty. It is the
+/// batch's own run all the same, and is cancelled with it.
+#[test]
+fn the_run_the_queue_started_is_known_by_its_second_event_field() {
+    let batch = "queue-batch/9-1";
+    let own = dispatched(1, "ci.yml", batch);
+    assert_eq!(own["event"], "");
+    assert_eq!(own["trigger_event"], "workflow_dispatch");
+    let mut unnamed = dispatched(2, "ci.yml", batch);
+    unnamed["trigger_event"] = json!("");
+    let mut script = Script::default();
+    script.runs = vec![own, unnamed];
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let record = BatchRecord {
+        commit: "r".repeat(40),
+        sha: SHA.to_owned(),
+        branch: batch.to_owned(),
+        entries: Vec::new(),
+    };
+    let head = Some(SHA.to_owned());
+    let snap = BatchSnapshot::read(&*api, &repo(), batch.to_owned(), Some(record), head);
+    cancel_snapshot_runs(&*api, &repo(), &snap, &["ci.yml".to_owned()]);
+    assert_eq!(forge.with(|s| s.cancelled.clone()), [1]);
+}
+
+/// A run of a pull request is no orphan, in whichever of the two fields the forge says what it is.
+#[test]
+fn a_pull_request_run_is_no_orphan_whichever_field_names_it() {
+    let run = |id, event: &str, trigger: &str| {
+        let mut run = o(id, "ci.yml", "topic", SHA_A, event, "refs/heads/topic");
+        run["trigger_event"] = json!(trigger);
+        run
+    };
+    let mut script = Script::default();
+    script.running = vec![
+        run(1, "", "pull_request"),
+        run(2, "push", "pull_request_target"),
+        run(3, "pull_request", ""),
+        run(4, "push", "push"),
+    ];
+    let forge = Scripted::new(script);
+    cancel_orphans(&*forge.api(), &repo(), &|| Some(BTreeMap::new()));
+    assert_eq!(forge.with(|s| s.cancelled.clone()), [4]);
+}
+
 #[test]
 fn case_11_cancel_orphans_cancels_deleted_and_moved_refs_only() {
     let mut script = Script::default();
