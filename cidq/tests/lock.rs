@@ -2,7 +2,7 @@
 //! Rust test each, plus the named scenarios of the cq6 brief. Every test names its outcome: the return code, the
 //! lines said, and which lock refs exist afterwards.
 use cidq::gitproc::Git;
-use cidq::lock::{lock_acquire, lock_refs, lock_release, queue_drain, Gitq, Run};
+use cidq::lock::{acquire_race, lock_acquire, lock_refs, lock_release, queue_drain, Gitq, Run};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -113,18 +113,36 @@ impl Fixture {
     }
 }
 
-/// Two readers both see no lock and both try to take it: the create-only push lets one win.
+/// Two readers both see no lock at the same time — a barrier between reading and
+/// creating — and both try to take it: the create-only push lets exactly one win.
 #[test]
 fn two_readers_both_seeing_no_lock_only_one_wins() {
     let f = Fixture::new();
-    let mut first = Stub::new(&["10", "20"], &[]);
-    assert!(lock_acquire(&mut first, &f.gitq(), "10"));
-    // The second run read the empty listing before the first pushed; its create is refused
-    // because the shared ref now exists, and the holder it names is active.
-    let mut second = Stub::new(&["10", "20"], &[]);
-    assert!(!lock_acquire(&mut second, &f.gitq(), "20"));
-    assert_eq!(f.holders(), "10 ");
-    // Exactly one shared lock ref exists, naming the winner.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for me in ["10", "20"] {
+        let gitq = f.gitq();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut run = Stub::new(&["10", "20"], &[]);
+            // The first read is the empty one both see (the barrier holds both
+            // there); later reads are real, as after the rival pushed.
+            let first = std::cell::Cell::new(true);
+            let refs = |g: &Gitq| -> Vec<String> {
+                if first.replace(false) {
+                    barrier.wait();
+                    Vec::new()
+                } else {
+                    lock_refs(g)
+                }
+            };
+            acquire_race(&mut run, &gitq, me, &refs)
+        }));
+    }
+    let results: Vec<bool> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(results.iter().filter(|r| **r).count(), 1, "{results:?}");
+    let winner = if results[0] { "10" } else { "20" };
+    assert_eq!(f.holders(), format!("{winner} "));
     let refs = git_in(
         &f.origin,
         &[
@@ -134,6 +152,37 @@ fn two_readers_both_seeing_no_lock_only_one_wins() {
         ],
     );
     assert_eq!(refs, "refs/meta/queue-lock");
+}
+
+/// A holder that crashed (its run ended in `failure`) is replaced; a holder that
+/// cannot be read is not: its lock stays and the next run is busy.
+#[test]
+fn a_crashed_holder_is_replaced_an_unreadable_one_is_not() {
+    // Crashed: failure proves the end, so the stale lock is removed and taken over.
+    let f = Fixture::new();
+    f.push_lock("20");
+    let mut ended = Stub::new(&["30"], &[]);
+    ended.active = Vec::new();
+    // `active` answers only for ids kept in the set: 20 is not in it (its run ended).
+    assert!(lock_acquire(&mut ended, &f.gitq(), "30"));
+    assert_eq!(f.holders(), "30 ");
+    assert_eq!(
+        ended.said,
+        vec!["removing the stale lock of run 20".to_owned()]
+    );
+
+    // Unreadable: the holder's run cannot be read, so it counts as active and the
+    // lock stays; the next run is busy and names the holder.
+    let f2 = Fixture::new();
+    f2.push_lock("20");
+    let mut blind = Stub::new(&["20", "30"], &[]);
+    assert!(!lock_acquire(&mut blind, &f2.gitq(), "30"));
+    assert_eq!(f2.holders(), "20 ");
+    assert!(
+        blind.said.iter().any(|s| s.contains("read")),
+        "the unreadable holder is named: {:?}",
+        blind.said
+    );
 }
 
 fn origin_str(origin: &Path) -> String {
@@ -288,6 +337,20 @@ impl Run for Stub {
 
     fn say(&mut self, text: &str) {
         self.said.push(text.to_owned());
+    }
+
+    fn say_unreadable_holder(&mut self, holder: &str, sha: &str) {
+        if sha.is_empty() {
+            self.said.push(format!(
+                "the lock of run {holder} cannot be read, so it stays; delete it by its lease: \
+                 git push origin --force-with-lease=refs/queue-lock/{holder}:<its-tip> :refs/queue-lock/{holder}"
+            ));
+        } else {
+            self.said.push(format!(
+                "the lock held by run {holder} (commit {sha}) cannot be read, so it stays; delete it by its lease: \
+                 git push origin --force-with-lease=refs/meta/queue-lock:{sha} :refs/meta/queue-lock"
+            ));
+        }
     }
 }
 
