@@ -390,6 +390,10 @@ fn a_batch_without_a_success_for_every_wanted_workflow_is_not_landed() {
         ),
     ];
     for (name, runs) in cases {
+        let word = match name {
+            "failed" | "running" => "not green",
+            _ => "missing",
+        };
         let forge = start(&fx, &[(&fx.b1, runs)]);
         let out = land(&fx, &forge, &fx.b1, &[]);
         assert_eq!(out.code, Some(1), "{name}");
@@ -397,7 +401,7 @@ fn a_batch_without_a_success_for_every_wanted_workflow_is_not_landed() {
         assert_eq!(
             out.stderr,
             format!(
-                "queue-land: the ci.yml runs on {} are 'not green', not success\n",
+                "queue-land: the ci.yml runs on {} are '{word}', not success\n",
                 fx.b1
             ),
             "{name}"
@@ -454,7 +458,7 @@ fn a_forge_that_does_not_answer_a_listing_makes_the_verdict_unreadable() {
         &json!({"token": TOKEN, "runs_status": 500, "runs_body": "boom"}),
     );
     let out = land(&fx, &forge, &fx.b1, &[]);
-    assert_eq!(out.code, Some(1));
+    assert_eq!(out.code, Some(4));
     assert!(
         out.stderr
             .starts_with(&format!("queue-land: reading the runs of {}: ", fx.b1)),
@@ -477,7 +481,7 @@ fn a_wrong_read_token_is_an_unreadable_verdict_not_a_landing() {
     let fx = Fixture::new();
     let forge = Forge::start(&fx.root, &script(&[(&fx.b1, ok_run(&fx.b1))]));
     let out = land(&fx, &forge, &fx.b1, &[("QUEUE_READ_TOKEN", "wrong")]);
-    assert_eq!(out.code, Some(1));
+    assert_eq!(out.code, Some(4));
     assert!(
         out.stderr.contains("'unreadable', not success"),
         "{}",
@@ -524,7 +528,7 @@ fn only_the_runs_of_the_batch_refs_of_that_commit_count() {
         let forge = start(&fx, &[(&fx.b1, runs)]);
         let out = land(&fx, &forge, &fx.b1, &[]);
         assert_eq!(out.code, Some(1), "{name}");
-        assert!(out.stderr.contains("'not green'"), "{name}: {}", out.stderr);
+        assert!(out.stderr.contains("'missing'"), "{name}: {}", out.stderr);
         assert_eq!(fx.refs(), before, "{name}");
     }
     for batch in ["queue-batch/10511700-6", "queue-batch/10511700-7"] {
@@ -570,6 +574,92 @@ fn a_tree_that_was_green_under_another_commit_is_landed() {
     assert!(asked[1].contains(&format!("head_sha={}", fx.v2)));
 }
 
+/// The tree was green under `v2`. That counts only where the batch has no run of its own: a run of it which says anything
+/// but green is the later word, and an answer the forge does not give is none.
+#[test]
+fn an_older_green_of_the_tree_counts_only_where_the_batch_has_no_run() {
+    let batch = "queue-batch/10511701-1";
+    let fx = Fixture::new();
+    let run = |status: &str| json!([run_json(2, "ci.yml", status, batch, &fx.b2)]);
+    let green = || json!([run_json(1, "ci.yml", "success", "main", &fx.v2)]);
+    for (own, code, said) in [
+        (run("failure"), 1, "'not green'"),
+        (run("running"), 1, "'not green'"),
+        (run("waiting"), 1, "'not green'"),
+        (run("cancelled"), 1, "'not green'"),
+        (run("skipped"), 1, "'not green'"),
+        (json!(500), 4, "'unreadable'"),
+        (json!([]), 0, ""),
+    ] {
+        let runs = json!({ fx.b2.as_str(): own, fx.v2.as_str(): green() });
+        let forge = Forge::start(&fx.root, &json!({"token": TOKEN, "runs": runs}));
+        let out = land(&fx, &forge, &fx.b2, &[]);
+        assert_eq!(out.code, Some(code), "{own}: {}{}", out.stdout, out.stderr);
+        assert!(out.stderr.contains(said), "{own}: {}", out.stderr);
+        assert_eq!(fx.main_tip() == fx.b2, code == 0, "{own}");
+        // Refused at its own runs: nobody asks about the older commit.
+        assert_eq!(
+            forge.requests().len(),
+            if code == 0 { 2 } else { 1 },
+            "{own}"
+        );
+    }
+}
+
+/// A wanted workflow which did not run is no green, and the batch has runs which count: no older green helps. A run of a
+/// workflow nobody asked about is none of them.
+#[test]
+fn a_batch_with_a_part_of_its_runs_is_not_one_without_any() {
+    let batch = "queue-batch/10511701-1";
+    for (workflow, status, lands) in [("ci.yml", "success", false), ("other.yml", "failure", true)]
+    {
+        let fx = Fixture::new();
+        let older = ["ci.yml", "render.yml"].map(|w| run_json(1, w, "success", "main", &fx.v2));
+        let own = vec![run_json(1, workflow, status, batch, &fx.b2)];
+        let forge = start(&fx, &[(&fx.b2, own), (&fx.v2, older.to_vec())]);
+        let two = [("QUEUE_CI_WORKFLOWS", "ci.yml render.yml")];
+        let out = land(&fx, &forge, &fx.b2, &two);
+        assert_eq!(out.code, Some(i32::from(!lands)), "{}", out.stderr);
+        assert_eq!(fx.main_tip() == fx.b2, lands, "{workflow}");
+    }
+}
+
+/// The older commit is held to the same: one green run of its past is not enough, and no answer is no green.
+#[test]
+fn the_older_commit_of_the_tree_is_judged_as_strictly() {
+    let fx = Fixture::new();
+    let run = |id: u64, status: &str| run_json(id, "ci.yml", status, "main", &fx.v2);
+    for (older, code, said) in [
+        (
+            json!([run(1, "success"), run(2, "failure")]),
+            1,
+            "'not green'",
+        ),
+        (
+            json!([run(1, "success"), run(2, "running")]),
+            1,
+            "'not green'",
+        ),
+        (json!([]), 1, "'missing'"),
+        (json!(500), 4, "'unreadable'"),
+    ] {
+        let runs = json!({ fx.b2.as_str(): [], fx.v2.as_str(): older });
+        let forge = Forge::start(&fx.root, &json!({"token": TOKEN, "runs": runs}));
+        let out = land(&fx, &forge, &fx.b2, &[]);
+        assert_eq!(
+            out.code,
+            Some(code),
+            "{older}: {}{}",
+            out.stdout,
+            out.stderr
+        );
+        assert!(out.stderr.contains(said), "{older}: {}", out.stderr);
+        let named = format!("the ci.yml runs on {} are", fx.v2);
+        assert!(out.stderr.contains(&named), "{older}: {}", out.stderr);
+        assert_eq!(fx.main_tip(), fx.c3, "{older}");
+    }
+}
+
 #[test]
 fn a_verdict_whose_commit_has_another_tree_does_not_count() {
     let fx = Fixture::new();
@@ -585,7 +675,7 @@ fn a_verdict_whose_commit_has_another_tree_does_not_count() {
     );
     let out = land(&fx, &forge, &fx.b1, &[]);
     assert_eq!(out.code, Some(1));
-    assert!(out.stderr.contains("'not green'"), "{}", out.stderr);
+    assert!(out.stderr.contains("'missing'"), "{}", out.stderr);
     assert_eq!(fx.main_tip(), fx.c3);
 }
 
@@ -655,7 +745,7 @@ fn a_verdict_ref_that_moves_between_reads_supplies_no_green_tree() {
         ],
     );
     assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
-    assert!(out.stderr.contains("'not green'"), "{}", out.stderr);
+    assert!(out.stderr.contains("'missing'"), "{}", out.stderr);
     assert_eq!(fx.main_tip(), fx.c3);
 }
 
@@ -987,7 +1077,7 @@ fn a_redirect_from_the_forge_is_not_followed_and_the_verdict_is_unreadable() {
     let forge =
         RawForge::start(move |_| http("302 Found", &format!("Location: {target}\r\n"), "{}"));
     let out = cidq(&fx, &forge.url(), "land", &fx.b1, &[]);
-    assert_eq!(out.code, Some(1));
+    assert_eq!(out.code, Some(4));
     assert!(
         out.stderr.contains("'unreadable', not success"),
         "{}",

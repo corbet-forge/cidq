@@ -11,7 +11,7 @@
 //! | Key | Meaning |
 //! |---|---|
 //! | `token` | the credential the requests must carry (`Authorization: token <value>` or `Bearer <value>`); another one is answered 401 |
-//! | `runs` | an object from a commit id to the list of run objects the listing of that commit answers |
+//! | `runs` | an object from a commit id to the list of run objects the listing of that commit answers, or to a number: the status it answers instead |
 //! | `runs_status` | when set, every listing of runs answers this status with the body of `runs_body` (default empty) |
 //! | `runs_body` | the raw body for `runs_status` |
 //! | `protection` | the branch protection rule the single-rule endpoints answer (`GET` returns it, `PATCH` answers 200) |
@@ -271,8 +271,13 @@ fn answer(
                 .split('&')
                 .find_map(|p| p.strip_prefix(name).and_then(|r| r.strip_prefix('=')))
         };
-        let all: Vec<Value> = pair("head_sha")
-            .and_then(|sha| script.get("runs")?.get(sha)?.as_array().cloned())
+        let of_sha = pair("head_sha").and_then(|sha| script.get("runs")?.get(sha));
+        if let Some(status) = of_sha.and_then(Value::as_u64) {
+            return (reason(status), String::new());
+        }
+        let all: Vec<Value> = of_sha
+            .and_then(Value::as_array)
+            .cloned()
             .unwrap_or_default();
         let page: usize = pair("page").and_then(|p| p.parse().ok()).unwrap_or(0);
         let limit: usize = pair("limit")

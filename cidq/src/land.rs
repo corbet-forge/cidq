@@ -6,20 +6,21 @@
 //! 1. the sha is the tip of a `queue-batch/**` ref;
 //! 2. every workflow of `QUEUE_CI_WORKFLOWS` (default `ci.yml`) has runs of that batch ref on exactly this commit and all
 //!    are a success, read from the forge now (runs of other refs on the same commit are not the batch's: a fast-forward
-//!    batch's commit is the worker's and carries the runs of its hold ref); or the same TREE was green before
-//!    (`refs/verdicts/<tree>` names a commit with that tree whose runs are green);
+//!    batch's commit is the worker's and carries the runs of its hold ref); or there is no such run at all and the same
+//!    TREE was green before (`refs/verdicts/<tree>` names a commit with that tree whose runs are green);
 //! 3. main is an ancestor of the sha (a fast-forward, never a force);
 //! 4. with `QUEUE_LAND_SIGNATURE_RULES` and `QUEUE_LAND_UNSIGNED_PATHS` set, what would be pushed holds main's own rules on
 //!    unsigned commits ([`crate::landcheck`]).
 //!
 //! Exit codes of both: 0 landed (or already landed), 3 main moved (not a fast-forward: the queue rebuilds), 1 refused or
-//! anything else. A failed git command ends the run with git's own exit code.
+//! anything else. `land` alone: 4 the forge did not say how the runs are. A failed git command ends the run with git's own
+//! exit code.
 use crate::gitproc::{code_of, Git};
 use crate::landcheck;
 use crate::notice;
 use crate::verdict;
 use cidf::http::{Client, Redirects, Settings};
-use cidf::{Api, Forge, Kind, RepoId, RunFilter, Token};
+use cidf::{Api, Forge, Kind, RepoId, Run, RunFilter, Token};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -206,20 +207,41 @@ fn ssh_command(env: &LandEnv, work: &Path) -> String {
     )
 }
 
-/// What `green` says about a commit, in the words the refusal prints.
-const GREEN: &str = "success";
-const NOT_GREEN: &str = "not green";
-const UNREADABLE: &str = "unreadable";
+/// What the runs of a commit say. Four answers, not two: only [`Judged::NoRun`] leaves room for what an older commit with
+/// the same tree said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Judged {
+    /// Every wanted workflow has runs which count, and all of them are a success.
+    Green,
+    /// There are runs which count, and they are not that: failed, cancelled, skipped, still going, or not of every wanted
+    /// workflow.
+    NotGreen,
+    /// No run which counts.
+    NoRun,
+    /// The forge did not answer a readable listing.
+    Unreadable,
+}
 
-/// Read the runs of `sha` from the forge now and judge them: `success`, `not green` or `unreadable` (the forge did not
-/// answer a readable listing).
-fn green(
+impl Judged {
+    /// The word the refusal prints.
+    fn word(self) -> &'static str {
+        match self {
+            Judged::Green => "success",
+            Judged::NotGreen => "not green",
+            Judged::NoRun => "missing",
+            Judged::Unreadable => "unreadable",
+        }
+    }
+}
+
+/// Read the runs of `sha` from the forge now and judge those of the `wanted` workflows, on `refs` where it is given.
+fn judge(
     api: &dyn Api,
     repo: &RepoId,
     sha: &str,
     wanted: &[String],
     refs: Option<&[String]>,
-) -> &'static str {
+) -> Judged {
     let filter = RunFilter {
         commit: Some(sha.to_owned()),
         ..RunFilter::default()
@@ -229,15 +251,20 @@ fn green(
             // The forge filters by commit; a run it lists for another commit is not this commit's verdict, whatever it says.
             // Nor is a run of an event which does not count.
             runs.retain(|r| r.commit == sha && verdict::counts(r));
+            let ours = |r: &Run| {
+                wanted.contains(&r.workflow) && refs.is_none_or(|refs| refs.contains(&r.git_ref))
+            };
             if verdict::green(&runs, wanted, refs) {
-                GREEN
+                Judged::Green
+            } else if runs.iter().any(ours) {
+                Judged::NotGreen
             } else {
-                NOT_GREEN
+                Judged::NoRun
             }
         }
         Err(e) => {
             eprintln!("{}: reading the runs of {sha}: {e}", notice::LAND);
-            UNREADABLE
+            Judged::Unreadable
         }
     }
 }
@@ -355,10 +382,12 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
             return Ok(1);
         }
     };
-    let mut state = green(&*api, &repo, sha, &wanted, Some(&batches));
-    if state != GREEN {
+    let mut state = judge(&*api, &repo, sha, &wanted, Some(&batches));
+    let mut judged = sha.to_owned();
+    if state == Judged::NoRun {
         // The same TREE checked green before (refs/verdicts/<tree> names a commit with the same tree whose runs are green):
-        // the verdict is keyed by what was checked.
+        // the verdict is keyed by what was checked. Only without a run of its own: any other word of the batch's runs is
+        // the later one.
         let (rc, tree) = git.capture(&["rev-parse", &format!("{sha}^{{tree}}")]);
         if rc != 0 {
             return Err(rc);
@@ -391,19 +420,21 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
                 && is_full_sha(fetched)
                 && fetched == vcommit
                 && git.capture(&["rev-parse", "refs/verdicts/cur^{tree}"]).1 == format!("{tree}\n")
-                && green(&*api, &repo, fetched, &wanted, None) == GREEN
             {
-                state = GREEN;
-                println!("{}", notice::land_tree_was_green(tree, fetched));
+                state = judge(&*api, &repo, fetched, &wanted, None);
+                fetched.clone_into(&mut judged);
+                if state == Judged::Green {
+                    println!("{}", notice::land_tree_was_green(tree, fetched));
+                }
             }
         }
     }
-    if state != GREEN {
+    if state != Judged::Green {
         eprintln!(
             "{}",
-            notice::land_not_success(&env.ci_workflows, sha, state)
+            notice::land_not_success(&env.ci_workflows, &judged, state.word())
         );
-        return Ok(1);
+        return Ok(if state == Judged::Unreadable { 4 } else { 1 });
     }
     if !git.succeeds(&["merge-base", "--is-ancestor", &checked_main, sha]) {
         eprintln!("{}", notice::land_main_moved(sha));

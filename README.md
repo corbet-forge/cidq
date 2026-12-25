@@ -28,11 +28,15 @@ Fast-forward the main branch to a green queue batch. It checks, itself, and in t
 1. the commit is the tip of a `queue-batch/**` ref of the forge (read from the forge now, into a scratch repository);
 2. every workflow of `QUEUE_CI_WORKFLOWS` has runs of that batch ref on exactly this commit, and all are a success, read from the
    forge's Actions interface now. Runs of other refs on the same commit are not the batch's: a fast-forward batch's commit is the
-   worker's own and carries the runs of the worker's hold ref. Or the same TREE was green before: `refs/verdicts/<tree>` names a
-   commit with that tree whose runs are green. The ref alone never counts: the runs are read. And of all these only the runs
-   count whose event is `push` or `workflow_dispatch`; the forge names it in two fields, and every one which is not empty has to
+   worker's own and carries the runs of the worker's hold ref. Or there is no such run at all, and the same TREE was green before:
+   `refs/verdicts/<tree>` names a commit with that tree whose runs are all green. A run of the batch which failed, was cancelled or
+   skipped, or still goes is the later word: an older green does not help it. The ref alone never counts: the runs are read. And
+   of all these only the runs count whose event is `push` or `workflow_dispatch`; the forge names it in two fields, and every one which is not empty has to
    say so. A run of a pull request (`pull_request`, `pull_request_target`) may have run another commit, or a workflow its author
-   wrote. It is no verdict here, nor for `cidq run`, and neither is one of a schedule or of any other event;
+   wrote. It is no verdict here, nor for `cidq run`, and neither is one of a schedule or of any other event.
+   Do not let a gating workflow start by itself on a push of `queue-batch/**`: `cidq run` starts it where it is needed. Where a tree
+   was green before it is not needed, and the run which started by itself is not done when the lander looks: the batch is refused, and
+   its entries stay queued;
 3. the main branch is an ancestor of the commit (a fast-forward, never a force), and it is the very commit the batch was
    built on: `cidq run` puts each batch's record (`refs/queue-batches/<batch ref>`) on that commit. Where main went back since,
    the batch would bring back what was taken out. A batch without such a record is held to the fast-forward alone.
@@ -45,6 +49,7 @@ alone (`IdentitiesOnly`), never a prompt, and the forge's host key either pinned
 | 0 | landed, or the commit was already part of the main branch |
 | 3 | the main branch moved: the commit is no longer a fast-forward of it, or was built on another commit of it (the queue rebuilds the batch) |
 | 1 | refused (not a batch tip, not green, the push refused, a variable missing) |
+| 4 | refused by `cidq land` because the forge did not say how the runs are; nothing is known against the commit |
 | other | a failed `git` command ends the run with git's own exit code |
 
 The line `queue-land: main is now <sha>` on standard output is an interface: a caller that publishes after a landing reads it.
