@@ -158,7 +158,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 [[package]]
 name = "cfrgc"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidc?branch=main#e3b1db9e3226293f3cbbfb37bc7834e05efd39bb"
+source = "git+https://git.corbet.ch/corbet-forge/cidc?branch=main#0a4fc29c85e0e8af8dfb9518414ad9de0c0bb43e"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -175,7 +175,7 @@ dependencies = [
 [[package]]
 name = "cfrgf"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#fc64ce84fc8191e5407806bb67851d7992a31394"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#3745bd3156b052caa04969d50ff3e08255835655"
 dependencies = [
  "cfrgl",
  "cidf",
@@ -189,7 +189,7 @@ dependencies = [
 [[package]]
 name = "cfrgh"
 version = "0.5.7"
-source = "git+https://git.corbet.ch/corbet-forge/cidh?branch=main#b3f5421c4fff6aeba834a6dbf237cebf7a2f62fe"
+source = "git+https://git.corbet.ch/corbet-forge/cidh?branch=main#63225ca6e1a45b086f9f130e08e3c18674df545d"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -224,7 +224,7 @@ dependencies = [
 [[package]]
 name = "cidf"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#fc64ce84fc8191e5407806bb67851d7992a31394"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#3745bd3156b052caa04969d50ff3e08255835655"
 dependencies = [
  "getrandom 0.4.4",
  "rustls",
@@ -238,7 +238,7 @@ dependencies = [
 [[package]]
 name = "cidn"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidn?branch=main#336e1ad44eb435f1cef20bfe2a406c08c12c307b"
+source = "git+https://git.corbet.ch/corbet-forge/cidn?branch=main#8e662458c919644723f6c6d6b8eddb5b40807c64"
 dependencies = [
  "cidf",
 ]
@@ -372,7 +372,7 @@ dependencies = [
 [[package]]
 name = "cqlt"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidc?branch=main#e3b1db9e3226293f3cbbfb37bc7834e05efd39bb"
+source = "git+https://git.corbet.ch/corbet-forge/cidc?branch=main#0a4fc29c85e0e8af8dfb9518414ad9de0c0bb43e"
 dependencies = [
  "serde",
  "serde_json",
