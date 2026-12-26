@@ -7423,3 +7423,28 @@ fn a_detached_drain_ends_on_a_left_batch_and_goes_on_when_it_is_already_checked(
         sink.joined()
     );
 }
+
+#[test]
+fn a_detached_batch_without_any_run_is_not_judged_and_is_made_again() {
+    use cidq::lock::Run as _;
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let main = f.origin_ref("refs/heads/main").unwrap();
+    let (_, pending, said, _) = start(&f, &lander, "1", Script::default(), &["a"]);
+    assert!(pending, "{said}");
+
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    // Far past the time a batch is waited for.
+    *clock.epoch.lock().unwrap() = 4_000_000_000;
+    let cfg = detached(&f, &lander, "2");
+    let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
+    q.cleanup();
+    let ok = cidq::lock::Run::process(&mut q, &["a".to_owned()]);
+    assert!(ok && q.pending(), "{}", sink.joined());
+    assert_eq!(forge.with(|s| s.dispatches.len()), 1, "{}", sink.joined());
+    assert!(f.origin_ref("refs/heads/queue-batch/2-1").is_some());
+    assert_eq!(f.origin_ref("refs/heads/main").unwrap(), main);
+    assert!(f.origin_ref("refs/heads/queue/a").is_some());
+}

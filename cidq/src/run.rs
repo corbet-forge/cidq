@@ -2128,10 +2128,10 @@ impl<'a> QueueRun<'a> {
             entries.push(name.clone());
         }
         let list = self.cfg.ci_list();
-        let finished =
-            ci::runs_of_api(&*self.api, &self.repo, head, batch_ref, &list).is_some_and(|runs| {
-                !runs.is_empty() && runs.iter().all(|run| ci::is_finished(&run.status))
-            });
+        let runs = ci::runs_of_api(&*self.api, &self.repo, head, batch_ref, &list);
+        let finished = runs.as_ref().is_some_and(|runs| {
+            !runs.is_empty() && runs.iter().all(|run| ci::is_finished(&run.status))
+        });
         // Past the time a batch is waited for, it is taken over all the same: the wait then says what is missing.
         let (_, made) = self
             .git
@@ -2140,6 +2140,11 @@ impl<'a> QueueRun<'a> {
             .trim()
             .parse::<i64>()
             .is_ok_and(|at| self.clock.epoch_secs() - at > self.cfg.ci_wait as i64);
+        // No run at all after that time: the checks were never started, or their runs are gone. Nothing was judged,
+        // so there is nothing to take over, and the entries are batched anew.
+        if old && runs.is_some_and(|runs| runs.is_empty()) {
+            return None;
+        }
         Some(OpenBatch {
             batch_ref: batch_ref.to_owned(),
             sha: head.to_owned(),
