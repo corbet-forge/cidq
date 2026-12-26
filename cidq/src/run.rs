@@ -2379,7 +2379,9 @@ impl<'a> QueueRun<'a> {
     /// tree after those of `green`.
     /// Where the forge does not say, the tree is checked again.
     fn a_batch_was_not_green_since(&self, tree: &str, green: &str) -> bool {
-        let batches = crate::batch::batches_of_tree(&self.git, BATCHES_HERE, tree);
+        let Some(batches) = crate::batch::batches_of_tree(&self.git, BATCHES_HERE, tree) else {
+            return true;
+        };
         !batches.is_empty()
             && ci::runs_on(&*self.api, &self.repo, green).is_none_or(|runs| {
                 let list = self.cfg.ci_list();

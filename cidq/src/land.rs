@@ -426,19 +426,23 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
                 state = judge(&*api, &repo, fetched, &wanted, None);
                 fetched.clone_into(&mut judged);
                 // A batch with this tree whose checks were not green after that is the later word; where they were red its
-                // branch stays while the green does.
-                // Another branch may hold the very commit which is to land.
-                let same = batches_of_tree(&git, "refs/remotes/batch/", tree);
-                if state == Judged::Green && !same.is_empty() {
+                // branch stays while the green does. Another branch may hold the very commit which is to land.
+                if state == Judged::Green {
                     let green = ci::runs_on(&*api, &repo, fetched);
-                    for batch in same {
-                        let later = green.as_ref().and_then(|green| {
-                            ci::not_green_since(&*api, &repo, &batch, green, &wanted)
-                        });
-                        if later != Some(false) {
-                            state = later.map_or(Judged::Unreadable, |_| Judged::NotGreen);
-                            judged = batch;
-                            break;
+                    let later = |batch: &String| {
+                        ci::not_green_since(&*api, &repo, batch, green.as_ref()?, &wanted)
+                    };
+                    match batches_of_tree(&git, "refs/remotes/batch/", tree) {
+                        None => state = Judged::Unreadable,
+                        Some(same) => {
+                            for batch in same {
+                                let later = later(&batch);
+                                if later != Some(false) {
+                                    state = later.map_or(Judged::Unreadable, |_| Judged::NotGreen);
+                                    judged = batch;
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
