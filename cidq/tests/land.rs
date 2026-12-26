@@ -690,6 +690,31 @@ fn a_red_on_a_commit_of_main_counts_before_an_older_green_of_its_tree() {
     }
 }
 
+/// Git fails to list the batches, or the commits of main, after an answer which looks whole: a red one may be missing in it.
+#[test]
+fn commits_git_cannot_list_land_nothing() {
+    for (fails, code) in [
+        ("--format=%(tree) %(objectname)", 4),
+        ("--format=%T %H", 4),
+        ("--format=nobody asks", 0),
+    ] {
+        let fx = Fixture::new();
+        std::fs::create_dir(fx.root.join("bin")).unwrap();
+        exec_file(
+            &fx.root.join("bin/git"),
+            &format!("#!/bin/sh\nPATH=${{PATH#*:}}\ncase \" $* \" in *\" {fails} \"*) git \"$@\"; exit 128 ;; esac\nexec git \"$@\"\n"),
+        );
+        let green = run_json(5, "ci.yml", "success", "main", &fx.v2);
+        let all = json!({ fx.b2.as_str(): [], fx.v2.as_str(): [green] });
+        let forge = Forge::start(&fx.root, &json!({"token": TOKEN, "runs": all}));
+        let path = std::env::var("PATH").unwrap();
+        let path = format!("{}:{path}", fx.root.join("bin").display());
+        let out = land(&fx, &forge, &fx.b2, &[("PATH", &path)]);
+        assert_eq!(out.code, Some(code), "{fails}: {}", out.stderr);
+        assert_eq!(fx.main_tip() == fx.b2, code == 0, "{fails}");
+    }
+}
+
 /// Of several batches with the tree each one is asked, before and behind the one which is to land.
 #[test]
 fn every_batch_of_the_tree_is_asked_for_a_later_red() {

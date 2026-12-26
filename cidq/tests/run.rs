@@ -5444,18 +5444,22 @@ fn a_dead_holder_is_no_success_after_the_time_limit_of_the_workflow() {
 /// give says nothing.
 #[test]
 fn the_lock_of_a_run_which_was_cleaned_away_is_taken_over_when_it_is_old() {
-    for (minutes, own, other, taken) in [
-        (31, true, None, true),
-        (30, true, None, false),
-        (31, false, None, false),
-        (31, true, Some("error500"), false),
+    // `own`: the run the forge shows for the own number
+    for (minutes, own, other, limit, taken) in [
+        (31, Some(4242), None, true, true),
+        (30, Some(4242), None, true, false),
+        (31, None, None, true, false),
+        (31, Some(1), None, true, false),
+        (31, Some(4242), Some("error500"), true, false),
+        (31, Some(4242), None, false, false),
     ] {
         let f = Fixture::new();
         f.add_queue("a", "a.txt", 1);
-        let file = f.work.join(".forgejo/workflows/queue.yml");
+        let name = if limit { "queue.yml" } else { "other.yml" };
+        // which job runs the queue is not known: the greatest limit counts
         write(
-            &file,
-            "jobs:\n  queue:\n    timeout-minutes: 30\n    steps: []\n",
+            &f.work.join(".forgejo/workflows").join(name),
+            "jobs:\n  short:\n    timeout-minutes: 5\n    steps: []\n  queue:\n    timeout-minutes: 30\n    steps: []\n",
         );
         git_in(&f.work, &["add", "-A"]);
         git_in(&f.work, &["commit", "-q", "-m", "queue workflow"]);
@@ -5472,8 +5476,8 @@ fn the_lock_of_a_run_which_was_cleaned_away_is_taken_over_when_it_is_old() {
         git_in(&f.work, &["push", "-q", "origin", &spec]);
         let mut script = Script::default();
         let sha = "a".repeat(40);
-        if own {
-            let run = run_json(4242, "queue.yml", "running", "main", &sha);
+        if let Some(own) = own {
+            let run = run_json(own, "queue.yml", "running", "main", &sha);
             script.run_by_id.insert(4242, run);
         }
         if let Some(status) = other {
@@ -5484,7 +5488,7 @@ fn the_lock_of_a_run_which_was_cleaned_away_is_taken_over_when_it_is_old() {
         let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
         answer_by_entries(&sink, &forge, |_| "green");
         let code = drain(&mut q, &f, None);
-        let case = format!("{minutes} {own} {other:?}: {}", sink.joined());
+        let case = format!("{minutes} {own:?} {other:?} {limit}: {}", sink.joined());
         assert_eq!(code, if taken { 0 } else { 2 }, "{case}");
         assert_eq!(landed(&f, "a"), taken, "{case}");
         let lock = f.origin_ref("refs/meta/queue-lock");
@@ -5860,6 +5864,7 @@ fn a_red_counts_before_an_old_green_which_cannot_be_deleted() {
             "{said}"
         );
         assert_eq!(f.origin_ref(&verdict), Some(old.clone()));
+        assert!(tried(&f).is_empty(), "the mark and the green: both or none");
         assert_eq!(batch_branches(&f), 1);
         let end_the_red = || {
             forge.with(|s| {
@@ -6052,11 +6057,16 @@ fn git_goes_deaf(f: &Fixture) -> PathBuf {
     file
 }
 
-/// The branch of a red batch goes only when somebody has seen that no older green is left. Neither a forge which does not
+/// The branch of a red batch goes only when somebody has seen that no older green is left, or has deleted it. Neither a forge which does not
 /// list its runs for a moment nor a git which cannot read that green lets it go.
 #[test]
 fn what_cannot_be_read_keeps_the_branch_of_a_red_batch() {
-    for unread in ["the runs", "the runs, a moment later", "the green"] {
+    for unread in [
+        "the runs",
+        "the runs, a moment later",
+        "the runs of the green",
+        "the green",
+    ] {
         let f = Fixture::new();
         let mut script = Script::default();
         let (old, verdict) = green_before(&f, &mut script, true);
@@ -6086,16 +6096,20 @@ fn what_cannot_be_read_keeps_the_branch_of_a_red_batch() {
             match unread {
                 "the runs" => _ = s.runs_fail_on_call.insert(red.clone(), calls + 1),
                 "the green" => s.makes_file = Some((red.clone(), deaf.clone())),
+                "the runs of the green" => s.runs_unreadable_sha = Some(old.clone()),
                 _ => _ = s.runs_fail_on_call.insert(red.clone(), calls + 2),
             }
         });
         cidq::lock::Run::cleanup(&mut next_run(&f, &forge, &sink, &clock, 5001, 20));
-        assert_eq!(batch_branches(&f), 1, "{unread}: {}", sink.joined());
-        assert_eq!(f.origin_ref(&verdict), Some(old), "{unread}");
+        // Nobody can say whether that green is the older one: it goes too, before the branch.
+        let stay = unread != "the runs of the green";
+        let left = batch_branches(&f);
+        assert_eq!(left, usize::from(stay), "{unread}: {}", sink.joined());
+        assert_eq!(f.origin_ref(&verdict), stay.then_some(old), "{unread}");
 
         // once all can be read, both go
         let _ = std::fs::remove_file(deaf);
-        forge.with(|s| s.makes_file = None);
+        forge.with(|s| (s.makes_file, s.runs_unreadable_sha) = (None, None));
         cidq::lock::Run::cleanup(&mut next_run(&f, &forge, &sink, &clock, 5002, 20));
         assert_eq!(batch_branches(&f), 0, "{unread}: {}", sink.joined());
         assert_eq!(f.origin_ref(&verdict), None, "{unread}");
@@ -6134,6 +6148,128 @@ fn no_single_failed_read_takes_the_branch_of_a_batch_just_red() {
         reads = fails;
     }
     assert!(reads >= 3, "{reads}");
+}
+
+/// The next run cleans up behind a red batch in a clone which holds nothing of it yet. Whichever read of the forge by git
+/// fails, the branch never goes while the older green stays.
+#[test]
+fn no_single_failed_read_of_the_clean_up_leaves_a_green_without_its_red() {
+    let f = Fixture::new();
+    let mut script = Script::default();
+    let (_, verdict) = green_before(&f, &mut script, false);
+    let tree = verdict.trim_start_matches("refs/verdicts/");
+    let red = git_in(&f.work, &["commit-tree", tree, "-m", "red"]);
+    let name = "queue-batch/100-1";
+    let record = push_record(&f, name, &red);
+    let run = run_json(6, "ci.yml", "failure", name, &red);
+    script.runs.push(run);
+    let run = run_json(100, "queue.yml", "success", "main", &red);
+    script.run_by_id.insert(100, run);
+    let forge = ScriptedForge::new(script);
+    // the clone comes before the branch, so it does not hold the red commit
+    let url = format!("file://{}", f.origin.display());
+    let green = f.origin_ref(&verdict).unwrap();
+    let mut left = 1;
+    for fails in 1.. {
+        let clone = format!("clone{fails}");
+        git_in(&f.root, &["clone", "-q", &url, &clone]);
+        git_in(
+            &f.work,
+            &[
+                "push",
+                "-q",
+                "-f",
+                "origin",
+                &format!("{red}:refs/heads/{name}"),
+            ],
+        );
+        git_in(
+            &f.work,
+            &["push", "-q", "-f", "origin", &format!("{green}:{verdict}")],
+        );
+        let spec = format!("{record}:refs/queue-batches/{name}");
+        git_in(&f.work, &["push", "-q", "-f", "origin", &spec]);
+        let clone = f.root.join(clone);
+        let deaf = git_goes_deaf(&f);
+        let reader = f.root.join("upload-pack.sh").display().to_string();
+        git_in(&clone, &["config", "remote.origin.uploadpack", &reader]);
+        std::fs::write(&deaf, fails.to_string()).unwrap();
+        let (clock, sink) = (FakeClock::new(), TestSink::default());
+        let (cfg, repo) = (cfg_for(&f, "true"), RepoId::parse(REPO).unwrap());
+        let mut q = QueueRun::new(&clone, cfg, forge.api(), forge.http(), repo, &sink, &clock);
+        cleanup_all(&mut q);
+        let gone = batch_branches(&f) == 0;
+        let case = format!("read {fails}: {}", sink.joined());
+        assert!(!gone || f.origin_ref(&verdict).is_none(), "{case}");
+        left = std::fs::read_to_string(&deaf)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        std::fs::remove_file(deaf).unwrap();
+        if left > 0 {
+            assert!(gone, "no read failed: {case}");
+            assert!(fails > 3, "{case}");
+            break;
+        }
+        if gone {
+            continue;
+        }
+        git_in(
+            &f.work,
+            &["push", "-q", "origin", &format!(":refs/heads/{name}")],
+        );
+    }
+    assert!(left > 0);
+}
+
+/// Git cannot list the batches at the moment an older green is looked at: it may overlook a red one, so the tree is checked.
+#[test]
+fn batches_git_cannot_list_cost_one_check() {
+    for broken in [false, true] {
+        let f = Fixture::new();
+        let mut script = Script::default();
+        green_before(&f, &mut script, false);
+        script.runs.push(main_run(&f, 8, "success"));
+        // The third read of the round asks for the green, after the last fetch: from then on a branch of a batch is broken.
+        let lost = f.work.join(".git/refs/remotes/origin/queue-batch/9-9");
+        let (reads, reader) = (f.root.join("reads"), f.root.join("breaks.sh"));
+        let body = format!(
+            "#!/bin/sh\necho >> '{0}'\nif {broken} && [ \"$(wc -l < '{0}')\" -eq 3 ]; then\n  mkdir -p '{1}'\n  \
+             echo {2} > '{1}/9-9'\nfi\nexec git-upload-pack \"$@\"\n",
+            reads.display(),
+            lost.parent().unwrap().display(),
+            "b".repeat(40)
+        );
+        exec_file(&reader, &body);
+        let reader = reader.display().to_string();
+        git_in(&f.work, &["config", "remote.origin.uploadpack", &reader]);
+        let (clock, sink) = (FakeClock::new(), TestSink::default());
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, "true"));
+        answer_by_entries(&sink, &forge, |_| "green");
+        let _ = q.round(&["a".to_owned()]);
+        let checks = forge.with(|s| s.dispatches.len());
+        assert_eq!(checks, usize::from(broken), "{}", sink.joined());
+    }
+}
+
+/// A red batch beside an older green which can be deleted, and a shadow check started on its branch: the green goes, the
+/// branch stays for that check.
+#[test]
+fn a_shadow_check_keeps_its_branch_also_beside_an_older_green() {
+    let f = Fixture::new();
+    let mut script = Script::default();
+    let (_, verdict) = green_before(&f, &mut script, true);
+    script.runs.push(main_run(&f, 8, "success"));
+    let (clock, sink) = (FakeClock::new(), TestSink::default());
+    let mut cfg = cfg_for(&f, &f.lander("ok"));
+    cfg.shadow_workflows = "verify.yml".to_owned();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg);
+    answer_by_entries(&sink, &forge, |_| REAL_FAIL);
+    drain(&mut q, &f, None);
+    assert!(rejected(&f, "a"), "{}", sink.joined());
+    assert_eq!(f.origin_ref(&verdict), None);
+    assert_eq!(batch_branches(&f), 1, "{}", sink.joined());
 }
 
 /// Another batch of the tree is there and says nothing against the older green. Where the runs of either of the two cannot
