@@ -1571,6 +1571,23 @@ fn an_unsigned_commit_changes_only_what_mains_list_allows_its_trailer() {
     ruled.landed(&generated);
 }
 
+/// Every commit of the batch is looked at, not only its tip: a forbidden one between two allowed ones is found.
+#[test]
+fn a_forbidden_commit_below_an_allowed_one_is_refused() {
+    let ruled = Ruled::new(LIST);
+    ruled.start_on_main();
+    let allowed = "regenerated\n\nMade-by: queue";
+    ruled.change(&["gen"], allowed);
+    let forbidden = ruled.change(&["code"], "by hand");
+    let tip = ruled.change(&["made/file"], allowed);
+    let below = git_in(&ruled.work, &["rev-parse", &format!("{tip}^")]);
+    assert_eq!(below, forbidden);
+    ruled.refused(
+        &tip,
+        "nobody may change unsigned (not in unsigned.json): code",
+    );
+}
+
 #[test]
 fn an_unsigned_merge_is_held_to_its_own_changes() {
     let ruled = Ruled::new(LIST);
