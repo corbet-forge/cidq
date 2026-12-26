@@ -51,6 +51,17 @@ pub trait Run {
     /// before the look for work, so an empty queue also clears it.
     /// The default does nothing; production is the run's own clean-up.
     fn cleanup(&mut self) {}
+
+    /// The round started a batch and left it: the drain ends here.
+    fn pending(&mut self) -> bool {
+        false
+    }
+
+    /// Whether that batch has its result by now. Asked after the lock is released: a run which found the lock taken
+    /// has ended, so this one looks in its place.
+    fn settled_meanwhile(&mut self) -> bool {
+        false
+    }
     /// What is known of the run which holds a lock. The default reads [`Run::active`].
     fn holder(&mut self, run_id: &str) -> Holder {
         if self.active(run_id) {
@@ -755,6 +766,13 @@ pub fn queue_drain<R: Run>(run: &mut R, git: &Gitq, run_id: &str, hold_max: Opti
         if run.blind() {
             release(run, git, run_id);
             return stranded(run);
+        }
+        if run.pending() {
+            match release_and_look(run, git, run_id, &|run, _| !run.settled_meanwhile()) {
+                Look::Again => continue,
+                Look::Same(_, released) => return ended(released),
+                Look::Done(code) => return code,
+            }
         }
         if ok {
             failed.clear();

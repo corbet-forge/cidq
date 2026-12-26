@@ -768,6 +768,8 @@ fn cfg_for(_f: &Fixture, lander: &str) -> Config {
         git_email: "t@invalid".to_owned(),
         automation_trailer: "Queue-Automation: test".to_owned(),
         rules: None,
+        detach: false,
+        after_run: None,
     }
 }
 
@@ -7286,4 +7288,138 @@ fn an_entry_alone_which_no_runner_takes_is_marked() {
     drain(&mut q, &f, None);
     assert!(queued(&f, "a"), "{}", sink.joined());
     assert_eq!(unended_marks(&f), [format!("refs/queue-unended/{tip}/1")]);
+}
+
+// ---------- QUEUE_DETACH: a batch is started and left, a later run takes its result ----------
+
+fn detached(f: &Fixture, lander: &str, run_id: &str) -> Config {
+    let mut cfg = cfg_for(f, lander);
+    cfg.detach = true;
+    cfg.run_id = run_id.to_owned();
+    cfg
+}
+
+/// One drain step of a fresh queue run: what a start of the queue workflow does.
+fn start(
+    f: &Fixture,
+    lander: &str,
+    run_id: &str,
+    script: Script,
+    refs: &[&str],
+) -> (bool, bool, String, usize) {
+    use cidq::lock::Run as _;
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(f, script, &sink, &clock, detached(f, lander, run_id));
+    q.cleanup();
+    let refs: Vec<String> = refs.iter().map(|r| (*r).to_owned()).collect();
+    let ok = cidq::lock::Run::process(&mut q, &refs);
+    let dispatched = forge.with(|s| s.dispatches.len());
+    (ok, q.pending(), sink.joined(), dispatched)
+}
+
+/// The batch branch and commit of run `run_id` on the origin, and a run of `ci.yml` on it in `status`.
+fn checked(f: &Fixture, run_id: &str, status: &str) -> Script {
+    let batch_ref = format!("queue-batch/{run_id}-1");
+    let sha = f.origin_ref(&format!("refs/heads/{batch_ref}")).unwrap();
+    let mut script = Script::default();
+    script.runs = vec![run_json(7, "ci.yml", status, &batch_ref, &sha)];
+    script
+}
+
+#[test]
+fn a_detached_batch_is_left_and_a_later_run_lands_it() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let main = f.origin_ref("refs/heads/main").unwrap();
+    let (ok, pending, said, dispatched) = start(&f, &lander, "1", Script::default(), &["a"]);
+    assert!(ok && pending, "{said}");
+    assert_eq!(dispatched, 1);
+    assert_eq!(f.origin_ref("refs/heads/main").unwrap(), main);
+    let batch = f.origin_ref("refs/heads/queue-batch/1-1").unwrap();
+
+    // Started again while the checks go on: nothing new is made, and nothing is taken away.
+    let going = checked(&f, "1", "running");
+    let (ok, pending, said, dispatched) = start(&f, &lander, "2", going, &["a"]);
+    assert!(ok && pending, "{said}");
+    assert_eq!(dispatched, 0);
+    assert_eq!(f.origin_ref("refs/heads/queue-batch/1-1").unwrap(), batch);
+    assert!(f.origin_ref("refs/heads/queue-batch/2-1").is_none());
+
+    let green = checked(&f, "1", "success");
+    let (ok, pending, said, dispatched) = start(&f, &lander, "3", green, &["a"]);
+    assert!(ok && !pending, "{said}");
+    assert_eq!(dispatched, 0);
+    assert_eq!(f.origin_ref("refs/heads/main").unwrap(), batch);
+    assert!(f.origin_ref("refs/heads/queue/a").is_none());
+    assert!(f.origin_ref("refs/heads/queue-batch/1-1").is_none());
+}
+
+#[test]
+fn a_detached_red_batch_is_halved_across_runs_and_only_the_culprit_leaves() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    f.add_queue("bad", "bad.txt", 2);
+    let lander = f.lander("ok");
+    let (_, pending, said, _) = start(&f, &lander, "1", Script::default(), &["a", "bad"]);
+    assert!(pending, "{said}");
+
+    let red = |run_id: &str| {
+        let mut script = checked(&f, run_id, "failure");
+        script
+            .jobs
+            .insert(7, vec![job_json(11, 7, "build", "failure")]);
+        script.logs.insert(11, REAL_FAIL.to_owned());
+        script
+    };
+    // Both together were red: the first half is started.
+    let (_, pending, said, dispatched) = start(&f, &lander, "2", red("1"), &["a", "bad"]);
+    assert!(pending, "{said}");
+    assert_eq!(dispatched, 1, "{said}");
+
+    let green = checked(&f, "2", "success");
+    let (_, pending, said, _) = start(&f, &lander, "3", green, &["a", "bad"]);
+    assert!(!pending, "{said}");
+    assert!(f.origin_ref("refs/heads/queue/a").is_none(), "{said}");
+
+    let (_, pending, said, _) = start(&f, &lander, "4", Script::default(), &["bad"]);
+    assert!(pending, "{said}");
+    let (_, pending, said, _) = start(&f, &lander, "5", red("4"), &["bad"]);
+    assert!(!pending, "{said}");
+    assert!(
+        f.origin_ref("refs/heads/queue-rejected/bad").is_some(),
+        "{said}"
+    );
+}
+
+/// The drain ends at a left batch, and goes on where the result is there by the time the lock is free.
+#[test]
+fn a_detached_drain_ends_on_a_left_batch_and_goes_on_when_it_is_already_checked() {
+    use cidq::lock::Run as _;
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let mut script = Script::default();
+    script.after_dispatch_runs.insert(
+        "queue-batch/1-1".to_owned(),
+        vec![run_json(7, "ci.yml", "success", "queue-batch/1-1", &tip)],
+    );
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let cfg = detached(&f, &lander, "1");
+    let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg);
+    let gitq = cidq::lock::Gitq::in_dir(&f.work, "tok");
+    assert_eq!(
+        cidq::lock::queue_drain(&mut q, &gitq, "1", None),
+        0,
+        "{}",
+        sink.joined()
+    );
+    assert!(!q.pending(), "{}", sink.joined());
+    assert!(
+        f.origin_ref("refs/heads/queue/a").is_none(),
+        "{}",
+        sink.joined()
+    );
 }

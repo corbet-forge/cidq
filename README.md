@@ -237,8 +237,30 @@ string with arguments works. It finds the batch branch in `QUEUE_BATCH_REF`; `ci
 | `QUEUE_ATTEMPT` | optional: the attempt number the give-up path reads; default `1` |
 | `QUEUE_HOLD_MAX` | optional: the hold budget in seconds, looked at before every batch but the first (one more is made while no entry has left the queue in this run); unset, empty, `0` or negative is no budget |
 | `QUEUE_BATCH_MAX_AGE` | ignored: batch clean-up no longer looks at a commit's age; a batch is cleaned up once its queue run is known finished and every run on it has ended |
+| `QUEUE_DETACH` | optional: set to anything but `0`, a run starts a batch and ends; a later run takes its result, see below; default off |
+| `QUEUE_AFTER_RUN` | optional: the id of the run which started this one; it is waited for (at most `QUEUE_CI_WAIT`) before the queue is read |
 | `QUEUE_GIT_NAME`, `QUEUE_GIT_EMAIL` | required: the identity of the queue's commits; there is no default, and a missing one is exit `2` |
 | `QUEUE_AUTOMATION_TRAILER` | optional: the trailer `batch` stamps on its merge commits; default from `cidq::batch` |
+
+### Without a waiting run (`QUEUE_DETACH`)
+
+A run which waits for its batch's checks holds a runner for as long as they take. With `QUEUE_DETACH=1` it publishes the batch, starts the checks and ends. Nothing new is stored: the batch's record, its runs, `refs/verdicts` and `refs/tried` say what is left to do. The next run finds the batch whose record stands on the current main and whose entries all wait at the recorded tips. While its checks go on, that run ends at once; when they have ended, it lands the batch, or rejects or halves it, and starts the next one. A batch older than `QUEUE_CI_WAIT` is waited for as without the setting, which ends it. Runs after a failure nobody can put on an entry, the halving of a batch whose checks did not end, and everything on a red main wait as before. Set it for `cidq run` in `queue.yml` only.
+
+Something has to start the queue when the checks end. A push to `queue/**` does, so a lost start is made up by the next entry. For the rest, a last job in the batch's workflow dispatches `queue.yml`:
+
+```yaml
+  queue:
+    if: ${{ always() && startsWith(github.ref_name, 'queue-batch/') }}
+    needs: [build]   # every other job of the workflow
+    runs-on: linux
+    steps:
+      - run: >-
+          curl -fsS -X POST -H "Authorization: token ${{ github.token }}" -H "Content-Type: application/json"
+          -d '{"ref":"main","inputs":{"after":"${{ github.run_id }}"}}'
+          "${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/workflows/queue.yml/dispatches"
+```
+
+`queue.yml` then declares the input `after` under `workflow_dispatch` and hands it on as `QUEUE_AFTER_RUN: ${{ inputs.after }}`.
 
 ## `cidq qbatch <round> [--dry-classify | --settle]`
 
