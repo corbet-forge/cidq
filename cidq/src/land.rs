@@ -427,11 +427,11 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
                 fetched.clone_into(&mut judged);
                 // A batch with this tree whose checks were not green after that is the later word; where they were red its
                 // branch stays while the green does.
-                let mut others = batches_of_tree(&git, "refs/remotes/batch/", tree);
-                others.retain(|batch| batch != sha);
-                if state == Judged::Green && !others.is_empty() {
+                // Another branch may hold the very commit which is to land.
+                let same = batches_of_tree(&git, "refs/remotes/batch/", tree);
+                if state == Judged::Green && !same.is_empty() {
                     let green = ci::runs_on(&*api, &repo, fetched);
-                    for batch in others {
+                    for batch in same {
                         let later = green.as_ref().and_then(|green| {
                             ci::not_green_since(&*api, &repo, &batch, green, &wanted)
                         });

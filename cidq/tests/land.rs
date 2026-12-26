@@ -569,9 +569,11 @@ fn a_tree_that_was_green_under_another_commit_is_landed() {
     );
     assert_eq!(fx.main_tip(), fx.b2);
     let asked: Vec<String> = forge.requests();
-    assert_eq!(asked.len(), 2, "{asked:?}");
-    assert!(asked[0].contains(&format!("head_sha={}", fx.b2)));
-    assert!(asked[1].contains(&format!("head_sha={}", fx.v2)));
+    // each for its verdict, then again for which was the later one
+    assert_eq!(asked.len(), 4, "{asked:?}");
+    for (request, sha) in asked.iter().zip([&fx.b2, &fx.v2, &fx.v2, &fx.b2]) {
+        assert!(request.contains(&format!("head_sha={sha}")), "{asked:?}");
+    }
 }
 
 /// The tree was green under `v2`. That counts only where the batch has no run of its own: a run of it which says anything
@@ -600,7 +602,7 @@ fn an_older_green_of_the_tree_counts_only_where_the_batch_has_no_run() {
         // Refused at its own runs: nobody asks about the older commit.
         assert_eq!(
             forge.requests().len(),
-            if code == 0 { 2 } else { 1 },
+            if code == 0 { 4 } else { 1 },
             "{own}"
         );
     }
@@ -640,6 +642,24 @@ fn a_red_batch_of_the_tree_counts_before_an_older_green() {
         assert_eq!(out.code, Some(code), "{runs:?}: {}", out.stderr);
         assert!(out.stderr.contains(said), "{runs:?}: {}", out.stderr);
         assert_eq!(fx.main_tip() == fx.b2, code == 0, "{runs:?}");
+    }
+}
+
+/// The red batch is on another branch, but on the very commit which is to land.
+#[test]
+fn a_red_on_another_branch_of_the_same_commit_counts_before_an_older_green() {
+    for (id, code) in [(6, 1), (4, 0)] {
+        let fx = Fixture::new();
+        let spec = format!("{}:refs/heads/queue-batch/9-9", fx.b2);
+        git_in(&fx.root.join("work"), &["push", "-q", &fx.url(), &spec]);
+        let red = run_json(id, "ci.yml", "failure", "queue-batch/10511701-1", &fx.b2);
+        let green = run_json(5, "ci.yml", "success", "main", &fx.v2);
+        let all = json!({ fx.b2.as_str(): [red], fx.v2.as_str(): [green] });
+        let forge = Forge::start(&fx.root, &json!({"token": TOKEN, "runs": all}));
+        let set = [("QUEUE_BATCH_REF", "queue-batch/9-9")];
+        let out = land(&fx, &forge, &fx.b2, &set);
+        assert_eq!(out.code, Some(code), "{id}: {}", out.stderr);
+        assert_eq!(fx.main_tip() == fx.b2, code == 0, "{id}");
     }
 }
 
