@@ -343,7 +343,7 @@ Exit codes: 0 done or nothing to do, 1 it could not look or write, 2 stopped. `-
 signs and pushes nothing.
 
 The environment: `ADOPT_RULES` (the rules file, never one of the repository it changes), `ADOPT_STATE`, `ADOPT_FORGE`,
-`ADOPT_REPO`, `ADOPT_TOKEN` (reads), `ADOPT_URL` (fetch and push), `ADOPT_DEPLOY_KEY_FILE` and `ADOPT_KNOWN_HOSTS` (ssh),
+`ADOPT_KEYRING` (a directory for the run's gpg keyring, to be on memory that goes with the unit), `ADOPT_REPO`, `ADOPT_TOKEN` (reads), `ADOPT_URL` (fetch and push), `ADOPT_DEPLOY_KEY_FILE` and `ADOPT_KNOWN_HOSTS` (ssh),
 `ADOPT_SIGNING_KEY_FILE`, `ADOPT_TRUSTED_KEYS` (public keys), `ADOPT_KUBECONFIG` (reads Kustomizations),
 `ADOPT_METRICS` (optional), and `GIT_AUTHOR_*`/`GIT_COMMITTER_*`. It runs `git`, `gpg`, `gpgconf`, `ssh`, `date`, `skopeo` and `kubectl`
 from `PATH`.

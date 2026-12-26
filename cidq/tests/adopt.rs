@@ -802,6 +802,30 @@ fn a_data_hold_goes_only_for_the_image_and_tag_the_rules_name() {
 }
 
 #[test]
+fn a_named_major_lets_no_later_rebuild_of_it_through_a_data_hold() {
+    let mut c = case(|w| write(w, "apps/a/deployment.yaml", &manifest("1.2.0", NEW)));
+    c.fake.proposals.borrow_mut()[0].branch = "renovate/data-hold-x".into();
+    git(
+        &c.work,
+        &[
+            "push",
+            "-q",
+            c.origin.to_str().unwrap(),
+            "renovate/x:renovate/data-hold-x",
+        ],
+    );
+    c.fake
+        .digests
+        .borrow_mut()
+        .insert("docker.io/o/a:1.2.0".into(), NEW.into());
+    c.settings.rules.majors.push(Major {
+        image: "docker.io/o/a".into(),
+        tag: "1.2.0".into(),
+    });
+    refused(&c, "a rebuild of a named tag");
+}
+
+#[test]
 fn only_what_flux_can_watch_and_a_cronjob_is_named() {
     let of = |kind: &str| {
         let c = case(|w| write(w, "apps/a/spare.yaml", &manifest("1.3.0", NEW)));
@@ -845,7 +869,8 @@ fn the_keyring_does_not_outlive_the_run() {
     std::fs::write(home.join("private-keys-v1.d/k"), "secret").unwrap();
     // a run that fails before it does anything: the environment names no rules
     let state = dir.path().to_string_lossy().into_owned();
-    let get = move |name: &str| (name == "ADOPT_STATE").then(|| state.clone());
+    let keyring = format!("{state}/gnupg");
+    let get = move |name: &str| (name == "ADOPT_KEYRING").then(|| keyring.clone());
     assert_eq!(cidq::adopt::run(&get, false), 1);
     assert!(!home.exists());
 }
@@ -864,4 +889,32 @@ fn flux_waiting_for_another_is_no_red_and_the_origin_commit_counts() {
         (k[1].ready, k[1].wait, k[1].revision.as_str()),
         (Some(false), false, "green@sha1:cc")
     );
+}
+
+#[test]
+fn a_version_taken_back_stays_out_when_its_tag_is_built_again() {
+    const REBUILT: &str = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+    let c = case(bump("1.3.0"));
+    assert_eq!(run(&c), Outcome::Done);
+    git(&c.work, &["checkout", "-q", "main"]);
+    git(&c.work, &["pull", "-q", c.origin.to_str().unwrap(), "main"]);
+    git(&c.work, &["config", "commit.gpgsign", "true"]);
+    write(&c.work, "apps/a/deployment.yaml", &manifest("1.2.0", OLD));
+    git(&c.work, &["commit", "-qam", "take it back"]);
+    git(&c.work, &["push", "-q", c.origin.to_str().unwrap(), "main"]);
+    // the bot offers the same tag, now with another digest
+    git(&c.work, &["checkout", "-qB", "renovate/x", "main"]);
+    git(&c.work, &["config", "commit.gpgsign", "false"]);
+    write(
+        &c.work,
+        "apps/a/deployment.yaml",
+        &manifest("1.3.0", REBUILT),
+    );
+    git(&c.work, &["commit", "-qam", "deps: rebuilt"]);
+    git(
+        &c.work,
+        &["push", "-qf", c.origin.to_str().unwrap(), "renovate/x"],
+    );
+    c.fake.proposals.borrow_mut()[0].head = git(&c.work, &["rev-parse", "HEAD"]);
+    assert!(why(&c).contains("was taken back"), "{}", why(&c));
 }

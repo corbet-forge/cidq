@@ -525,11 +525,15 @@ impl Run<'_> {
                         continue;
                     }
                 };
-                let listed = |i: &rules::Image| {
+                // Named is the step to a tag, not what comes after it under the same tag.
+                let named = |old: &rules::Image, new: &rules::Image| {
                     let majors = &self.settings.rules.majors;
-                    majors.iter().any(|m| m.image == i.name && m.tag == i.tag)
+                    old.tag != new.tag
+                        && majors
+                            .iter()
+                            .any(|m| m.image == new.name && m.tag == new.tag)
                 };
-                if held && !change.moved.iter().all(|(_, _, new)| listed(new)) {
+                if held && !change.moved.iter().all(|(_, old, new)| named(old, new)) {
                     say(&format!("#{}: a data hold, the owner's", p.number));
                     continue;
                 }
@@ -598,9 +602,9 @@ pub fn adopt(settings: &Settings, forge: &dyn Forge, world: &dyn World) -> Outco
 /// The environment of `cidq adopt`.
 pub fn run(get: &dyn Fn(&str) -> Option<String>, dry_run: bool) -> i32 {
     // removed however the run ends, a half-made keyring included
-    let _keyring = get("ADOPT_STATE")
+    let _keyring = get("ADOPT_KEYRING")
         .filter(|v| !v.is_empty())
-        .map(|state| Keyring(Path::new(&state).join("gnupg")));
+        .map(|home| Keyring(PathBuf::from(home)));
     match from_environment(get, dry_run) {
         Ok((settings, forge, world)) => adopt(&settings, &forge, &world).code(),
         Err(e) => {
@@ -687,7 +691,8 @@ fn from_environment(
     let rules =
         Rules::parse(&std::fs::read_to_string(&rules).map_err(|e| format!("{rules}: {e}"))?)?;
     let state = PathBuf::from(need("ADOPT_STATE")?);
-    let home = state.join("gnupg");
+    // the secret key goes where it vanishes with the unit, however the run ends
+    let home = PathBuf::from(need("ADOPT_KEYRING")?);
     let key_file = if dry_run {
         None
     } else {

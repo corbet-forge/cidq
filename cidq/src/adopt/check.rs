@@ -185,10 +185,17 @@ pub fn check(git: &Git, rules: &Rules, main: &str, head: &str) -> Result<Change,
         }
         let app = app_of(&rules.root, path).unwrap_or_default().to_owned();
         for (a, b) in image_lines(path, &old, &new)? {
-            let reference = format!("{}:{}@{}", b.name, b.tag, b.digest);
+            // A version a person took back stays out however often its tag is built again; with the tag unchanged it is
+            // one build of it that was taken back.
+            let reference = if a.tag == b.tag {
+                format!("{}:{}@{}", b.name, b.tag, b.digest)
+            } else {
+                format!("{}:{}@", b.name, b.tag)
+            };
             if taken_back(git, main, path, &old, &reference)? {
                 return Err(format!(
-                    "{path}: {reference} was on main before and was taken back; it waits for a newer one"
+                    "{path}: {}:{} was on main before and was taken back; it waits for a newer one",
+                    b.name, b.tag
                 ));
             }
             moved.insert((app.clone(), a, b));
