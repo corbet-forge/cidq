@@ -6860,3 +6860,66 @@ fn hanging_entries_do_not_keep_a_repair_from_a_red_main() {
         }
     }
 }
+
+/// A verdict ends the matter of checks which did not end: the mark goes with it, red as well as green.
+#[test]
+fn a_red_verdict_removes_the_mark_of_checks_which_did_not_end() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    let clock = FakeClock::new();
+    let sink = TestSink::default();
+    let mut script = Script::default();
+    script.runs.push(main_run(&f, 8, "success"));
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, "true"));
+    answer_by_entries(&sink, &forge, |_| "running");
+    drain(&mut q, &f, None);
+    assert_eq!(unended_marks(&f).len(), 1, "{:?}", unended_marks(&f));
+    assert!(queued(&f, "a"), "{}", sink.joined());
+
+    let sink = TestSink::default();
+    forge.with(|s| s.said = sink.lines.clone());
+    let mut q = next_run(&f, &forge, &sink, &clock, 5001, 20);
+    answer_by_entries(&sink, &forge, |_| REAL_FAIL);
+    drain(&mut q, &f, None);
+    assert!(rejected(&f, "a"), "{}", sink.joined());
+    assert!(unended_marks(&f).is_empty(), "{:?}", unended_marks(&f));
+}
+
+/// A mark does not keep a repair from a red main: with nothing else to try, it is tried again.
+#[test]
+fn a_repair_with_a_mark_is_tried_on_a_red_main() {
+    let f = Fixture::new();
+    f.add_queue("repair", "repair.txt", 1);
+    let clock = FakeClock::new();
+    let sink = TestSink::default();
+    let mut script = Script::default();
+    script.runs.push(main_run(&f, 8, "failure"));
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, "true"));
+    answer_by_entries(&sink, &forge, |_| "running");
+    drain(&mut q, &f, None);
+    let first = batches(&sink);
+    assert_eq!(unended_marks(&f).len(), 1, "{:?}", unended_marks(&f));
+
+    let sink = TestSink::default();
+    forge.with(|s| s.said = sink.lines.clone());
+    let mut q = next_run(&f, &forge, &sink, &clock, 5001, 20);
+    answer_by_entries(&sink, &forge, |_| "green");
+    drain(&mut q, &f, None);
+    assert!(landed(&f, "repair"), "{first:?} {:?}", batches(&sink));
+}
+
+/// Alone in its batch, an entry whose jobs no runner takes has had its turn.
+#[test]
+fn an_entry_alone_which_no_runner_takes_is_marked() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let clock = FakeClock::new();
+    let sink = TestSink::default();
+    let mut script = Script::default();
+    script.runs.push(main_run(&f, 8, "success"));
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, "true"));
+    answer_by_entries(&sink, &forge, |_| "waiting");
+    drain(&mut q, &f, None);
+    assert!(queued(&f, "a"), "{}", sink.joined());
+    assert_eq!(unended_marks(&f), [format!("refs/queue-unended/{tip}/1")]);
+}

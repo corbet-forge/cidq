@@ -6,6 +6,8 @@ mod fakeforge;
 
 mod common;
 
+use cidq::gitproc::Git;
+use cidq::landcheck::{check, Refused, Rules};
 use common::exec_file;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -1399,7 +1401,7 @@ impl Ruled {
         exec_file(
             &stub,
             &format!(
-                "#!/bin/sh\necho \"$1 $2 $4 $6\" > {}\ncat \"$5\" >> {0}\ngrep -q refuse \"$5\" && exit 1\na=${{6%..*}}; [ \"$a\" = \"${{6#*..}}\" ] && exit 0\n! grep -q deny \"$5\"\n",
+                "#!/bin/sh\necho \"$1 $2 $4 $6\" > {}\ncat \"$5\" >> {0}\ngrep -q refuse \"$5\" && exit 1\na=${{6%..*}}; [ \"$a\" = \"${{6#*..}}\" ] && exit 0\ngrep -q odd \"$5\" && exit 2\n! grep -q deny \"$5\"\n",
                 fx.root.join("verifysig.log").display()
             ),
         );
@@ -1629,6 +1631,197 @@ fn a_forbidden_commit_below_an_allowed_one_is_refused() {
         &tip,
         "nobody may change unsigned (not in unsigned.json): code",
     );
+}
+
+/// A rename out of a path the trailer does not allow removes a file there.
+#[test]
+fn a_file_moved_out_of_a_forbidden_path_is_a_change_there() {
+    let ruled = Ruled::new(LIST);
+    ruled.start_on_main();
+    std::fs::create_dir(ruled.work.join("made")).unwrap();
+    git_in(&ruled.work, &["mv", "rules.toml", "made/rules.toml"]);
+    git_in(
+        &ruled.work,
+        &["commit", "-q", "-m", "regenerated\n\nMade-by: queue"],
+    );
+    let tip = git_in(&ruled.work, &["rev-parse", "HEAD"]);
+    ruled.refused(
+        &tip,
+        "nobody may change unsigned (not in unsigned.json): rules.toml",
+    );
+}
+
+/// Any end of `verifysig` but 0 and 1 says nothing about the commits.
+#[test]
+fn a_verifysig_which_ends_in_another_way_lands_nothing() {
+    let ruled = Ruled::new(LIST);
+    std::fs::write(ruled.work.join("rules.toml"), "odd\n").unwrap();
+    let main = Ruled::commit_in(&ruled.work, &["rules.toml"], "odd");
+    git_in(
+        &ruled.work,
+        &[
+            "push",
+            "-q",
+            &ruled.fx.url(),
+            &format!("{main}:refs/heads/main"),
+        ],
+    );
+    let tip = ruled.change(&["gen"], "regenerated\n\nMade-by: queue");
+    let out = ruled.land(&tip);
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("verifysig present ended with 2 on"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(ruled.fx.main_tip(), main);
+}
+
+/// Puts a `git` before the lander's own which does the command and then ends with 128 where its arguments hold `word`.
+fn git_failing_at(ruled: &Ruled, word: &str) {
+    exec_file(
+        &ruled.fx.root.join("bin/git"),
+        &format!("#!/bin/sh\nPATH=${{PATH#*:}}\ncase \" $* \" in *\" {word} \"*) git \"$@\"; exit 128 ;; esac\nexec git \"$@\"\n"),
+    );
+}
+
+#[test]
+fn a_git_which_fails_on_a_signature_does_not_make_it_good() {
+    let ruled = Ruled::new(LIST);
+    ruled.start_on_main();
+    let ours = ruled.signed(&ruled.change(&["code"], "work"));
+    git_failing_at(&ruled, "--format=%G?");
+    ruled.refused(&ours, "git log ended with 128 on the signature");
+}
+
+/// A replace ref puts a well signed commit in the place of another: the one which would be pushed is judged.
+#[test]
+fn a_replacement_does_not_lend_its_signature() {
+    let ruled = Ruled::new(LIST);
+    ruled.start_on_main();
+    let plain = ruled.change(&["code"], "work");
+    let other = ruled.fx.root.join("other");
+    keygen(&other);
+    let foreign = ruled.signed_with(&plain, &other);
+    let ours = ruled.signed(&plain);
+    git_in(&ruled.work, &["replace", &foreign, &ours]);
+    let allowed = ruled.fx.root.join("allowed");
+    std::fs::write(&allowed, format!("signer {}", ruled.keys.lock().unwrap().1)).unwrap();
+    // the lander fetches no replace refs, so the look is asked directly, in the repository which has one
+    let rules = Rules {
+        signatures: "rules.toml".to_owned(),
+        unsigned_paths: "unsigned.json".to_owned(),
+        signer_keys_url: String::new(),
+        program: ruled.fx.root.join("bin/verifysig").display().to_string(),
+    };
+    let answer = check(
+        &Git::in_dir(&ruled.work),
+        &ruled.work,
+        &ruled.fx.root,
+        &ruled.main,
+        &foreign,
+        &rules,
+        &allowed,
+    );
+    let Err(Refused::Commits(reasons)) = answer else {
+        panic!("{answer:?}");
+    };
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(
+        reasons[0].contains("not verifiably with a key of the signer"),
+        "{reasons:?}"
+    );
+}
+
+/// The marks a conflict leaves stand in no parent: committed unresolved, they are the merge's own change.
+#[test]
+fn the_marks_of_a_conflict_in_a_merge_are_its_own_change() {
+    let ruled = Ruled::new(LIST);
+    let side = |message: &str| {
+        ruled.start_on_main();
+        ruled.signed(&ruled.change(&["code"], message))
+    };
+    let (first, second) = (side("one"), side("two"));
+    // git ends with 1 on a conflict, so it is not asked through `git_in`
+    let out = Command::new("git")
+        .args([
+            "merge-tree",
+            "--write-tree",
+            "--no-messages",
+            &first,
+            &second,
+        ])
+        .current_dir(&ruled.work)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let out = String::from_utf8(out.stdout).unwrap();
+    let tree = out.lines().next().unwrap();
+    let merge = git_in(
+        &ruled.work,
+        &[
+            "commit-tree",
+            tree,
+            "-p",
+            &first,
+            "-p",
+            &second,
+            "-m",
+            "merge",
+        ],
+    );
+    ruled.refused(
+        &merge,
+        "nobody may change unsigned (not in unsigned.json): code",
+    );
+}
+
+#[test]
+fn a_merge_git_could_not_repeat_is_refused() {
+    let ruled = Ruled::new(LIST);
+    ruled.start_on_main();
+    let side = ruled.change(&["code"], "signed work");
+    let side = ruled.signed(&side);
+    ruled.start_on_main();
+    git_in(
+        &ruled.work,
+        &["merge", "-q", "--no-ff", "--no-commit", &side],
+    );
+    std::fs::write(ruled.work.join("gen"), "queue: side").unwrap();
+    git_in(&ruled.work, &["add", "gen"]);
+    git_in(&ruled.work, &["commit", "-q", "-m", "queue: side"]);
+    let tip = git_in(&ruled.work, &["rev-parse", "HEAD"]);
+    // git says its answer first, so only the exit code tells of the failure
+    git_failing_at(&ruled, "merge-tree");
+    ruled.refused(&tip, "git merge-tree ended with 128");
+}
+
+/// Everything about this commit is allowed but the number of its parents.
+#[test]
+fn an_unsigned_commit_with_three_parents_is_refused() {
+    let ruled = Ruled::new(LIST);
+    let allowed = "regenerated\n\nMade-by: queue";
+    ruled.start_on_main();
+    let one = ruled.change(&["gen"], allowed);
+    ruled.start_on_main();
+    let two = ruled.change(&["made/file"], allowed);
+    let tree = git_in(&ruled.work, &["rev-parse", &format!("{one}^{{tree}}")]);
+    let tip = git_in(
+        &ruled.work,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &ruled.main,
+            "-p",
+            &one,
+            "-p",
+            &two,
+            "-m",
+            allowed,
+        ],
+    );
+    ruled.refused(&tip, "is unsigned and has 3 parents");
 }
 
 #[test]
