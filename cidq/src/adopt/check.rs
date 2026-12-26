@@ -1,0 +1,137 @@
+//! The strict look at what a proposal would put on main: the difference between main and the merged tree, which is exactly
+//! what gets committed.
+use super::rules::{step, Image, Rules};
+use crate::gitproc::Git;
+use regex::Regex;
+use std::collections::BTreeSet;
+
+/// What a proposal changes, once it passed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// The tree to commit.
+    pub tree: String,
+    pub files: Vec<String>,
+    pub images: BTreeSet<Image>,
+}
+
+/// The app of a path: the directory below the root.
+pub fn app_of<'a>(root: &str, path: &'a str) -> Option<&'a str> {
+    let (app, rest) = path.strip_prefix(root)?.split_once('/')?;
+    (!rest.is_empty()).then_some(app)
+}
+
+fn blob(git: &Git, tree: &str, path: &str) -> Result<String, String> {
+    let (rc, text) = git.capture(&["cat-file", "blob", &format!("{tree}:{path}")]);
+    if rc != 0 {
+        return Err(format!("{path}: cannot be read"));
+    }
+    // The capture replaces bytes that are not UTF-8, and two different ones would compare equal.
+    if text.contains('\u{FFFD}') {
+        return Err(format!("{path}: not plain text"));
+    }
+    Ok(text)
+}
+
+/// The pairs of images of one file whose every changed line is an image line with nothing else changed on it.
+fn image_lines(path: &str, old: &str, new: &str) -> Result<Vec<(Image, Image)>, String> {
+    let line =
+        Regex::new(r"^(\s*(?:-\s+)?image:\s+)([^\s#]+)(\s*(?:#.*)?)$").expect("a fixed expression");
+    let old: Vec<&str> = old.split('\n').collect();
+    let new: Vec<&str> = new.split('\n').collect();
+    if old.len() != new.len() {
+        return Err(format!("{path}: lines were added or removed"));
+    }
+    let mut pairs = Vec::new();
+    for (n, (a, b)) in old.iter().zip(&new).enumerate() {
+        if a == b {
+            continue;
+        }
+        let refuse = || format!("{path}:{}: a change outside an image line", n + 1);
+        let (ca, cb) = (
+            line.captures(a).ok_or_else(refuse)?,
+            line.captures(b).ok_or_else(refuse)?,
+        );
+        if ca[1] != cb[1] || ca[3] != cb[3] {
+            return Err(refuse());
+        }
+        let parse = |t: &str| {
+            Image::parse(t)
+                .ok_or_else(|| format!("{path}:{}: not an image with tag and digest", n + 1))
+        };
+        pairs.push((parse(&ca[2])?, parse(&cb[2])?));
+    }
+    Ok(pairs)
+}
+
+/// Merge `head` into `main` without a working tree and judge the result against `main`.
+pub fn check(git: &Git, rules: &Rules, main: &str, head: &str) -> Result<Change, String> {
+    let (rc, merged) = git.capture(&["merge-tree", "--write-tree", "--no-messages", main, head]);
+    if rc != 0 {
+        return Err("does not merge into main".into());
+    }
+    let tree = merged.trim().to_owned();
+    let (rc, raw) = git.capture(&[
+        "diff",
+        "--raw",
+        "-z",
+        "--no-renames",
+        "--no-abbrev",
+        main,
+        &tree,
+    ]);
+    if rc != 0 {
+        return Err("cannot compare with main".into());
+    }
+    let mut fields = raw.split('\0');
+    let mut files = Vec::new();
+    // Every step is kept: two files may arrive at one image from different ones.
+    let mut steps = BTreeSet::new();
+    while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
+        let m: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+        let plain = m.len() == 5 && m[0] == "100644" && m[1] == "100644" && m[4] == "M";
+        if !plain {
+            return Err(format!("{path}: a file added, removed or of another kind"));
+        }
+        let lower = path.to_ascii_lowercase();
+        if ["secret", "sops", "signers", "key"]
+            .iter()
+            .any(|w| lower.rsplit('/').next().is_some_and(|f| f.contains(w)))
+        {
+            return Err(format!("{path}: a key or secret file"));
+        }
+        if !(lower.ends_with(".yaml") || lower.ends_with(".yml"))
+            || app_of(&rules.root, path).is_none()
+        {
+            return Err(format!("{path}: not a manifest below {}", rules.root));
+        }
+        let (old, new) = (blob(git, main, path)?, blob(git, &tree, path)?);
+        if new.contains("ENC[") || new.lines().any(|l| l.starts_with("sops:")) {
+            return Err(format!("{path}: a key or secret file"));
+        }
+        if new.starts_with("# GENERATED") {
+            return Err(format!("{path}: a generated file"));
+        }
+        for (a, b) in image_lines(path, &old, &new)? {
+            steps.insert((b, a));
+        }
+        files.push(path.to_owned());
+    }
+    if files.is_empty() {
+        return Err("changes nothing on main".into());
+    }
+    if files.len() > rules.max_files {
+        return Err(format!(
+            "{} files, at most {} may change at once",
+            files.len(),
+            rules.max_files
+        ));
+    }
+    for (new, old) in &steps {
+        step(old, new, &rules.majors)?;
+    }
+    Ok(Change {
+        tree,
+        files,
+        images: steps.into_iter().map(|(new, _)| new).collect(),
+    })
+}

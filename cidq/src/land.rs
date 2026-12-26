@@ -272,7 +272,7 @@ fn judge(
 }
 
 /// The transport: 60 seconds an exchange, no redirect followed.
-fn client() -> Client {
+pub(crate) fn client() -> Client {
     Client::with(Settings {
         user_agent: concat!("cidq/", env!("CARGO_PKG_VERSION")).to_owned(),
         timeout: Duration::from_secs(60),

@@ -1,9 +1,9 @@
 //! `cidq`: the landing queue. `cidq land <sha40>`, `cidq land-remote <sha40>`, `cidq waiting` and
-//! `cidq regen [--config <path>] [--list | --check]`; `cidq dependents …`; see the README.
+//! `cidq regen [--config <path>] [--list | --check]`; `cidq dependents …`; `cidq adopt`; see the README.
 use cidq::land;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40> | cidq run | cidq waiting | cidq regen [--config <path>] [--list | --check] | cidq qbatch <round> [--dry-classify | --settle] | cidq qbatch --retry <name>… | cidq dependents plan|test <repositories.json> <store> <owner/name>[=<git dir>@<revision>]...";
+const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40> | cidq run | cidq waiting | cidq regen [--config <path>] [--list | --check] | cidq qbatch <round> [--dry-classify | --settle] | cidq qbatch --retry <name>… | cidq dependents plan|test <repositories.json> <store> <owner/name>[=<git dir>@<revision>]... | cidq adopt [--dry-run]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -41,6 +41,8 @@ fn main() -> ExitCode {
         Some("qbatch") if args.len() >= 2 && args[1] == "--retry" => {
             cidq::qbatch::retry(&env, &args[2..])
         }
+        Some("adopt") if args.len() == 1 => cidq::adopt::run(&env, false),
+        Some("adopt") if args.len() == 2 && args[1] == "--dry-run" => cidq::adopt::run(&env, true),
         Some("--version" | "-V") => {
             println!("cidq {}", env!("CARGO_PKG_VERSION"));
             0

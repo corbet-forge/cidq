@@ -1,6 +1,6 @@
 use std::process::{Command, Output};
 
-const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40> | cidq run | cidq waiting | cidq regen [--config <path>] [--list | --check] | cidq qbatch <round> [--dry-classify | --settle] | cidq qbatch --retry <name>… | cidq dependents plan|test <repositories.json> <store> <owner/name>[=<git dir>@<revision>]...";
+const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40> | cidq run | cidq waiting | cidq regen [--config <path>] [--list | --check] | cidq qbatch <round> [--dry-classify | --settle] | cidq qbatch --retry <name>… | cidq dependents plan|test <repositories.json> <store> <owner/name>[=<git dir>@<revision>]... | cidq adopt [--dry-run]";
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cidq"))

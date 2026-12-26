@@ -5,7 +5,8 @@
 //! This crate holds the pieces: [`land`] (the landing and the job's side of it), [`verdict`] (the decision "green"),
 //! [`notice`] (the exact text of every line a run says), [`lock`] (at most one run works at a time; the holder's
 //! loop), [`ci`] (CI run inspection and polling) and [`gitproc`] (git as a process; git is the transport), [`qbatch`] (planning of reviewed chains into
-//! queue entries).
+//! queue entries) and [`adopt`] (green proposals of an update bot onto main as signed commits).
+pub mod adopt;
 pub mod batch;
 pub mod ci;
 pub mod gitproc;

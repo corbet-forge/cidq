@@ -16,7 +16,7 @@ This letter holds the packages of the queue, each in a directory of one Cargo wo
 
 | Package | Kind | What |
 |---|---|---|
-| `cidq` | library and binary | `cidq land <sha40>`, `cidq land-remote <sha40>`, `cidq run`, `cidq waiting`, `cidq regen [--config <path>] [--list \| --check]`, `cidq qbatch <round> [--dry-classify \| --settle]`, `cidq qbatch --retry <name>…`, `cidq dependents plan\|test <repositories.json> <store> <change>...` |
+| `cidq` | library and binary | `cidq land <sha40>`, `cidq land-remote <sha40>`, `cidq run`, `cidq waiting`, `cidq regen [--config <path>] [--list \| --check]`, `cidq qbatch <round> [--dry-classify \| --settle]`, `cidq qbatch --retry <name>…`, `cidq dependents plan\|test <repositories.json> <store> <change>...`, `cidq adopt [--dry-run]` |
 | `cidqt` | library | the library behind `cidq waiting` (its waiting-ref age probe) and `cidq regen` (its declared generated-file regeneration) |
 | `cidqglass` | library and binary | `queue-break-glass` (the one manual path to main; standalone, depending on neither `cidq` nor `cidf`) |
 | `cfrgq` | library | the landing queue and read-only facts port of `cfrg` |
@@ -308,6 +308,55 @@ A tip the queue set aside for a reason that lies in no judgement (`no-verdict`, 
 `qbatch --settle` counts a queue rejection only when the queue wrote its reason. Upgrade the program which runs the queue
 (`cidq run`) first: until it writes reasons, `--settle` cannot tell a red entry from a refused signed change, so a red
 one is handed over twice and a good one may be set aside. The forge and its hooks must accept and delete refs below `refs/queue-reasons/`.
+
+## `cidq adopt [--dry-run]`
+
+Puts the green proposals of an update bot on main as signed commits, one at a time, where the bot's own unsigned commits
+must not arrive: a cluster that verifies signatures would stop. A run takes the open proposals from `renovate/**` (never
+`renovate/data-hold-**`) by number and, for each, makes one new commit on the current main whose tree is main with the
+proposal's changes. It does so only when
+
+- main's head is signed by a key of `ADOPT_TRUSTED_KEYS` and holds every status of `main_contexts`;
+- the proposal's head holds every status of `proposal_contexts` and nothing else but `ignored_contexts` is short of green;
+- every changed file is an existing `.yaml`/`.yml` below `root`, no key, secret or generated file, and every changed line
+  is an `image:` line that differs only in the reference, at most `max_files` files;
+- each new tag is the same image, the same kind of tag, not older, not a new major (unless a `[[major]]` names image and
+  tag), and the registry names exactly the proposal's digest for it;
+- each app touched is listed under `[apps]`, and each of its backup stamps is younger than `max_backup_age_hours` with no
+  `failed/` stamp beside it;
+- the Flux Kustomizations of the changed files are ready.
+
+After the push it watches until those Kustomizations have applied a new revision and are ready. A red answer of them, or
+of main's checks, writes the `stopped` file and the metric `cidq_adopt_stopped 1`, and nothing further is adopted until a
+person removes the file. Nothing is ever taken back. There is no time limit on the wait.
+
+Switched off by the file `off` in the state directory, or by `ci/adopt-off` on the repository's main.
+
+Exit codes: 0 done or nothing to do, 1 it could not look or write, 2 stopped. `--dry-run` says what would be adopted and
+signs and pushes nothing.
+
+The environment: `ADOPT_RULES` (the rules file, never one of the repository it changes), `ADOPT_STATE`, `ADOPT_FORGE`,
+`ADOPT_REPO`, `ADOPT_TOKEN` (reads), `ADOPT_URL` (fetch and push), `ADOPT_DEPLOY_KEY_FILE` and `ADOPT_KNOWN_HOSTS` (ssh),
+`ADOPT_SIGNING_KEY_FILE`, `ADOPT_TRUSTED_KEYS` (public keys), `ADOPT_KUBECONFIG` (reads Kustomizations),
+`ADOPT_METRICS` (optional), and `GIT_AUTHOR_*`/`GIT_COMMITTER_*`. It runs `git`, `gpg`, `ssh`, `skopeo` and `kubectl`
+from `PATH`.
+
+```toml
+root = "apps/"
+proposal_contexts = ["check / lint (pull_request)", "check / render (pull_request)"]
+ignored_contexts = ["check / signatures (pull_request)"]
+main_contexts = ["check / lint (push)", "check / render (push)", "check / signatures (push)"]
+max_files = 8
+max_backup_age_hours = 26
+
+[apps]                      # an app that is not listed never moves by itself
+cyberchef = []              # holds nothing that needs a backup
+nextcloud = ["/var/lib/backups/verified/files-nextcloud"]
+
+[[major]]                   # one major the owner lets through
+image = "ghcr.io/owner/app"
+tag = "3.0.0"
+```
 
 ## `cidq waiting`
 

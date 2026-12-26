@@ -1,0 +1,187 @@
+//! What `cidq adopt` asks of the world beside git: the forge, the image registry and Flux.
+use cidf::{Api, PageRequest, PullFilter, PullState, RepoId};
+use std::process::Command;
+use std::time::Duration;
+
+/// An open proposal of the repository's own branches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proposal {
+    pub number: u64,
+    pub title: String,
+    pub branch: String,
+    pub head: String,
+}
+
+/// A Flux Kustomization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kustomization {
+    /// `namespace/name`.
+    pub id: String,
+    /// The directory of the repository it applies, without `./` or a trailing `/`.
+    pub path: String,
+    /// The Ready condition: `None` is Unknown or not there.
+    pub ready: Option<bool>,
+    pub suspended: bool,
+    pub revision: String,
+}
+
+pub trait Forge {
+    fn proposals(&self) -> Result<Vec<Proposal>, String>;
+    /// The newest status of every context of a commit, as (context, state).
+    fn statuses(&self, sha: &str) -> Result<Vec<(String, String)>, String>;
+}
+
+pub trait World {
+    /// The digest the registry names for `name:tag` (the index of a multi-platform image).
+    fn digest(&self, name: &str, tag: &str) -> Result<String, String>;
+    fn kustomizations(&self) -> Result<Vec<Kustomization>, String>;
+    /// Between two looks at Flux.
+    fn pause(&self);
+}
+
+/// The forge through `cidf`.
+pub struct ForgeApi {
+    pub api: Box<dyn Api>,
+    pub repo: RepoId,
+}
+
+impl Forge for ForgeApi {
+    fn proposals(&self) -> Result<Vec<Proposal>, String> {
+        let mut out = Vec::new();
+        let mut page = PageRequest::first(50);
+        loop {
+            let found = self
+                .api
+                .pulls(&self.repo, PullFilter::Open, page)
+                .map_err(|e| format!("listing the proposals: {e}"))?;
+            out.extend(
+                found
+                    .items
+                    .into_iter()
+                    .filter(|p| {
+                        p.state == PullState::Open
+                            && !p.draft
+                            && p.base.branch == "main"
+                            && p.head.repo.as_ref() == Some(&self.repo)
+                    })
+                    .map(|p| Proposal {
+                        number: p.number,
+                        title: p.title,
+                        branch: p.head.branch,
+                        head: p.head.sha,
+                    }),
+            );
+            match found.next {
+                Some(next) => page = next,
+                None => return Ok(out),
+            }
+        }
+    }
+
+    fn statuses(&self, sha: &str) -> Result<Vec<(String, String)>, String> {
+        let list = self
+            .api
+            .statuses_listing(&self.repo, sha)
+            .map_err(|e| format!("reading the statuses of {sha}: {e}"))?;
+        if !list.is_complete() {
+            return Err(format!("the statuses of {sha} are not all there"));
+        }
+        let mut newest: Vec<(String, i64, String)> = Vec::new();
+        for s in list.items {
+            let id = s.id.unwrap_or(0);
+            match newest.iter_mut().find(|(c, _, _)| *c == s.context) {
+                Some(n) if n.1 < id => *n = (s.context, id, s.state.as_str().to_owned()),
+                Some(_) => {}
+                None => newest.push((s.context, id, s.state.as_str().to_owned())),
+            }
+        }
+        Ok(newest.into_iter().map(|(c, _, s)| (c, s)).collect())
+    }
+}
+
+/// `skopeo` for the registry and `kubectl` for Flux, both from PATH.
+pub struct Programs {
+    pub kubeconfig: String,
+    pub pause: Duration,
+}
+
+fn output(program: &str, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|e| format!("{program}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{program}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The Kustomizations of a `kubectl get -o json` answer.
+pub fn parse_kustomizations(text: &str) -> Result<Vec<Kustomization>, String> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let items = v["items"].as_array().ok_or("no items")?;
+    if items.is_empty() {
+        return Err("Flux lists no Kustomization".into());
+    }
+    Ok(items
+        .iter()
+        .map(|k| {
+            let s = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+            let ready = k["status"]["conditions"]
+                .as_array()
+                .and_then(|c| c.iter().find(|c| c["type"] == "Ready"))
+                .and_then(|c| match c["status"].as_str() {
+                    Some("True") => Some(true),
+                    Some("False") => Some(false),
+                    _ => None,
+                });
+            Kustomization {
+                id: format!(
+                    "{}/{}",
+                    s(&k["metadata"]["namespace"]),
+                    s(&k["metadata"]["name"])
+                ),
+                path: s(&k["spec"]["path"])
+                    .trim_start_matches("./")
+                    .trim_end_matches('/')
+                    .to_owned(),
+                ready,
+                suspended: k["spec"]["suspend"].as_bool().unwrap_or(false),
+                revision: s(&k["status"]["lastAppliedRevision"]),
+            }
+        })
+        .collect())
+}
+
+impl World for Programs {
+    fn digest(&self, name: &str, tag: &str) -> Result<String, String> {
+        let image = format!("docker://{name}:{tag}");
+        let out = output(
+            "skopeo",
+            &["inspect", "--no-tags", "--format", "{{.Digest}}", &image],
+        )?;
+        Ok(out.trim().to_owned())
+    }
+
+    fn kustomizations(&self) -> Result<Vec<Kustomization>, String> {
+        parse_kustomizations(&output(
+            "kubectl",
+            &[
+                "--kubeconfig",
+                &self.kubeconfig,
+                "get",
+                "kustomizations.kustomize.toolkit.fluxcd.io",
+                "--all-namespaces",
+                "-o",
+                "json",
+            ],
+        )?)
+    }
+
+    fn pause(&self) {
+        std::thread::sleep(self.pause);
+    }
+}

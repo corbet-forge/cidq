@@ -1,0 +1,627 @@
+//! `cidq adopt` against real git repositories, with the forge, the registry and Flux played by the test and `gpg` by a stub
+//! (no key is made): what it puts on main, and every reason it does not.
+mod common;
+
+use cidq::adopt::outside::{Forge, Kustomization, Proposal, World};
+use cidq::adopt::rules::{Image, Major, Rules};
+use cidq::adopt::{adopt, Outcome, Settings};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const OLD: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+const NEW: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn manifest(tag: &str, digest: &str) -> String {
+    format!("kind: Deployment\nspec:\n  containers:\n    - name: a\n      image: docker.io/o/a:{tag}@{digest}   # why\n      args: [x]\n")
+}
+
+#[derive(Clone)]
+struct Fake {
+    origin: PathBuf,
+    proposals: RefCell<Vec<Proposal>>,
+    statuses: RefCell<HashMap<String, Vec<(String, String)>>>,
+    digests: RefCell<HashMap<String, String>>,
+    ready: Cell<Option<bool>>,
+    /// What Flux answers after the commit is on main.
+    after: Cell<Option<bool>>,
+    first_main: String,
+}
+
+impl Forge for Fake {
+    fn proposals(&self) -> Result<Vec<Proposal>, String> {
+        Ok(self.proposals.borrow().clone())
+    }
+    fn statuses(&self, sha: &str) -> Result<Vec<(String, String)>, String> {
+        let green = [
+            ("check / lint (push)", "success"),
+            ("check / render (push)", "success"),
+        ];
+        Ok(self.statuses.borrow().get(sha).cloned().unwrap_or_else(|| {
+            green
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect()
+        }))
+    }
+}
+
+impl World for Fake {
+    fn digest(&self, name: &str, tag: &str) -> Result<String, String> {
+        self.digests
+            .borrow()
+            .get(&format!("{name}:{tag}"))
+            .cloned()
+            .ok_or_else(|| "no such tag".into())
+    }
+    fn kustomizations(&self) -> Result<Vec<Kustomization>, String> {
+        let main = git(&self.origin, &["rev-parse", "main"]);
+        let applied = main != self.first_main;
+        Ok(vec![Kustomization {
+            id: "ns/a".into(),
+            path: "apps/a".into(),
+            ready: if applied {
+                self.after.get()
+            } else {
+                self.ready.get()
+            },
+            suspended: false,
+            revision: if applied && self.after.get() == Some(true) {
+                "two".into()
+            } else {
+                "one".into()
+            },
+        }])
+    }
+    fn pause(&self) {
+        panic!("the run waits: {:?}", self.after.get());
+    }
+}
+
+struct Case {
+    _dir: tempfile::TempDir,
+    origin: PathBuf,
+    work: PathBuf,
+    settings: Settings,
+    fake: Fake,
+}
+
+fn write(dir: &Path, path: &str, text: &str) {
+    let p = dir.join(path);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, text).unwrap();
+}
+
+/// main holds one app; `change` makes the proposal's commit on a branch from it.
+fn case(change: impl Fn(&Path)) -> Case {
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin.git");
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", "origin.git"],
+    );
+    git(&work, &["init", "-q", "-b", "main"]);
+    let gpg = dir.path().join("gpg");
+    common::exec_file(&gpg, "#!/bin/sh\ncase \"$*\" in\n*--verify*) cat >/dev/null; echo '[GNUPG:] NEWSIG'; echo '[GNUPG:] GOODSIG AAAA t'; echo '[GNUPG:] VALIDSIG AAAA 2026-01-01 0 0 4 0 1 8 00 AAAA'; echo '[GNUPG:] TRUST_ULTIMATE';;\n*) cat >/dev/null; printf '\\n[GNUPG:] SIG_CREATED D 1 8 00 1 AAAA\\n' >&2; printf -- '-----BEGIN PGP SIGNATURE-----\\nstub\\n-----END PGP SIGNATURE-----\\n';;\nesac\n");
+    git(&work, &["config", "gpg.program", gpg.to_str().unwrap()]);
+    git(&work, &["config", "commit.gpgsign", "true"]);
+    write(&work, "apps/a/deployment.yaml", &manifest("1.2.0", OLD));
+    write(&work, "apps/a/two.yaml", &manifest("2.0.0", OLD));
+    write(&work, "apps/a/external-secrets.yaml", "a: 1\n");
+    write(
+        &work,
+        "apps/a/sealed.yaml",
+        &(manifest("1.2.0", OLD) + "x: ENC[y]\n"),
+    );
+    write(
+        &work,
+        "apps/a/made.yaml",
+        &("# GENERATED\n".to_owned() + &manifest("1.2.0", OLD)),
+    );
+    write(&work, "other/a/x.yaml", &manifest("1.2.0", OLD));
+    write(&work, "apps/b/deployment.yaml", &manifest("1.2.0", OLD));
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-qm", "base"]);
+    git(&work, &["push", "-q", origin.to_str().unwrap(), "main"]);
+    let first_main = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["checkout", "-qb", "renovate/x"]);
+    git(&work, &["config", "commit.gpgsign", "false"]);
+    change(&work);
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-qm", "deps: update a"]);
+    git(
+        &work,
+        &["push", "-q", origin.to_str().unwrap(), "renovate/x"],
+    );
+    let head = git(&work, &["rev-parse", "HEAD"]);
+
+    let stamps = dir.path().join("backup/verified");
+    std::fs::create_dir_all(&stamps).unwrap();
+    let stamp = stamps.join("a");
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::write(&stamp, format!("{at}\n")).unwrap();
+    let rules = Rules::parse(&format!(
+        "root = \"apps/\"\nproposal_contexts = [\"check / lint (pull_request)\", \"check / render (pull_request)\"]\nignored_contexts = [\"check / signatures (pull_request)\"]\nmain_contexts = [\"check / lint (push)\", \"check / render (push)\"]\nmax_files = 1\nmax_backup_age_hours = 26\n[apps]\na = [\"{}\"]\n",
+        stamp.display()
+    ))
+    .unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let fake = Fake {
+        origin: origin.clone(),
+        proposals: RefCell::new(vec![Proposal {
+            number: 7,
+            title: "deps: update a".into(),
+            branch: "renovate/x".into(),
+            head: head.clone(),
+        }]),
+        statuses: RefCell::new(HashMap::from([(
+            head,
+            vec![
+                (
+                    "check / lint (pull_request)".to_string(),
+                    "success".to_string(),
+                ),
+                (
+                    "check / render (pull_request)".to_string(),
+                    "success".to_string(),
+                ),
+                (
+                    "check / signatures (pull_request)".to_string(),
+                    "failure".to_string(),
+                ),
+            ],
+        )])),
+        digests: RefCell::new(HashMap::from([
+            ("docker.io/o/a:1.3.0".to_string(), NEW.to_string()),
+            ("docker.io/o/a:2.0.0".to_string(), NEW.to_string()),
+            ("docker.io/o/a:2.1.0".to_string(), NEW.to_string()),
+        ])),
+        ready: Cell::new(Some(true)),
+        after: Cell::new(Some(true)),
+        first_main,
+    };
+    let settings = Settings {
+        rules,
+        url: origin.to_string_lossy().into_owned(),
+        ssh: String::new(),
+        signing_key: "AAAA".into(),
+        gpg: gpg.to_string_lossy().into_owned(),
+        gnupg_home: None,
+        metrics: Some(dir.path().join("metrics.prom")),
+        state,
+        dry_run: false,
+    };
+    std::env::set_var("GIT_AUTHOR_NAME", "t");
+    std::env::set_var("GIT_AUTHOR_EMAIL", "t@example.invalid");
+    std::env::set_var("GIT_COMMITTER_NAME", "t");
+    std::env::set_var("GIT_COMMITTER_EMAIL", "t@example.invalid");
+    Case {
+        _dir: dir,
+        origin,
+        work,
+        settings,
+        fake,
+    }
+}
+
+fn bump(tag: &'static str) -> impl Fn(&Path) {
+    move |w| write(w, "apps/a/deployment.yaml", &manifest(tag, NEW))
+}
+
+fn main_of(c: &Case) -> String {
+    git(&c.origin, &["rev-parse", "main"])
+}
+
+fn run(c: &Case) -> Outcome {
+    adopt(&c.settings, &c.fake, &c.fake)
+}
+
+/// What the check itself says about the proposal.
+fn why(c: &Case) -> String {
+    let head = c.fake.proposals.borrow()[0].head.clone();
+    let git = cidq::gitproc::Git::in_dir(&c.origin);
+    cidq::adopt::check::check(&git, &c.settings.rules, &main_of(c), &head)
+        .err()
+        .unwrap_or_default()
+}
+
+/// Nothing lands and the run ends well.
+fn refused(c: &Case, what: &str) {
+    assert_eq!(run(c), Outcome::Done, "{what}");
+    assert_eq!(main_of(c), c.fake.first_main, "{what}: main moved");
+}
+
+#[test]
+fn a_green_image_step_lands_as_one_signed_commit_on_main() {
+    let c = case(bump("1.3.0"));
+    assert_eq!(run(&c), Outcome::Done);
+    let main = main_of(&c);
+    assert_ne!(main, c.fake.first_main);
+    let commit = git(&c.origin, &["cat-file", "commit", &main]);
+    assert!(
+        commit.contains("gpgsig -----BEGIN PGP SIGNATURE-----"),
+        "{commit}"
+    );
+    assert_eq!(commit.matches("\nparent ").count(), 1, "{commit}");
+    assert!(commit.contains(&format!("parent {}", c.fake.first_main)));
+    assert!(commit.contains("Adopted-From: renovate/x@"));
+    assert_eq!(
+        git(&c.origin, &["show", "main:apps/a/deployment.yaml"]),
+        manifest("1.3.0", NEW).trim_end()
+    );
+    assert!(!c.settings.state.join("applying").exists());
+    assert!(!c.settings.state.join("stopped").exists());
+}
+
+#[test]
+fn main_that_moved_elsewhere_keeps_its_change() {
+    let c = case(bump("1.3.0"));
+    git(&c.work, &["checkout", "-q", "main"]);
+    git(&c.work, &["config", "commit.gpgsign", "true"]);
+    write(&c.work, "apps/b/deployment.yaml", "other: 1\n");
+    git(&c.work, &["commit", "-qam", "other"]);
+    git(&c.work, &["push", "-q", c.origin.to_str().unwrap(), "main"]);
+    let mut c = c;
+    c.fake.first_main = main_of(&c);
+    assert_eq!(run(&c), Outcome::Done);
+    assert_eq!(
+        git(&c.origin, &["show", "main:apps/b/deployment.yaml"]),
+        "other: 1"
+    );
+    assert_eq!(
+        git(&c.origin, &["show", "main:apps/a/deployment.yaml"]),
+        manifest("1.3.0", NEW).trim_end()
+    );
+}
+
+#[test]
+fn what_is_not_an_image_line_is_refused() {
+    type Edit = (&'static str, &'static str, fn(&Path));
+    let edits: [Edit; 8] = [
+        ("another line too", "a change outside an image line", |w| {
+            write(
+                w,
+                "apps/a/deployment.yaml",
+                &manifest("1.3.0", NEW).replace("args: [x]", "args: [y]"),
+            )
+        }),
+        (
+            "the comment of the line",
+            "a change outside an image line",
+            |w| {
+                write(
+                    w,
+                    "apps/a/deployment.yaml",
+                    &manifest("1.3.0", NEW).replace("# why", "# other"),
+                )
+            },
+        ),
+        ("an added line", "lines were added or removed", |w| {
+            write(
+                w,
+                "apps/a/deployment.yaml",
+                &(manifest("1.3.0", NEW) + "      privileged: true\n"),
+            )
+        }),
+        ("a new file", "added, removed", |w| {
+            write(w, "apps/a/new.yaml", &manifest("1.3.0", NEW))
+        }),
+        ("outside the manifests", "added, removed", |w| {
+            write(w, ".forgejo/workflows/x.yml", "a: 1\n")
+        }),
+        ("a secret file", "a key or secret file", |w| {
+            write(w, "apps/a/external-secrets.yaml", "a: 2\n")
+        }),
+        ("a key file", "added, removed", |w| {
+            write(w, "allowed-signers.gpg.txt", "x\n")
+        }),
+        ("two files", "at most 1 may change", |w| {
+            write(w, "apps/a/deployment.yaml", &manifest("1.3.0", NEW));
+            write(w, "apps/a/two.yaml", &manifest("1.3.0", NEW));
+        }),
+    ];
+    for (what, reason, edit) in edits {
+        let c = case(edit);
+        assert!(why(&c).contains(reason), "{what}: {}", why(&c));
+        refused(&c, what);
+    }
+}
+
+#[test]
+fn a_digest_that_is_not_the_tags_is_refused() {
+    let c = case(bump("1.3.0"));
+    c.fake
+        .digests
+        .borrow_mut()
+        .insert("docker.io/o/a:1.3.0".into(), OLD.into());
+    refused(&c, "another digest");
+    c.fake.digests.borrow_mut().clear();
+    refused(&c, "a tag the registry does not know");
+}
+
+#[test]
+fn a_major_waits_unless_the_rules_let_it_through() {
+    let mut c = case(bump("2.0.0"));
+    assert!(why(&c).contains("a major version"), "{}", why(&c));
+    refused(&c, "a major");
+    c.settings.rules.majors.push(Major {
+        image: "docker.io/o/a".into(),
+        tag: "2.0.0".into(),
+    });
+    assert_eq!(run(&c), Outcome::Done);
+    assert_ne!(main_of(&c), c.fake.first_main);
+}
+
+#[test]
+fn versions() {
+    let image = |tag: &str, digest: &str| Image {
+        name: "o/a".into(),
+        tag: tag.into(),
+        digest: digest.into(),
+    };
+    let ok = [
+        ("1.2.0", "1.3.0"),
+        ("v0.16.84", "v0.16.87"),
+        ("3.22", "3.25"),
+        ("9.2.1-alpine3.24", "9.2.1-alpine3.25"),
+        ("latest", "latest"),
+    ];
+    for (a, b) in ok {
+        cidq::adopt::rules::step(&image(a, OLD), &image(b, NEW), &[])
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+    let not = [
+        ("1.3.0", "1.2.0"),
+        ("1.2.0", "2.0.0"),
+        ("v5.12.0", "v6.0.1"),
+        ("1.2.0", "1.3.0-rc1"),
+        ("latest", "stable"),
+        ("1.2.0-alpine", "1.3.0"),
+    ];
+    for (a, b) in not {
+        assert!(
+            cidq::adopt::rules::step(&image(a, OLD), &image(b, NEW), &[]).is_err(),
+            "{a} to {b}"
+        );
+    }
+}
+
+#[test]
+fn a_proposal_that_is_not_green_or_is_held_stays() {
+    let c = case(bump("1.3.0"));
+    let head = c.fake.proposals.borrow()[0].head.clone();
+    let green = c.fake.statuses.borrow()[&head].clone();
+    for (what, context, state) in [
+        ("lint red", "check / lint (pull_request)", "failure"),
+        ("another check pending", "other", "pending"),
+    ] {
+        let mut s = green.clone();
+        s.retain(|(c, _)| c != context);
+        s.push((context.into(), state.into()));
+        c.fake.statuses.borrow_mut().insert(head.clone(), s);
+        refused(&c, what);
+    }
+    c.fake
+        .statuses
+        .borrow_mut()
+        .insert(head.clone(), Vec::new());
+    refused(&c, "no status at all");
+    c.fake.statuses.borrow_mut().insert(head.clone(), green);
+    c.fake.proposals.borrow_mut()[0].branch = "renovate/data-hold-x".into();
+    refused(&c, "a data hold");
+}
+
+#[test]
+fn nothing_goes_onto_a_red_main() {
+    let c = case(bump("1.3.0"));
+    c.fake.statuses.borrow_mut().insert(
+        c.fake.first_main.clone(),
+        vec![("check / lint (push)".into(), "failure".into())],
+    );
+    refused(&c, "red main");
+}
+
+#[test]
+fn an_app_without_a_good_backup_or_not_listed_stays() {
+    let c = case(bump("1.3.0"));
+    let stamp = PathBuf::from(&c.settings.rules.apps["a"][0]);
+    std::fs::write(&stamp, "1000\n").unwrap();
+    refused(&c, "an old stamp");
+    std::fs::remove_file(&stamp).unwrap();
+    refused(&c, "no stamp");
+    let c = case(bump("1.3.0"));
+    let failed = c.settings.state.parent().unwrap().join("backup/failed");
+    std::fs::create_dir_all(&failed).unwrap();
+    std::fs::write(failed.join("a"), "1\n").unwrap();
+    refused(&c, "a failed check");
+    let mut c = case(bump("1.3.0"));
+    c.settings.rules.apps.clear();
+    refused(&c, "an app that is not listed");
+}
+
+#[test]
+fn flux_must_be_ready_before() {
+    for ready in [Some(false), None] {
+        let c = case(bump("1.3.0"));
+        c.fake.ready.set(ready);
+        refused(&c, "not ready");
+    }
+}
+
+#[test]
+fn a_red_reconcile_stops_and_stays_stopped_and_takes_nothing_back() {
+    let c = case(bump("1.3.0"));
+    c.fake.after.set(Some(false));
+    assert_eq!(run(&c), Outcome::Stopped);
+    let main = main_of(&c);
+    assert_ne!(main, c.fake.first_main, "the commit stays");
+    assert!(
+        std::fs::read_to_string(c.settings.metrics.as_ref().unwrap())
+            .unwrap()
+            .contains("cidq_adopt_stopped 1")
+    );
+    c.fake.after.set(Some(true));
+    assert_eq!(run(&c), Outcome::Stopped);
+    assert_eq!(main_of(&c), main);
+}
+
+#[test]
+fn a_red_check_on_main_after_it_stops() {
+    let mut c = case(bump("1.3.0"));
+    c.fake.after.set(None);
+    // every commit other than the first is red
+    let first = c.fake.first_main.clone();
+    let green = vec![
+        ("check / lint (push)".to_string(), "success".to_string()),
+        ("check / render (push)".to_string(), "success".to_string()),
+    ];
+    c.fake.statuses.borrow_mut().insert(first, green);
+    c.settings.rules.main_contexts = vec!["check / lint (push)".into()];
+    struct Red(Fake);
+    impl Forge for Red {
+        fn proposals(&self) -> Result<Vec<Proposal>, String> {
+            self.0.proposals()
+        }
+        fn statuses(&self, sha: &str) -> Result<Vec<(String, String)>, String> {
+            if self.0.statuses.borrow().contains_key(sha) {
+                return self.0.statuses(sha);
+            }
+            Ok(vec![("check / lint (push)".into(), "failure".into())])
+        }
+    }
+    assert_eq!(
+        adopt(&c.settings, &Red(c.fake.clone()), &c.fake),
+        Outcome::Stopped
+    );
+}
+
+#[test]
+fn both_switches_and_the_dry_run_change_nothing() {
+    let c = case(bump("1.3.0"));
+    std::fs::write(c.settings.state.join("off"), "").unwrap();
+    refused(&c, "the off file");
+    let mut c = case(bump("1.3.0"));
+    c.settings.dry_run = true;
+    refused(&c, "dry run");
+    let mut c = case(bump("1.3.0"));
+    git(&c.work, &["checkout", "-q", "main"]);
+    git(&c.work, &["config", "commit.gpgsign", "true"]);
+    write(&c.work, "ci/adopt-off", "");
+    git(&c.work, &["add", "-A"]);
+    git(&c.work, &["commit", "-qm", "off"]);
+    git(&c.work, &["push", "-q", c.origin.to_str().unwrap(), "main"]);
+    c.fake.first_main = main_of(&c);
+    refused(&c, "the marker on main");
+}
+
+#[test]
+fn flux_answers_are_read() {
+    let k = cidq::adopt::outside::parse_kustomizations(
+        r#"{"items":[{"metadata":{"namespace":"ns","name":"a"},"spec":{"path":"./apps/a/"},"status":{"lastAppliedRevision":"r","conditions":[{"type":"Ready","status":"Unknown"}]}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            k[0].id.as_str(),
+            k[0].path.as_str(),
+            k[0].ready,
+            k[0].suspended
+        ),
+        ("ns/a", "apps/a", None, false)
+    );
+    assert!(cidq::adopt::outside::parse_kustomizations(r#"{"items":[]}"#).is_err());
+}
+
+#[test]
+fn the_rules_refuse_what_they_do_not_know() {
+    let base = "root = \"m/\"\nproposal_contexts = [\"l\"]\nignored_contexts = []\nmain_contexts = [\"l\"]\nmax_files = 1\nmax_backup_age_hours = 1\n[apps]\n";
+    assert!(Rules::parse(base).is_ok());
+    assert!(Rules::parse(&base.replace("max_files = 1\n", "")).is_err());
+    assert!(Rules::parse(&format!("surprise = 1\n{base}")).is_err());
+    assert!(
+        Rules::parse(&base.replace("proposal_contexts = [\"l\"]", "proposal_contexts = []"))
+            .is_err()
+    );
+}
+
+#[test]
+fn a_main_head_nobody_signed_gets_no_signature_on_top() {
+    let mut c = case(bump("1.3.0"));
+    git(&c.work, &["checkout", "-q", "main"]);
+    write(&c.work, "apps/b/deployment.yaml", "other: 1\n");
+    git(
+        &c.work,
+        &["-c", "commit.gpgsign=false", "commit", "-qam", "unsigned"],
+    );
+    git(&c.work, &["push", "-q", c.origin.to_str().unwrap(), "main"]);
+    c.fake.first_main = main_of(&c);
+    assert_eq!(run(&c), Outcome::Fault);
+    assert_eq!(main_of(&c), c.fake.first_main);
+}
+
+#[test]
+fn every_step_is_judged_also_when_two_arrive_at_one_image() {
+    // deployment.yaml comes from 1.2.0 (a major), two.yaml is on 2.x already; the second must not hide the first
+    let mut c = case(|w| {
+        write(w, "apps/a/deployment.yaml", &manifest("2.1.0", NEW));
+        write(w, "apps/a/two.yaml", &manifest("2.1.0", NEW));
+    });
+    c.settings.rules.max_files = 2;
+    assert!(why(&c).contains("a major version"), "{}", why(&c));
+    refused(&c, "the major of one file");
+}
+
+#[test]
+fn bytes_that_are_not_text_are_refused() {
+    let c = case(|w| {
+        let mut bytes = manifest("1.3.0", NEW).into_bytes();
+        bytes.extend_from_slice(b"# \xff\n");
+        std::fs::write(w.join("apps/a/deployment.yaml"), bytes).unwrap();
+    });
+    assert!(why(&c).contains("not plain text"), "{}", why(&c));
+    refused(&c, "not text");
+}
+
+#[test]
+fn files_that_may_not_change_are_refused_by_name_or_content() {
+    let cases: [(&str, &str, &str); 3] = [
+        ("apps/a/sealed.yaml", "x: ENC[y]\n", "a key or secret file"),
+        ("apps/a/made.yaml", "# GENERATED\n", "a generated file"),
+        ("other/a/x.yaml", "", "not a manifest below"),
+    ];
+    for (path, extra, reason) in cases {
+        let c = case(move |w| {
+            let image = manifest("1.3.0", NEW);
+            let text = if extra.starts_with('#') {
+                format!("{extra}{image}")
+            } else {
+                image + extra
+            };
+            write(w, path, &text);
+        });
+        assert!(why(&c).contains(reason), "{path}: {}", why(&c));
+        refused(&c, path);
+    }
+}
