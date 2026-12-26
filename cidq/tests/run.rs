@@ -1735,7 +1735,7 @@ fn run_active_fails_closed_on_unreadable() {
     assert!(q.run_active("5"));
     assert!(!q.run_active("6"));
     assert!(q.run_active("7"), "unreadable counts as active");
-    // The forge also answers 404 for a run this login cannot see: it proves no end, the lock stays.
+    // The forge also answers 404 for a run this login cannot see: by itself it proves no end.
     assert!(q.run_active("404"), "a 404 takes nothing over");
     assert!(q.run_active("not-a-number"), "unparseable fails closed");
     // Only a status that proves the end frees it.
@@ -4396,7 +4396,8 @@ fn a_run_whose_lock_is_refused_ends_in_failure() {
     assert_eq!(cidq::run::run_with(cfg, &f.work, &SystemClock), 2);
 }
 
-/// The forge answers 404 also for a run which this login cannot see: nothing is taken over.
+/// The forge answers 404 also for a run which this login cannot see, and does not show it its own run either: nothing is
+/// taken over, however old the lock is.
 #[test]
 fn the_lock_of_a_run_the_forge_does_not_show_is_not_taken_over() {
     let f = Fixture::new();
@@ -5412,6 +5413,59 @@ fn a_dead_holder_is_no_success_after_the_time_limit_of_the_workflow() {
         let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
         assert_eq!(drain(&mut q, &f, None), code, "{dir} {minutes}");
         assert_eq!(f.origin_ref("refs/meta/queue-lock"), Some(held));
+    }
+}
+
+/// The run which holds the lock is not on the forge any more. Its lock is taken over when the forge shows this login its
+/// own run, so that it does show the runs, and only once no job of the other can be left. An answer the forge does not
+/// give says nothing.
+#[test]
+fn the_lock_of_a_run_which_was_cleaned_away_is_taken_over_when_it_is_old() {
+    for (minutes, own, other, taken) in [
+        (31, true, None, true),
+        (30, true, None, false),
+        (31, false, None, false),
+        (31, true, Some("error500"), false),
+    ] {
+        let f = Fixture::new();
+        f.add_queue("a", "a.txt", 1);
+        let file = f.work.join(".forgejo/workflows/queue.yml");
+        write(
+            &file,
+            "jobs:\n  queue:\n    timeout-minutes: 30\n    steps: []\n",
+        );
+        git_in(&f.work, &["add", "-A"]);
+        git_in(&f.work, &["commit", "-q", "-m", "queue workflow"]);
+        git_in(&f.work, &["push", "-q", "origin", "HEAD:main"]);
+        git_in(&f.work, &["fetch", "-q", "origin"]);
+        let clock = FakeClock::new();
+        let since = format!("{} +0000", clock.epoch_secs() - minutes * 60);
+        let held = git_in_env(
+            &f.work,
+            &["commit-tree", "main^{tree}", "-m", "9999"],
+            &[("GIT_COMMITTER_DATE", &since)],
+        );
+        let spec = format!("{held}:refs/meta/queue-lock");
+        git_in(&f.work, &["push", "-q", "origin", &spec]);
+        let mut script = Script::default();
+        let sha = "a".repeat(40);
+        if own {
+            let run = run_json(4242, "queue.yml", "running", "main", &sha);
+            script.run_by_id.insert(4242, run);
+        }
+        if let Some(status) = other {
+            let run = run_json(9999, "queue.yml", status, "main", &sha);
+            script.run_by_id.insert(9999, run);
+        }
+        let sink = TestSink::default();
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+        answer_by_entries(&sink, &forge, |_| "green");
+        let code = drain(&mut q, &f, None);
+        let case = format!("{minutes} {own} {other:?}: {}", sink.joined());
+        assert_eq!(code, if taken { 0 } else { 2 }, "{case}");
+        assert_eq!(landed(&f, "a"), taken, "{case}");
+        let lock = f.origin_ref("refs/meta/queue-lock");
+        assert_eq!(lock, (!taken).then_some(held), "{case}");
     }
 }
 

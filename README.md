@@ -117,8 +117,17 @@ and so it does when that time cannot be read. It is the greatest `timeout-minute
 which the forge stops a job by default (`ENDLESS_TASK_TIMEOUT` of the server, `timeout` of the runner). The lock
 stays, a run called running never loses it. A lock is stale, and is removed by the next run, when its
 run has ended (`success`, `failure`, `cancelled`, `skipped`); the removal is leased on the commit read, so of two
-runs one alone takes over. A holder that cannot be read — an unreadable or malformed answer, any other status, a
-404 (the forge gives it also for a run this login cannot see) — keeps the lock, and the run ends in failure, naming the holder and the exact
+runs one alone takes over.
+
+A run which was cleaned away has no status any more. The forge answers 404 for it, but also for a run this login
+cannot see. To tell them apart the queue asks with the same login for its own run: where the forge shows that one, it shows
+the runs of this repository, and the other is gone. The shared lock of a run which is gone is stale once it is older than
+the greatest `timeout-minutes` above, so no job of it can be left. That also covers a `cidq run` which somebody started
+outside the forge under a number of his own.
+
+A holder that cannot be read keeps the lock: an unreadable or malformed answer, no answer, any other status, a 404 where
+the own run is not shown either, a lock which is not that old or whose age is not read (a per-id lock). The run then
+ends in failure, naming the holder and the exact
 command an operator uses after proving himself that the holder stopped: for the shared lock,
 `git push origin --force-with-lease=refs/meta/queue-lock:<commit> :refs/meta/queue-lock` (with the commit the message
 names); for a per-id lock `refs/queue-lock/<run id>` (the shell's, still read), the same with that ref and its tip.

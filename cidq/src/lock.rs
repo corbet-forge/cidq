@@ -101,7 +101,10 @@ pub enum Holder {
     Overdue,
     /// It has ended: the lock is stale.
     Ended,
-    /// Nothing can be said (also: the forge answers 404, as it does for a run this login cannot see). The lock
+    /// The forge answers, shows this login the runs of the repository, and has none of this number: it was cleaned
+    /// away, or never was one of the forge. The lock is stale once it is older than its workflow lets a run work.
+    Gone,
+    /// Nothing can be said (also: the forge answers 404 and does not show this login its own run either). The lock
     /// stays.
     Unknown,
 }
@@ -392,7 +395,7 @@ pub fn acquire_race<R: Run>(run: &mut R, git: &Gitq, me: &str, between: &dyn Fn(
 /// What is known of the run which has held the shared lock `since` then.
 fn holder_since<R: Run>(run: &mut R, holder: &str, since: Option<i64>) -> Holder {
     let state = run.holder(holder);
-    if state != Holder::Active {
+    if !matches!(state, Holder::Active | Holder::Gone) {
         return state;
     }
     let (Some(since), Some(limit)) = (since, run.time_limit()) else {
@@ -401,10 +404,11 @@ fn holder_since<R: Run>(run: &mut R, holder: &str, since: Option<i64>) -> Holder
         ));
         return Holder::Unknown;
     };
-    if run.now() - since > limit {
-        Holder::Overdue
-    } else {
-        Holder::Active
+    match state {
+        // No job of it can be left: the forge would have ended it.
+        Holder::Gone if run.now() - since > limit => Holder::Ended,
+        Holder::Active if run.now() - since > limit => Holder::Overdue,
+        within => within,
     }
 }
 
@@ -550,6 +554,9 @@ fn held_why(run_id: &str, holder: Holder) -> String {
             "the lock is held by run {run_id}, which the forge still calls running after the time limit of its workflow"
         ),
         Holder::Ended => format!("the lock is held by run {run_id}, which has ended"),
+        Holder::Gone => format!(
+            "the forge has no run {run_id}, which holds the lock, and the lock is not known to be older than the time limit of the workflow"
+        ),
         Holder::Unknown => {
             format!("the forge does not say that run {run_id}, which holds the lock, has ended")
         }
@@ -560,7 +567,7 @@ fn held_why(run_id: &str, holder: Holder) -> String {
 fn refused(holder: Holder) -> Acquire {
     match holder {
         Holder::Active => Acquire::Busy,
-        Holder::Overdue | Holder::Ended | Holder::Unknown => Acquire::Unproven,
+        Holder::Overdue | Holder::Ended | Holder::Gone | Holder::Unknown => Acquire::Unproven,
     }
 }
 

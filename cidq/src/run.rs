@@ -691,7 +691,8 @@ impl<'a> QueueRun<'a> {
     }
 
     /// [`Self::run_active`] in full: whether the forge says the run works, has ended, or says nothing to rely on.
-    /// The forge answers 404 also for a run this login cannot see, so that is nothing to rely on.
+    /// The forge answers 404 also for a run this login cannot see. That says something only where the same login is
+    /// shown this very run, which is one of the same repository.
     pub fn run_holder(&self, run_id: &str) -> Holder {
         let Ok(id) = run_id.parse::<u64>() else {
             return Holder::Unknown;
@@ -705,8 +706,14 @@ impl<'a> QueueRun<'a> {
                 RunStatus::Running | RunStatus::Waiting => Holder::Active,
                 _ => Holder::Unknown,
             },
+            Ok(None) if self.sees_its_own_run() => Holder::Gone,
             Ok(None) | Err(_) => Holder::Unknown,
         }
+    }
+
+    fn sees_its_own_run(&self) -> bool {
+        let id = self.cfg.run_id.parse::<u64>().ok();
+        id.is_some_and(|id| matches!(self.api.run(&self.repo, id), Ok(Some(run)) if run.id == id))
     }
 
     /// The verdict of `sha` on `batch_ref` (`""`: every ref), as the shell's `verdict` words it:
