@@ -114,7 +114,9 @@ reports as running or waiting ends at once, in success, and names `cidq waiting`
 runner is gone. So once the lock is held for longer than the workflow of the queue lets a run work, such a run ends in failure,
 and so it does when that time cannot be read. It is the greatest `timeout-minutes` of a job in `queue.yml` on main (in
 `.forgejo/workflows`, `.gitea/workflows` or `.github/workflows`), and for a job without one 180, the three hours after
-which the forge stops a job by default (`ENDLESS_TASK_TIMEOUT` of the server, `timeout` of the runner). The lock
+which the forge stops a job by default (`ENDLESS_TASK_TIMEOUT` of the server, `timeout` of the runner). Where the forge or
+its runner stops every job after a fixed time, `timeout-minutes` must not say more than that: `cidq run` takes it for the
+time it has, and a run which is stopped earlier leaves its lock and its batch behind for the next one. The lock
 stays, a run called running never loses it. A lock is stale, and is removed by the next run, when its
 run has ended (`success`, `failure`, `cancelled`, `skipped`); the removal is leased on the commit read, so of two
 runs one alone takes over.
@@ -181,7 +183,9 @@ behind an entry without a verdict gets its turn; a batch which is made again cou
 the next batch has to fit, with its whole `QUEUE_CI_WAIT`, before the time limit of the queue's workflow
 (`timeout-minutes` of `queue.yml` on main, the least where jobs differ, else three hours, less a quarter and at most
 five minutes for the work around it), and no wait goes on past that: the forge would kill the run, and its lock
-would stay. What is not tried any more stays queued, and the run hands over.
+would stay. What is not tried any more stays queued, and the run hands over. That time has to be enough for two
+`QUEUE_CI_WAIT`: with room for one, an entry which changes a workflow file and whose jobs no runner takes keeps those
+behind it waiting.
 
 ## `cidq run`
 
