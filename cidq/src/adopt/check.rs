@@ -118,7 +118,9 @@ fn changed_kinds(path: &str, old: &str, new: &str) -> Result<BTreeSet<String>, S
     Ok(kinds)
 }
 
-/// Whether `reference` was in this file on main before and is not now: a person took it back.
+/// Whether `reference` was in this file on main before and is not now: a person took it back. The update bot's merge step
+/// (merge-green) holds circles by the whole blob, because it sees any file; here every changed line is an image line, so the
+/// image reference is compared, which also holds when other lines changed since.
 fn taken_back(
     git: &Git,
     main: &str,

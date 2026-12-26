@@ -325,7 +325,8 @@ proposal's changes. It does so only when
   major, where every number in a suffix is a version of its own (`pg16` to `pg17` is one), unless a `[[major]]` names
   image and tag. A `renovate/data-hold-**` proposal goes only when every step in it is named so;
 - the registry names exactly the proposal's digest for the tag;
-- the reference was not in that file on main before and taken back: that is a person's no, until a newer one comes;
+- the reference was not in that file on main before and taken back: that is a person's no, until a newer one comes (the update bot's merge step, merge-green,
+  compares whole files instead, because it sees any file);
 - each image sits in a Deployment, StatefulSet, DaemonSet, CronJob or Job;
 - each app touched is listed under `[apps]`, and each backup job it names has succeeded since it was last due, none is
   running or has failed;
@@ -335,7 +336,8 @@ After the push it watches until those Kustomizations have applied a commit that 
 with `spec.wait` means the Deployments, StatefulSets and DaemonSets have rolled out. A CronJob counts when it is accepted;
 the log says its first run is still to come. A red answer of Flux, or of main's checks, writes the `stopped` file and the
 metric `cidq_adopt_stopped 1`, and nothing further is adopted until a person removes the file. Nothing is ever taken back.
-The program sets no time limit on the wait.
+The program sets no time limit on the wait. A pod that starts to crash after it was ready once is not seen here: that is
+the monitoring's to report.
 
 Switched off by the file `off` in the state directory, or by `ci/adopt-off` on the repository's main.
 
