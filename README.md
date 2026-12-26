@@ -406,6 +406,9 @@ The store keeps one checkout with its build output per repository, `work/<owner>
 removes the checkouts of repositories which take nothing from another one any more; only below `work/`, and only those
 this command made.
 
+**A check which is red on main already hides a new break.** Only check names are compared, not what fails inside
+one, so `ALREADY RED` does not say that the change is fine for that repository.
+
 A job which fails is run again without the candidates. `ccid` stops at the first check which fails and names it
 (`ccid: check <name> failed`). A job was already red only when the same check fails without the candidates too and it is
 the last check of the job: whatever stands behind it has not run. A job which fails outside a named check, or has a
@@ -417,7 +420,7 @@ once.
 |---|---|
 | `ok <repo>: passes with the change` | the lock files it passed with are kept in `<store>/tested/<repo>/` |
 | `RED <repo> <job>: fails with the change, <why>` | `passes without it`, `another check fails without it` or `cannot tell: …`; the first errors and the log follow |
-| `ALREADY RED <repo> <job> check <name>: fails with and without the change` | the last check of the job fails both times; does not refuse |
+| `ALREADY RED <repo> <job> check <name>: not judged fine: red with and without the change, so a new break would not be seen` | the last check of the job fails both times; does not refuse |
 | `skip <repo>: no lock of it holds a package of the change` | nothing to run; does not refuse |
 | `NOT JUDGED <repo>: <reason>` | no answer: no verdict job, a checkout or lock that cannot be prepared, `ccid` ending with 2 and naming no failed check, two kills, a lock that does not name the candidate, a manifest which takes a tested repository and has no lock |
 | `refused: <why>; no dependent was tested` | a changed repository did not pass itself |

@@ -281,7 +281,9 @@ fn a_removed_function_breaks_its_users_and_no_one_else() {
         "{out}"
     );
     assert!(
-        out.contains("2 fine, 1 already red, 2 broken by the change, 0 not judged"),
+        out.contains(
+            "2 fine, 1 already red (not shown to be fine), 2 broken by the change, 0 not judged"
+        ),
         "{out}"
     );
     // Neither the caller's repository nor the forge moved.

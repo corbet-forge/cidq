@@ -826,7 +826,7 @@ impl Count {
             Outcome::AlreadyRed { job } => {
                 self.already += 1;
                 say(format!(
-                    "ALREADY RED {repo} {job}: fails with and without the change; log {}",
+                    "ALREADY RED {repo} {job}: not judged fine: red with and without the change, so a new break would not be seen; log {}",
                     log("main")
                 ))
             }
@@ -902,7 +902,7 @@ pub(super) fn run(
         unreached,
     } = count;
     say(format!(
-        "{} users found, {} to test, {} not read; {fine} fine, {already} already red, {broken} broken by the change, \
+        "{} users found, {} to test, {} not read; {fine} fine, {already} already red (not shown to be fine), {broken} broken by the change, \
          {not_judged} not judged, {unreached} not reached; logs in {}",
         plan.users,
         plan.dependents.len(),
