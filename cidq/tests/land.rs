@@ -645,6 +645,25 @@ fn a_red_batch_of_the_tree_counts_before_an_older_green() {
     }
 }
 
+/// Of several batches with the tree each one is asked, before and behind the one which is to land.
+#[test]
+fn every_batch_of_the_tree_is_asked_for_a_later_red() {
+    for name in ["queue-batch/1-1", "queue-batch/9-9"] {
+        let fx = Fixture::new();
+        let work = fx.root.join("work");
+        let other = git_in(&work, &["commit-tree", &fx.tree_b2, "-m", "red"]);
+        let spec = format!("{other}:refs/heads/{name}");
+        git_in(&work, &["push", "-q", &fx.url(), &spec]);
+        let red = run_json(6, "ci.yml", "failure", name, &other);
+        let green = run_json(5, "ci.yml", "success", "main", &fx.v2);
+        let all = json!({ fx.b2.as_str(): [], fx.v2.as_str(): [green], other.as_str(): [red] });
+        let forge = Forge::start(&fx.root, &json!({"token": TOKEN, "runs": all}));
+        let out = land(&fx, &forge, &fx.b2, &[]);
+        assert_eq!(out.code, Some(1), "{name}: {}", out.stderr);
+        assert_ne!(fx.main_tip(), fx.b2, "{name}");
+    }
+}
+
 /// The red batch is on another branch, but on the very commit which is to land.
 #[test]
 fn a_red_on_another_branch_of_the_same_commit_counts_before_an_older_green() {

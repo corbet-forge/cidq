@@ -1478,6 +1478,40 @@ fn a_pull_request_run_is_no_orphan_whichever_field_names_it() {
     assert_eq!(forge.with(|s| s.cancelled.clone()), [4]);
 }
 
+/// What counts as the later word after a green: the newest run of a batch or of main, by its number, also of a workflow
+/// the green has no run of. A run of any other branch says nothing.
+#[test]
+fn a_later_check_which_is_not_green_is_one_of_a_batch_or_of_main() {
+    let run = |id: u64, workflow: &str, status: &str, git_ref: &str| {
+        json!({"id": id, "workflow_id": workflow, "status": status, "commit_sha": SHA,
+            "prettyref": git_ref, "event": "push", "trigger_event": "push"})
+    };
+    let forge = |runs| {
+        Scripted::new(Script {
+            runs,
+            ..Script::default()
+        })
+    };
+    let lists = ["ci.yml".to_owned(), "other.yml".to_owned()];
+    let green = forge(vec![run(5, "ci.yml", "success", "queue-batch/1-1")]);
+    let green = cidq::ci::runs_on(&*green.api(), &repo(), SHA).unwrap();
+    for (later, counts) in [
+        (run(6, "ci.yml", "failure", "queue-batch/2-1"), true),
+        (run(6, "ci.yml", "failure", "main"), true),
+        (run(6, "ci.yml", "failure", "hold/demo/x"), false),
+        (run(4, "ci.yml", "failure", "queue-batch/2-1"), false),
+        (run(4, "other.yml", "failure", "queue-batch/2-1"), true),
+        (
+            run(6, "nobody-asked.yml", "failure", "queue-batch/2-1"),
+            false,
+        ),
+    ] {
+        let api = forge(vec![later.clone()]).api();
+        let said = cidq::ci::not_green_since(&*api, &repo(), SHA, &green, &lists);
+        assert_eq!(said, Some(counts), "{later}");
+    }
+}
+
 #[test]
 fn case_11_cancel_orphans_cancels_deleted_and_moved_refs_only() {
     let mut script = Script::default();

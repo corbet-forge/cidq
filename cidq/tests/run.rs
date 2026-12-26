@@ -257,6 +257,8 @@ struct Script {
     runs_listing_calls: BTreeMap<String, u32>,
     /// The branch-wide runs listing (asked by an unfinished status) answers 500.
     branch_unreadable: bool,
+    /// When the runs of this sha are listed the file is made, see `git_goes_deaf`.
+    makes_file: Option<(String, PathBuf)>,
     /// What the queue said, for the commit of each batch.
     said: Arc<Mutex<Vec<String>>>,
 }
@@ -428,6 +430,9 @@ impl cidf::http::Http for ForgeHttp {
             }
             (false, ["runs"]) => {
                 if let Some(sha) = q.get("head_sha").cloned() {
+                    if let Some((_, file)) = state.makes_file.as_ref().filter(|m| m.0 == sha) {
+                        std::fs::write(file, "all").unwrap();
+                    }
                     let call = {
                         let c = state.runs_listing_calls.entry(sha.clone()).or_insert(0);
                         *c += 1;
@@ -5883,6 +5888,164 @@ fn a_red_counts_before_an_old_green_which_cannot_be_deleted() {
             f.origin_ref(&verdict).is_some(),
             ends_with == "a green check"
         );
+    }
+}
+
+/// The returned file says which read of the forge by git fails from then on: `all`, or the n-th alone.
+fn git_goes_deaf(f: &Fixture) -> PathBuf {
+    let (file, reader) = (f.root.join("deaf"), f.root.join("upload-pack.sh"));
+    let body = format!(
+        "#!/bin/sh\ncd '{}' || exit 1\nif [ -e deaf ]; then\n  n=$(cat deaf)\n  [ \"$n\" = all ] && exit 1\n  \
+         echo $((n - 1)) > deaf\n  [ \"$n\" = 1 ] && exit 1\nfi\nexec git-upload-pack \"$@\"\n",
+        f.root.display()
+    );
+    exec_file(&reader, &body);
+    let reader = reader.display().to_string();
+    git_in(&f.work, &["config", "remote.origin.uploadpack", &reader]);
+    file
+}
+
+/// The branch of a red batch goes only when somebody has seen that no older green is left. Neither a forge which does not
+/// list its runs for a moment nor a git which cannot read that green lets it go.
+#[test]
+fn what_cannot_be_read_keeps_the_branch_of_a_red_batch() {
+    for unread in ["the runs", "the runs, a moment later", "the green"] {
+        let f = Fixture::new();
+        let mut script = Script::default();
+        let (old, verdict) = green_before(&f, &mut script, true);
+        let hook = f.origin.join("hooks/update");
+        exec_file(
+            &hook,
+            "#!/bin/sh\ncase $1 in refs/verdicts/*) exit 1 ;; esac\n",
+        );
+        script.runs.push(main_run(&f, 8, "success"));
+        for id in [4242, 5001] {
+            let run = run_json(id, "queue.yml", "success", "main", &old);
+            script.run_by_id.insert(id, run);
+        }
+        let (clock, sink) = (FakeClock::new(), TestSink::default());
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+        answer_by_entries(&sink, &forge, |_| REAL_FAIL);
+        drain(&mut q, &f, None);
+        assert_eq!(batch_branches(&f), 1, "{}", sink.joined());
+        std::fs::remove_file(hook).unwrap();
+
+        let refs = f.origin_refs();
+        let branch = refs.iter().find(|r| r.contains("heads/queue-batch/"));
+        let red = f.origin_ref(branch.unwrap()).unwrap();
+        let deaf = git_goes_deaf(&f);
+        forge.with(|s| {
+            let calls = s.runs_listing_calls.get(&red).copied().unwrap_or_default();
+            match unread {
+                "the runs" => _ = s.runs_fail_on_call.insert(red.clone(), calls + 1),
+                "the green" => s.makes_file = Some((red.clone(), deaf.clone())),
+                _ => _ = s.runs_fail_on_call.insert(red.clone(), calls + 2),
+            }
+        });
+        cidq::lock::Run::cleanup(&mut next_run(&f, &forge, &sink, &clock, 5001, 20));
+        assert_eq!(batch_branches(&f), 1, "{unread}: {}", sink.joined());
+        assert_eq!(f.origin_ref(&verdict), Some(old), "{unread}");
+
+        // once all can be read, both go
+        let _ = std::fs::remove_file(deaf);
+        forge.with(|s| s.makes_file = None);
+        cidq::lock::Run::cleanup(&mut next_run(&f, &forge, &sink, &clock, 5002, 20));
+        assert_eq!(batch_branches(&f), 0, "{unread}: {}", sink.joined());
+        assert_eq!(f.origin_ref(&verdict), None, "{unread}");
+    }
+}
+
+/// The batch is red beside an older green which cannot be deleted. Whichever read of the forge fails once from the check
+/// on, its branch stays.
+#[test]
+fn no_single_failed_read_takes_the_branch_of_a_batch_just_red() {
+    let mut reads = 0;
+    for fails in 1.. {
+        let f = Fixture::new();
+        let mut script = Script::default();
+        let (old, verdict) = green_before(&f, &mut script, true);
+        let hook = "#!/bin/sh\ncase $1 in refs/verdicts/*) exit 1 ;; esac\n";
+        exec_file(&f.origin.join("hooks/update"), hook);
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+        let deaf = git_goes_deaf(&f);
+        let file = deaf.clone();
+        answer_by_entries(&sink, &forge, move |_| {
+            std::fs::write(&file, fails.to_string()).unwrap();
+            REAL_FAIL
+        });
+        let _ = q.round(&["a".to_owned()]);
+        assert_eq!(f.origin_ref(&verdict), Some(old), "read {fails}");
+        if forge.with(|s| s.dispatches.len()) == 1 {
+            assert_eq!(batch_branches(&f), 1, "read {fails}: {}", sink.joined());
+        }
+        let left = std::fs::read_to_string(deaf).unwrap();
+        if left.trim().parse::<i32>().unwrap() > 0 {
+            break;
+        }
+        reads = fails;
+    }
+    assert!(reads >= 3, "{reads}");
+}
+
+/// Another batch of the tree is there and says nothing against the older green. Where the runs of either of the two cannot
+/// be read, nobody knows that, and the tree is checked again.
+#[test]
+fn a_green_or_a_batch_which_cannot_be_read_costs_one_check() {
+    for (unread, checks) in [("nothing", 0), ("the batch", 1), ("the green", 1)] {
+        let f = Fixture::new();
+        let mut script = Script::default();
+        let (_, verdict) = green_before(&f, &mut script, unread == "the green");
+        let tree = verdict.trim_start_matches("refs/verdicts/");
+        let other = git_in(&f.work, &["commit-tree", tree, "-m", "by hand"]);
+        let spec = format!("{other}:refs/heads/queue-batch/hand");
+        git_in(&f.work, &["push", "-q", "origin", &spec]);
+        let run = run_json(4, "ci.yml", "failure", "queue-batch/hand", &other);
+        script.runs.push(run);
+        script.runs_unreadable_sha = (unread == "the batch").then_some(other);
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+        answer_by_entries(&sink, &forge, |_| "green");
+        let _ = q.round(&["a".to_owned()]);
+        assert!(landed(&f, "a"), "{unread}: {}", sink.joined());
+        let made = forge.with(|s| s.dispatches.len());
+        assert_eq!(made, checks, "{unread}: {}", sink.joined());
+    }
+}
+
+/// The check of main itself is red, and an older green of its tree cannot be deleted: the branch tells of it here too.
+#[test]
+fn a_red_main_beside_an_old_green_keeps_the_branch_of_its_check() {
+    for refused in [false, true] {
+        let f = Fixture::new();
+        f.add_queue("a", "a.txt", 1);
+        f.add_queue("b", "b.txt", 2);
+        let tree = git_in(&f.work, &["rev-parse", "origin/main^{tree}"]);
+        let old = git_in(&f.work, &["commit-tree", &tree, "-m", "judged before"]);
+        let verdict = format!("refs/verdicts/{tree}");
+        let spec = format!("{old}:{verdict}");
+        git_in(&f.work, &["push", "-q", "origin", &spec]);
+        if refused {
+            let hook = "#!/bin/sh\ncase $1 in refs/verdicts/*) exit 1 ;; esac\n";
+            exec_file(&f.origin.join("hooks/update"), hook);
+        }
+        let mut script = Script::default();
+        script.runs.push(main_run(&f, 8, "success"));
+        let sink = TestSink::default();
+        let clock = FakeClock::new();
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+        answer_by_entries(&sink, &forge, |_| REAL_FAIL);
+        drain(&mut q, &f, None);
+        assert_eq!(batches(&sink)[3], "main", "{}", sink.joined());
+        assert_eq!(
+            batch_branches(&f),
+            usize::from(refused),
+            "{}",
+            sink.joined()
+        );
+        assert_eq!(f.origin_ref(&verdict).is_some(), refused);
     }
 }
 
