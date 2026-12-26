@@ -481,6 +481,32 @@ fn nothing_goes_onto_a_red_main() {
 }
 
 #[test]
+fn a_link_planted_as_a_stamp_is_no_backup() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let backup = |c: &Case| c.settings.state.parent().unwrap().join("backup");
+
+    // To a file the run may not read, and to one that would pass if it were followed.
+    for mode in [0o000, 0o600] {
+        let c = case(bump("1.3.0"));
+        let stamp = backup(&c).join("verified/a");
+        let secret = backup(&c).join("secret");
+        std::fs::rename(&stamp, &secret).unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(mode)).unwrap();
+        symlink(&secret, &stamp).unwrap();
+        refused(&c, "a link as the stamp");
+    }
+
+    // An arrival that is a link to something old must not say that nothing is running, and a failure counts as
+    // whatever it is.
+    for what in ["arrived", "failed"] {
+        let c = case(bump("1.3.0"));
+        std::fs::create_dir_all(backup(&c).join(what)).unwrap();
+        symlink("/nonexistent", backup(&c).join(what).join("a")).unwrap();
+        refused(&c, what);
+    }
+}
+
+#[test]
 fn an_app_whose_backup_is_not_done_or_that_is_not_listed_stays() {
     let beside =
         |c: &Case, what: &str| c.settings.state.parent().unwrap().join("backup").join(what);

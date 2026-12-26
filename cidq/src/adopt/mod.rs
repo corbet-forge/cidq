@@ -115,6 +115,11 @@ fn last_due(job: &Job) -> Result<u64, String> {
     }
 }
 
+/// What is at `path` itself, if it is a regular file.
+fn plain(path: &Path) -> Option<std::fs::Metadata> {
+    path.symlink_metadata().ok().filter(|m| m.is_file())
+}
+
 /// Every backup job of the apps a change touches has succeeded since it was last due, none is running or has failed.
 fn backups(rules: &Rules, change: &Change) -> Result<(), String> {
     for file in &change.files {
@@ -130,8 +135,10 @@ fn backups(rules: &Rules, change: &Change) -> Result<(), String> {
                 .get(name)
                 .ok_or_else(|| format!("{app}: no backup {name}"))?;
             let path = Path::new(&job.stamp);
-            let done: u64 = std::fs::read_to_string(path)
-                .ok()
+            // A stamp is a regular file: a link is never followed, so a name that someone who may write the directory
+            // pointed elsewhere counts as no backup.
+            let done: u64 = plain(path)
+                .and_then(|_| std::fs::read_to_string(path).ok())
                 .and_then(|t| t.trim().parse().ok())
                 .ok_or_else(|| format!("{app}: no good backup ({name} has none)"))?;
             if done < last_due(job)? {
@@ -145,13 +152,16 @@ fn backups(rules: &Rules, change: &Change) -> Result<(), String> {
                     .zip(path.file_name())
                     .map(|(d, n)| d.join(what).join(n))
             };
-            if beside("failed").is_some_and(|f| f.exists()) {
+            if beside("failed").is_some_and(|f| f.symlink_metadata().is_ok()) {
                 return Err(format!("{app}: {name} has failed"));
             }
-            let changed = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-            let arrived = beside("arrived").and_then(|p| changed(&p));
-            if arrived.is_some() && arrived > changed(path) {
-                return Err(format!("{app}: {name} is running"));
+            if let Some(arrived) = beside("arrived").filter(|a| a.symlink_metadata().is_ok()) {
+                let changed = |p: &Path| plain(p).and_then(|m| m.modified().ok());
+                let arrived = changed(&arrived)
+                    .ok_or_else(|| format!("{app}: {name}: arrived is no file"))?;
+                if Some(arrived) > changed(path) {
+                    return Err(format!("{app}: {name} is running"));
+                }
             }
         }
     }

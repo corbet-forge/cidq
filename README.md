@@ -356,7 +356,8 @@ proposal_contexts = ["check / lint (pull_request)", "check / render (pull_reques
 ignored_contexts = ["check / signatures (pull_request)"]
 main_contexts = ["check / lint (push)", "check / render (push)", "check / signatures (push)"]
 
-[backup.files-nextcloud]    # a file with the epoch of the last success; failed/ and arrived/ beside its directory
+[backup.files-nextcloud]    # a regular file (a link is no stamp) with the epoch of the last success;
+                            # failed/ and arrived/ beside its directory
 stamp = "/var/lib/backups/verified/files-nextcloud"
 due = "02:00"               # the job's own schedule
 zone = "Europe/Zurich"

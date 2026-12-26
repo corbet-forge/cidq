@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 /// One backup job: where it writes the time of its last success, and when it is due each day.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
-    /// A file holding the epoch of the last success. A `failed` or `arrived` file of the same name one directory up and
+    /// A regular file (a link is no stamp) holding the epoch of the last success. A `failed` or `arrived` file of the same name one directory up and
     /// over (`<dir>/failed/<name>`, `<dir>/arrived/<name>`) is a failure and a run whose verdict is still to come.
     pub stamp: String,
     /// `HH:MM`, the job's own schedule.
