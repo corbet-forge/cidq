@@ -3,6 +3,27 @@
 use regex::Regex;
 use std::collections::BTreeMap;
 
+/// One backup job: where it writes the time of its last success, and when it is due each day.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    /// A file holding the epoch of the last success. A `failed` or `arrived` file of the same name one directory up and
+    /// over (`<dir>/failed/<name>`, `<dir>/arrived/<name>`) is a failure and a run whose verdict is still to come.
+    pub stamp: String,
+    /// `HH:MM`, the job's own schedule.
+    pub due: String,
+    /// The time zone of `due`.
+    pub zone: String,
+}
+
+/// What an app holds that wants a backup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Backup {
+    /// No backup by decision, with the reason.
+    None(String),
+    /// The names of its backup jobs.
+    Jobs(Vec<String>),
+}
+
 /// One major version the owner lets through, by the image and the exact new tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Major {
@@ -20,11 +41,10 @@ pub struct Rules {
     pub ignored_contexts: Vec<String>,
     /// Statuses the head of main must hold as `success` before anything is put on it.
     pub main_contexts: Vec<String>,
-    /// The age up to which a backup stamp counts.
-    pub max_backup_age_hours: u64,
-    /// Every directory below `root` whose images may move by themselves, with the stamp files of its backups (none: the
-    /// app holds nothing that needs one). A directory that is not listed never moves by itself.
-    pub apps: BTreeMap<String, Vec<String>>,
+    /// The backup jobs by name.
+    pub jobs: BTreeMap<String, Job>,
+    /// Every directory below `root` whose images may move by themselves. A directory that is not listed never does.
+    pub apps: BTreeMap<String, Backup>,
     pub majors: Vec<Major>,
 }
 
@@ -37,7 +57,7 @@ impl Rules {
             "proposal_contexts",
             "ignored_contexts",
             "main_contexts",
-            "max_backup_age_hours",
+            "backup",
             "apps",
             "major",
         ];
@@ -49,27 +69,60 @@ impl Rules {
                 .and_then(|a| a.iter().map(|x| x.as_str().map(str::to_owned)).collect())
                 .ok_or_else(|| format!("rules: {what} must be a list of strings"))
         };
-        let number = |key: &str| -> Result<u64, String> {
-            table
-                .get(key)
-                .and_then(toml::Value::as_integer)
-                .and_then(|n| u64::try_from(n).ok())
-                .filter(|n| *n > 0)
-                .ok_or_else(|| format!("rules: {key} must be a positive number"))
-        };
         let root = table
             .get("root")
             .and_then(toml::Value::as_str)
             .filter(|r| r.ends_with('/') && r.len() > 1)
             .ok_or("rules: root must be a directory ending in /")?
             .to_owned();
+        let mut jobs = BTreeMap::new();
+        let clock = Regex::new(r"^([01][0-9]|2[0-3]):[0-5][0-9]$").expect("a fixed expression");
+        for (name, job) in table
+            .get("backup")
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flatten()
+        {
+            let get = |k: &str| {
+                job.get(k)
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("rules: backup {name} needs {k}"))
+            };
+            let job = Job {
+                stamp: get("stamp")?,
+                due: get("due")?,
+                zone: get("zone")?,
+            };
+            if !clock.is_match(&job.due) {
+                return Err(format!("rules: backup {name}: due must be HH:MM"));
+            }
+            jobs.insert(name.clone(), job);
+        }
         let mut apps = BTreeMap::new();
         let listed = table
             .get("apps")
             .and_then(toml::Value::as_table)
             .ok_or("rules: apps must be a table")?;
-        for (name, stamps) in listed {
-            apps.insert(name.clone(), strings(Some(stamps), name)?);
+        for (name, value) in listed {
+            let backup = if let Some(reason) = value.get("none").and_then(toml::Value::as_str) {
+                if reason.trim().is_empty() {
+                    return Err(format!("rules: {name}: no backup needs its reason"));
+                }
+                Backup::None(reason.to_owned())
+            } else {
+                let names = strings(Some(value), name)?;
+                if names.is_empty() {
+                    return Err(format!(
+                        "rules: {name}: say none with a reason, or name its backups"
+                    ));
+                }
+                if let Some(unknown) = names.iter().find(|n| !jobs.contains_key(*n)) {
+                    return Err(format!("rules: {name}: no backup {unknown}"));
+                }
+                Backup::Jobs(names)
+            };
+            apps.insert(name.clone(), backup);
         }
         let mut majors = Vec::new();
         for m in table
@@ -101,7 +154,7 @@ impl Rules {
             proposal_contexts,
             ignored_contexts: strings(table.get("ignored_contexts"), "ignored_contexts")?,
             main_contexts,
-            max_backup_age_hours: number("max_backup_age_hours")?,
+            jobs,
             apps,
             majors,
         })
@@ -132,18 +185,28 @@ impl Image {
     }
 }
 
-/// A tag as its version numbers and its shape: `v1.2.3-alpine3.24` is `[1, 2, 3]` and `v-alpine#.#`.
-fn version(tag: &str) -> Option<(Vec<u64>, String)> {
+/// A tag as its version numbers, the version numbers inside its suffix and its shape: `v1.2.3-alpine3.24` is `[1, 2, 3]`,
+/// `[[3, 24]]` and `v-alpine#.#`.
+type Version = (Vec<u64>, Vec<Vec<u64>>, String);
+
+fn version(tag: &str) -> Option<Version> {
     let re = Regex::new(r"^(v?)([0-9]+(?:\.[0-9]+)*)([-_.+].*)?$").expect("a fixed expression");
     let c = re.captures(tag)?;
-    let numbers = c[2]
-        .split('.')
-        .map(|n| n.parse().ok())
-        .collect::<Option<Vec<u64>>>()?;
-    let digits = Regex::new(r"[0-9]+").expect("a fixed expression");
+    let numbers = |t: &str| {
+        t.split('.')
+            .map(|n| n.parse().ok())
+            .collect::<Option<Vec<u64>>>()
+    };
+    let dotted = Regex::new(r"[0-9]+(?:\.[0-9]+)*").expect("a fixed expression");
     let suffix = c.get(3).map_or("", |m| m.as_str());
+    let inner = dotted
+        .find_iter(suffix)
+        .map(|m| numbers(m.as_str()))
+        .collect::<Option<Vec<_>>>()?;
+    let digits = Regex::new(r"[0-9]+").expect("a fixed expression");
     Some((
-        numbers,
+        numbers(&c[2])?,
+        inner,
         format!("{}{}", &c[1], digits.replace_all(suffix, "#")),
     ))
 }
@@ -155,22 +218,30 @@ pub fn step(old: &Image, new: &Image, majors: &[Major]) -> Result<(), String> {
         return Err(format!("another image: {} to {}", old.name, new.name));
     }
     if old.tag == new.tag {
-        return at("no new tag");
+        // A rebuild under the same tag, mostly a security repair.
+        return if old.digest == new.digest {
+            at("nothing changed")
+        } else {
+            Ok(())
+        };
     }
-    let (Some((a, shape_a)), Some((b, shape_b))) = (version(&old.tag), version(&new.tag)) else {
+    let (Some((a, inner_a, shape_a)), Some((b, inner_b, shape_b))) =
+        (version(&old.tag), version(&new.tag))
+    else {
         return at("the tag is not a version");
     };
     if shape_a != shape_b {
         return at("another kind of tag");
     }
-    // A change of the suffix's numbers alone (a base image step) keeps the version.
-    if b < a {
+    if (&b, &inner_b) < (&a, &inner_a) {
         return at("a step back");
     }
+    // Every number in a suffix is a version of its own: `pg16` to `pg17` is a major.
+    let major = a[0] != b[0] || inner_a.iter().zip(&inner_b).any(|(x, y)| x[0] != y[0]);
     let let_through = majors
         .iter()
         .any(|m| m.image == new.name && m.tag == new.tag);
-    if a[0] != b[0] && !let_through {
+    if major && !let_through {
         return at("a major version waits for the owner");
     }
     Ok(())

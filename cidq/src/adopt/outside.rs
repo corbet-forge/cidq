@@ -22,6 +22,8 @@ pub struct Kustomization {
     /// The Ready condition: `None` is Unknown or not there.
     pub ready: Option<bool>,
     pub suspended: bool,
+    /// `spec.wait`: Ready means that what it applied has rolled out.
+    pub wait: bool,
     pub revision: String,
 }
 
@@ -135,7 +137,8 @@ pub fn parse_kustomizations(text: &str) -> Result<Vec<Kustomization>, String> {
                 .and_then(|c| c.iter().find(|c| c["type"] == "Ready"))
                 .and_then(|c| match c["status"].as_str() {
                     Some("True") => Some(true),
-                    Some("False") => Some(false),
+                    // waiting for another Kustomization is no answer about this one
+                    Some("False") if c["reason"] != "DependencyNotReady" => Some(false),
                     _ => None,
                 });
             Kustomization {
@@ -150,7 +153,11 @@ pub fn parse_kustomizations(text: &str) -> Result<Vec<Kustomization>, String> {
                     .to_owned(),
                 ready,
                 suspended: k["spec"]["suspend"].as_bool().unwrap_or(false),
-                revision: s(&k["status"]["lastAppliedRevision"]),
+                wait: k["spec"]["wait"].as_bool().unwrap_or(false),
+                // of an artifact cut out of a repository, the commit it was cut from
+                revision: Some(s(&k["status"]["lastAppliedOriginRevision"]))
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or_else(|| s(&k["status"]["lastAppliedRevision"])),
             }
         })
         .collect())

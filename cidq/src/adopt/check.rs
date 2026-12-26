@@ -13,6 +13,8 @@ pub struct Change {
     pub files: Vec<String>,
     /// What moved, as (app, old image, new image).
     pub moved: BTreeSet<(String, Image, Image)>,
+    /// The changed files that hold a CronJob: accepted is all that can be seen of it now.
+    pub cronjobs: Vec<String>,
 }
 
 /// The app of a path: the directory below the root.
@@ -79,6 +81,62 @@ fn image_lines(path: &str, old: &str, new: &str) -> Result<Vec<(Image, Image)>, 
     Ok(pairs)
 }
 
+/// What a cluster can be asked about once applied: Flux waits for the rollout of these.
+const KINDS: [&str; 5] = ["Deployment", "StatefulSet", "DaemonSet", "CronJob", "Job"];
+
+/// The kinds of the documents of `new` that hold a changed line.
+fn changed_kinds(path: &str, old: &str, new: &str) -> Result<BTreeSet<String>, String> {
+    let mut kinds = BTreeSet::new();
+    let (mut kind, mut changed) = (String::new(), false);
+    let mut end = |kind: &mut String, changed: &mut bool| {
+        let found = std::mem::take(kind);
+        if std::mem::take(changed) {
+            if !KINDS.contains(&found.as_str()) {
+                return Err(format!(
+                    "{path}: an image of a {}: Flux cannot tell whether it runs",
+                    if found.is_empty() {
+                        "document without a kind"
+                    } else {
+                        &found
+                    }
+                ));
+            }
+            kinds.insert(found);
+        }
+        Ok(())
+    };
+    for (a, b) in old.split('\n').zip(new.split('\n')) {
+        if b.trim_end() == "---" {
+            end(&mut kind, &mut changed)?;
+        }
+        if let Some(k) = b.strip_prefix("kind:") {
+            kind = k.trim().to_owned();
+        }
+        changed |= a != b;
+    }
+    end(&mut kind, &mut changed)?;
+    Ok(kinds)
+}
+
+/// Whether `reference` was in this file on main before and is not now: a person took it back.
+fn taken_back(
+    git: &Git,
+    main: &str,
+    path: &str,
+    now: &str,
+    reference: &str,
+) -> Result<bool, String> {
+    if now.contains(reference) {
+        return Ok(false);
+    }
+    let pick = format!("-S{reference}");
+    let (rc, found) = git.capture(&["log", "--format=%H", &pick, main, "--", path]);
+    if rc != 0 {
+        return Err(format!("{path}: cannot read the history"));
+    }
+    Ok(!found.trim().is_empty())
+}
+
 /// Merge `head` into `main` without a working tree and judge the result against `main`.
 pub fn check(git: &Git, rules: &Rules, main: &str, head: &str) -> Result<Change, String> {
     let (rc, merged) = git.capture(&["merge-tree", "--write-tree", "--no-messages", main, head]);
@@ -102,6 +160,7 @@ pub fn check(git: &Git, rules: &Rules, main: &str, head: &str) -> Result<Change,
     let mut files = Vec::new();
     // Every step is kept: two files may arrive at one image from different ones.
     let mut moved = BTreeSet::new();
+    let mut cronjobs = Vec::new();
     while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
         let m: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
         let plain = m.len() == 5 && m[0] == "100644" && m[1] == "100644" && m[4] == "M";
@@ -126,7 +185,23 @@ pub fn check(git: &Git, rules: &Rules, main: &str, head: &str) -> Result<Change,
         }
         let app = app_of(&rules.root, path).unwrap_or_default().to_owned();
         for (a, b) in image_lines(path, &old, &new)? {
+            let reference = format!("{}:{}@{}", b.name, b.tag, b.digest);
+            if taken_back(git, main, path, &old, &reference)? {
+                return Err(format!(
+                    "{path}: {reference} was on main before and was taken back; it waits for a newer one"
+                ));
+            }
             moved.insert((app.clone(), a, b));
+        }
+        let kinds = changed_kinds(path, &old, &new)?;
+        let by_hand = new.lines().any(|l| l.trim() == "type: OnDelete");
+        if by_hand && (kinds.contains("StatefulSet") || kinds.contains("DaemonSet")) {
+            return Err(format!(
+                "{path}: it rolls out only when a person deletes its pods"
+            ));
+        }
+        if kinds.contains("CronJob") {
+            cronjobs.push(path.to_owned());
         }
         files.push(path.to_owned());
     }
@@ -136,5 +211,10 @@ pub fn check(git: &Git, rules: &Rules, main: &str, head: &str) -> Result<Change,
     for (_, old, new) in &moved {
         step(old, new, &rules.majors)?;
     }
-    Ok(Change { tree, files, moved })
+    Ok(Change {
+        tree,
+        files,
+        moved,
+        cronjobs,
+    })
 }

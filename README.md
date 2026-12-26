@@ -321,15 +321,21 @@ proposal's changes. It does so only when
 - every changed file is an existing `.yaml`/`.yml` below `root`, no key, secret or generated file, and every changed line
   is an `image:` line that differs only in the reference, in any number of files; the commit message lists what moved,
   app by app;
-- each step is the same image with a new tag, the same kind of tag, not older, not a new major (unless a `[[major]]` names image and
-  tag), and the registry names exactly the proposal's digest for it;
-- each app touched is listed under `[apps]`, and each of its backup stamps is younger than `max_backup_age_hours` with no
-  `failed/` stamp beside it;
-- the Flux Kustomizations of the changed files are ready.
+- each step is the same image with a newer tag, or the same tag rebuilt (another digest); the same kind of tag; no new
+  major, where every number in a suffix is a version of its own (`pg16` to `pg17` is one), unless a `[[major]]` names
+  image and tag. A `renovate/data-hold-**` proposal goes only when every step in it is named so;
+- the registry names exactly the proposal's digest for the tag;
+- the reference was not in that file on main before and taken back: that is a person's no, until a newer one comes;
+- each image sits in a Deployment, StatefulSet, DaemonSet, CronJob or Job;
+- each app touched is listed under `[apps]`, and each backup job it names has succeeded since it was last due, none is
+  running or has failed;
+- the Flux Kustomizations of the changed files are ready, have `spec.wait` and say which commit they applied.
 
-After the push it watches until those Kustomizations have applied a new revision and are ready. A red answer of them, or
-of main's checks, writes the `stopped` file and the metric `cidq_adopt_stopped 1`, and nothing further is adopted until a
-person removes the file. Nothing is ever taken back. There is no time limit on the wait.
+After the push it watches until those Kustomizations have applied a commit that holds the new one and are ready, which
+with `spec.wait` means the Deployments, StatefulSets and DaemonSets have rolled out. A CronJob counts when it is accepted;
+the log says its first run is still to come. A red answer of Flux, or of main's checks, writes the `stopped` file and the
+metric `cidq_adopt_stopped 1`, and nothing further is adopted until a person removes the file. Nothing is ever taken back.
+The program sets no time limit on the wait.
 
 Switched off by the file `off` in the state directory, or by `ci/adopt-off` on the repository's main.
 
@@ -339,7 +345,7 @@ signs and pushes nothing.
 The environment: `ADOPT_RULES` (the rules file, never one of the repository it changes), `ADOPT_STATE`, `ADOPT_FORGE`,
 `ADOPT_REPO`, `ADOPT_TOKEN` (reads), `ADOPT_URL` (fetch and push), `ADOPT_DEPLOY_KEY_FILE` and `ADOPT_KNOWN_HOSTS` (ssh),
 `ADOPT_SIGNING_KEY_FILE`, `ADOPT_TRUSTED_KEYS` (public keys), `ADOPT_KUBECONFIG` (reads Kustomizations),
-`ADOPT_METRICS` (optional), and `GIT_AUTHOR_*`/`GIT_COMMITTER_*`. It runs `git`, `gpg`, `ssh`, `skopeo` and `kubectl`
+`ADOPT_METRICS` (optional), and `GIT_AUTHOR_*`/`GIT_COMMITTER_*`. It runs `git`, `gpg`, `gpgconf`, `ssh`, `date`, `skopeo` and `kubectl`
 from `PATH`.
 
 ```toml
@@ -347,11 +353,15 @@ root = "apps/"
 proposal_contexts = ["check / lint (pull_request)", "check / render (pull_request)"]
 ignored_contexts = ["check / signatures (pull_request)"]
 main_contexts = ["check / lint (push)", "check / render (push)", "check / signatures (push)"]
-max_backup_age_hours = 26
+
+[backup.files-nextcloud]    # a file with the epoch of the last success; failed/ and arrived/ beside its directory
+stamp = "/var/lib/backups/verified/files-nextcloud"
+due = "02:00"               # the job's own schedule
+zone = "Europe/Zurich"
 
 [apps]                      # an app that is not listed never moves by itself
-cyberchef = []              # holds nothing that needs a backup
-nextcloud = ["/var/lib/backups/verified/files-nextcloud"]
+cyberchef = { none = "stateless" }
+nextcloud = ["files-nextcloud"]
 
 [[major]]                   # one major the owner lets through
 image = "ghcr.io/owner/app"

@@ -15,7 +15,7 @@ pub mod rules;
 use crate::gitproc::Git;
 use check::{app_of, Change};
 use outside::{Forge, Kustomization, Proposal, World};
-use rules::Rules;
+use rules::{Backup, Job, Rules};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -94,34 +94,76 @@ fn green(
     }
 }
 
-/// The backup stamps of the apps a change touches: each exists, holds a time within the allowed age, and no failure stamp
-/// of the same name stands beside it (`<dir>/failed/<id>` for `<dir>/verified/<id>`).
+/// The last time `job` was due: today's time, or yesterday's if that is still to come.
+fn last_due(job: &Job) -> Result<u64, String> {
+    let at = |day: &str| {
+        let out = std::process::Command::new("date")
+            .env("TZ", &job.zone)
+            .args(["-d", &format!("{day} {}", job.due), "+%s"])
+            .output()
+            .map_err(|e| format!("date: {e}"))?;
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("date cannot tell when {day} {} {} was", job.due, job.zone))
+    };
+    let today = at("today")?;
+    if today <= now() {
+        Ok(today)
+    } else {
+        at("yesterday")
+    }
+}
+
+/// Every backup job of the apps a change touches has succeeded since it was last due, none is running or has failed.
 fn backups(rules: &Rules, change: &Change) -> Result<(), String> {
     for file in &change.files {
         let app = app_of(&rules.root, file).ok_or_else(|| format!("{file}: in no app"))?;
-        let Some(stamps) = rules.apps.get(app) else {
-            return Err(format!("{app} is not listed: it never moves by itself"));
+        let jobs = match rules.apps.get(app) {
+            None => return Err(format!("{app} is not listed: it never moves by itself")),
+            Some(Backup::None(_)) => continue,
+            Some(Backup::Jobs(jobs)) => jobs,
         };
-        for stamp in stamps {
-            let path = Path::new(stamp);
-            let at: u64 = std::fs::read_to_string(path)
+        for name in jobs {
+            let job = rules
+                .jobs
+                .get(name)
+                .ok_or_else(|| format!("{app}: no backup {name}"))?;
+            let path = Path::new(&job.stamp);
+            let done: u64 = std::fs::read_to_string(path)
                 .ok()
                 .and_then(|t| t.trim().parse().ok())
-                .ok_or_else(|| format!("{app}: no good backup ({stamp} is missing)"))?;
-            if now().saturating_sub(at) > rules.max_backup_age_hours * 3600 {
-                return Err(format!("{app}: the last good backup is too old ({stamp})"));
+                .ok_or_else(|| format!("{app}: no good backup ({name} has none)"))?;
+            if done < last_due(job)? {
+                return Err(format!(
+                    "{app}: {name} has not succeeded since it was last due"
+                ));
             }
-            let failed = path
-                .parent()
-                .and_then(Path::parent)
-                .zip(path.file_name())
-                .map(|(d, n)| d.join("failed").join(n));
-            if failed.is_some_and(|f| f.exists()) {
-                return Err(format!("{app}: the last backup check failed ({stamp})"));
+            let beside = |what: &str| {
+                path.parent()
+                    .and_then(Path::parent)
+                    .zip(path.file_name())
+                    .map(|(d, n)| d.join(what).join(n))
+            };
+            if beside("failed").is_some_and(|f| f.exists()) {
+                return Err(format!("{app}: {name} has failed"));
+            }
+            let changed = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            let arrived = beside("arrived").and_then(|p| changed(&p));
+            if arrived.is_some() && arrived > changed(path) {
+                return Err(format!("{app}: {name} is running"));
             }
         }
     }
     Ok(())
+}
+
+/// The commit a revision of Flux names (`green@sha1:<40 hex>`).
+fn commit_of(revision: &str) -> Option<&str> {
+    revision
+        .rsplit_once("sha1:")
+        .map(|(_, sha)| sha)
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// The Kustomization that applies `file`: the one with the longest path holding it.
@@ -144,6 +186,12 @@ fn ready_owners(all: &[Kustomization], files: &[String]) -> Result<Vec<Kustomiza
         }
         if k.ready != Some(true) {
             return Err(format!("{} is not ready", k.id));
+        }
+        if !k.wait {
+            return Err(format!("{} does not wait for what it applies", k.id));
+        }
+        if commit_of(&k.revision).is_none() {
+            return Err(format!("{} does not say which commit it has applied", k.id));
         }
         if !owners.iter().any(|o| o.id == k.id) {
             owners.push(k.clone());
@@ -229,37 +277,44 @@ impl Run<'_> {
         Ok(sha.trim().to_owned())
     }
 
-    /// Watch Flux until every Kustomization of the pending adoption has applied a new revision and is ready. No time limit:
-    /// a red answer, of Flux or of main's checks, is what ends the wait early.
-    fn watch(&self, sha: &str, before: &[(String, String)]) -> Result<(), Outcome> {
+    /// Watch Flux until every Kustomization of the pending adoption has applied a commit that holds ours and is ready,
+    /// which with `spec.wait` means rolled out. No time limit of this program: a red answer, of Flux or of main's checks, is
+    /// what ends the wait early.
+    fn watch(&self, sha: &str, owners: &[String]) -> Result<(), Outcome> {
         loop {
             let all = self.world.kustomizations().map_err(|e| {
                 eprintln!("adopt: cannot ask Flux: {e}");
                 Outcome::Fault
             })?;
+            let main = self.main().map_err(|e| {
+                eprintln!("adopt: {e}");
+                Outcome::Fault
+            })?;
             let mut waiting = Vec::new();
-            for (id, revision) in before {
+            for id in owners {
                 let Some(k) = all.iter().find(|k| &k.id == id) else {
                     return Err(self.stop(&format!("{sha}: {id} is gone")));
                 };
+                // a red answer about an older commit is none about ours: it was ready before the push
                 if k.ready == Some(false) {
                     return Err(self.stop(&format!("{sha}: {id} is not ready after it")));
                 }
-                if k.ready != Some(true) || &k.revision == revision {
+                let holds_ours = commit_of(&k.revision).is_some_and(|applied| {
+                    self.git
+                        .run_silent(&["merge-base", "--is-ancestor", sha, applied])
+                        == 0
+                });
+                if k.ready != Some(true) || !holds_ours {
                     waiting.push(id.as_str());
                 }
             }
             if waiting.is_empty() {
-                say(&format!("{sha} is applied"));
+                say(&format!("{sha} is applied and rolled out"));
                 return std::fs::remove_file(self.file("applying")).map_err(|e| {
                     eprintln!("adopt: cannot remove the applying file: {e}");
                     Outcome::Fault
                 });
             }
-            let main = self.main().map_err(|e| {
-                eprintln!("adopt: {e}");
-                Outcome::Fault
-            })?;
             for commit in [sha, main.as_str()] {
                 let statuses = self.forge.statuses(commit).map_err(|e| {
                     eprintln!("adopt: {e}");
@@ -286,10 +341,7 @@ impl Run<'_> {
         };
         let mut lines = text.lines();
         let sha = lines.next().unwrap_or_default().to_owned();
-        let before: Vec<(String, String)> = lines
-            .filter_map(|l| l.split_once(' '))
-            .map(|(a, b)| (a.to_owned(), b.to_owned()))
-            .collect();
+        let owners: Vec<String> = lines.map(str::to_owned).collect();
         self.main().map_err(|e| {
             eprintln!("adopt: {e}");
             Outcome::Fault
@@ -304,7 +356,7 @@ impl Run<'_> {
             let _ = std::fs::remove_file(self.file("applying"));
             return Ok(());
         }
-        self.watch(&sha, &before)
+        self.watch(&sha, &owners)
     }
 
     /// Every check of one proposal; `Err` is why it stays a proposal.
@@ -372,7 +424,7 @@ impl Run<'_> {
         }
         let mut applying = format!("{sha}\n");
         for k in owners {
-            applying.push_str(&format!("{} {}\n", k.id, k.revision));
+            applying.push_str(&format!("{}\n", k.id));
         }
         std::fs::write(self.file("applying"), applying).map_err(|e| e.to_string())?;
         let lease = format!("--force-with-lease=refs/heads/main:{main}");
@@ -461,7 +513,8 @@ impl Run<'_> {
                 if !p.branch.starts_with("renovate/") {
                     continue;
                 }
-                if p.branch.starts_with("renovate/data-hold-") {
+                let held = p.branch.starts_with("renovate/data-hold-");
+                if held && self.settings.rules.majors.is_empty() {
                     say(&format!("#{}: a data hold, the owner's", p.number));
                     continue;
                 }
@@ -472,6 +525,14 @@ impl Run<'_> {
                         continue;
                     }
                 };
+                let listed = |i: &rules::Image| {
+                    let majors = &self.settings.rules.majors;
+                    majors.iter().any(|m| m.image == i.name && m.tag == i.tag)
+                };
+                if held && !change.moved.iter().all(|(_, _, new)| listed(new)) {
+                    say(&format!("#{}: a data hold, the owner's", p.number));
+                    continue;
+                }
                 if self.settings.dry_run {
                     say(&format!(
                         "#{} would be adopted: {}",
@@ -480,15 +541,17 @@ impl Run<'_> {
                     ));
                     continue;
                 }
-                let before: Vec<(String, String)> = owners
-                    .iter()
-                    .map(|k| (k.id.clone(), k.revision.clone()))
-                    .collect();
+                let ids: Vec<String> = owners.iter().map(|k| k.id.clone()).collect();
                 match self.land(p, &main, &change, &owners) {
                     Ok(Some(sha)) => {
+                        for file in &change.cronjobs {
+                            say(&format!(
+                                "{file}: a CronJob; its first run is still to come"
+                            ));
+                        }
                         done.push(p.number);
                         landed = true;
-                        if let Err(outcome) = self.watch(&sha, &before) {
+                        if let Err(outcome) = self.watch(&sha, &ids) {
                             return outcome;
                         }
                     }
@@ -534,11 +597,31 @@ pub fn adopt(settings: &Settings, forge: &dyn Forge, world: &dyn World) -> Outco
 
 /// The environment of `cidq adopt`.
 pub fn run(get: &dyn Fn(&str) -> Option<String>, dry_run: bool) -> i32 {
+    // removed however the run ends, a half-made keyring included
+    let _keyring = get("ADOPT_STATE")
+        .filter(|v| !v.is_empty())
+        .map(|state| Keyring(Path::new(&state).join("gnupg")));
     match from_environment(get, dry_run) {
         Ok((settings, forge, world)) => adopt(&settings, &forge, &world).code(),
         Err(e) => {
             eprintln!("adopt: {e}");
             1
+        }
+    }
+}
+
+/// The keyring of a run: the secret key in it does not outlive the run, and neither does its agent.
+pub struct Keyring(pub PathBuf);
+
+impl Drop for Keyring {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("gpgconf")
+            .arg("--homedir")
+            .arg(&self.0)
+            .args(["--kill", "all"])
+            .status();
+        if self.0.exists() && std::fs::remove_dir_all(&self.0).is_err() {
+            eprintln!("adopt: cannot remove the keyring {}", self.0.display());
         }
     }
 }

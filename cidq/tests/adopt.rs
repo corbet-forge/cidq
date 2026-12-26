@@ -3,7 +3,7 @@
 mod common;
 
 use cidq::adopt::outside::{Forge, Kustomization, Proposal, World};
-use cidq::adopt::rules::{Image, Major, Rules};
+use cidq::adopt::rules::{Backup, Image, Major, Rules};
 use cidq::adopt::{adopt, Outcome, Settings};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -43,6 +43,9 @@ struct Fake {
     after: Cell<Option<bool>>,
     first_main: String,
     apps: Vec<&'static str>,
+    /// Looks at which Flux still has an older main applied.
+    stale: Cell<u32>,
+    waited: Cell<u32>,
 }
 
 impl Forge for Fake {
@@ -74,6 +77,11 @@ impl World for Fake {
     fn kustomizations(&self) -> Result<Vec<Kustomization>, String> {
         let main = git(&self.origin, &["rev-parse", "main"]);
         let applied = main != self.first_main;
+        let applied_sha = if applied && self.after.get() == Some(true) && self.stale.get() == 0 {
+            main
+        } else {
+            self.first_main.clone()
+        };
         Ok(self
             .apps
             .iter()
@@ -86,16 +94,16 @@ impl World for Fake {
                     self.ready.get()
                 },
                 suspended: false,
-                revision: if applied && self.after.get() == Some(true) {
-                    "two".into()
-                } else {
-                    "one".into()
-                },
+                wait: true,
+                revision: format!("green@sha1:{applied_sha}"),
             })
             .collect())
     }
     fn pause(&self) {
-        panic!("the run waits: {:?}", self.after.get());
+        let left = self.stale.get();
+        assert!(left > 0, "the run waits: {:?}", self.after.get());
+        self.stale.set(left - 1);
+        self.waited.set(self.waited.get() + 1);
     }
 }
 
@@ -173,7 +181,7 @@ fn case_with(extra: &str, change: impl Fn(&Path)) -> Case {
         .as_secs();
     std::fs::write(&stamp, format!("{at}\n")).unwrap();
     let rules = Rules::parse(&format!(
-        "root = \"apps/\"\nproposal_contexts = [\"check / lint (pull_request)\", \"check / render (pull_request)\"]\nignored_contexts = [\"check / signatures (pull_request)\"]\nmain_contexts = [\"check / lint (push)\", \"check / render (push)\"]\nmax_backup_age_hours = 26\n[apps]\na = [\"{}\"]\n",
+        "root = \"apps/\"\nproposal_contexts = [\"check / lint (pull_request)\", \"check / render (pull_request)\"]\nignored_contexts = [\"check / signatures (pull_request)\"]\nmain_contexts = [\"check / lint (push)\", \"check / render (push)\"]\n[backup.a-files]\nstamp = \"{}\"\ndue = \"00:00\"\nzone = \"UTC\"\n[apps]\na = [\"a-files\"]\n",
         stamp.display()
     ))
     .unwrap();
@@ -213,6 +221,8 @@ fn case_with(extra: &str, change: impl Fn(&Path)) -> Case {
         after: Cell::new(Some(true)),
         first_main,
         apps: vec!["a"],
+        stale: Cell::new(0),
+        waited: Cell::new(0),
     };
     let settings = Settings {
         rules,
@@ -408,6 +418,8 @@ fn versions() {
         ("v0.16.84", "v0.16.87"),
         ("3.22", "3.25"),
         ("9.2.1-alpine3.24", "9.2.1-alpine3.25"),
+        ("latest", "latest"),
+        ("0.8.0-pg16", "0.8.1-pg16"),
     ];
     for (a, b) in ok {
         cidq::adopt::rules::step(&image(a, OLD), &image(b, NEW), &[])
@@ -419,8 +431,10 @@ fn versions() {
         ("v5.12.0", "v6.0.1"),
         ("1.2.0", "1.3.0-rc1"),
         ("latest", "stable"),
-        ("latest", "latest"),
-        ("1.2.0", "1.2.0"),
+        ("0.8.0-pg16", "0.8.0-pg17"),
+        ("0.8.0-pg16", "0.9.0-pg15"),
+        ("9.2.1-alpine3.24", "9.2.1-alpine4.0"),
+        ("9.2.1-alpine3.25", "9.2.1-alpine3.24"),
         ("1.2.0-alpine", "1.3.0"),
     ];
     for (a, b) in not {
@@ -467,21 +481,44 @@ fn nothing_goes_onto_a_red_main() {
 }
 
 #[test]
-fn an_app_without_a_good_backup_or_not_listed_stays() {
-    let c = case(bump("1.3.0"));
-    let stamp = PathBuf::from(&c.settings.rules.apps["a"][0]);
-    std::fs::write(&stamp, "1000\n").unwrap();
-    refused(&c, "an old stamp");
-    std::fs::remove_file(&stamp).unwrap();
-    refused(&c, "no stamp");
-    let c = case(bump("1.3.0"));
-    let failed = c.settings.state.parent().unwrap().join("backup/failed");
-    std::fs::create_dir_all(&failed).unwrap();
-    std::fs::write(failed.join("a"), "1\n").unwrap();
-    refused(&c, "a failed check");
+fn an_app_whose_backup_is_not_done_or_that_is_not_listed_stays() {
+    let beside =
+        |c: &Case, what: &str| c.settings.state.parent().unwrap().join("backup").join(what);
+    let mut kept: Vec<(&str, Case)> = Vec::new();
+    for what in ["old", "none", "failed", "running"] {
+        kept.push((what, case(bump("1.3.0"))));
+    }
+    for (what, c) in kept {
+        let stamp = beside(&c, "verified").join("a");
+        match what {
+            "old" => std::fs::write(&stamp, "1000\n").unwrap(),
+            "none" => std::fs::remove_file(&stamp).unwrap(),
+            _ => {
+                let dir = beside(
+                    &c,
+                    if what == "failed" {
+                        "failed"
+                    } else {
+                        "arrived"
+                    },
+                );
+                std::fs::create_dir_all(&dir).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                std::fs::write(dir.join("a"), "1\n").unwrap();
+            }
+        }
+        refused(&c, what);
+    }
     let mut c = case(bump("1.3.0"));
     c.settings.rules.apps.clear();
     refused(&c, "an app that is not listed");
+    // no backup by decision
+    c.settings
+        .rules
+        .apps
+        .insert("a".into(), Backup::None("stateless".into()));
+    assert_eq!(run(&c), Outcome::Done);
+    assert_ne!(main_of(&c), c.fake.first_main);
 }
 
 #[test]
@@ -579,14 +616,21 @@ fn flux_answers_are_read() {
 
 #[test]
 fn the_rules_refuse_what_they_do_not_know() {
-    let base = "root = \"m/\"\nproposal_contexts = [\"l\"]\nignored_contexts = []\nmain_contexts = [\"l\"]\nmax_backup_age_hours = 1\n[apps]\n";
+    let base = "root = \"m/\"\nproposal_contexts = [\"l\"]\nignored_contexts = []\nmain_contexts = [\"l\"]\n[backup.j]\nstamp = \"s\"\ndue = \"02:00\"\nzone = \"UTC\"\n[apps]\na = [\"j\"]\nb = { none = \"stateless\" }\n";
     assert!(Rules::parse(base).is_ok());
-    assert!(Rules::parse(&base.replace("max_backup_age_hours = 1\n", "")).is_err());
-    assert!(Rules::parse(&format!("surprise = 1\n{base}")).is_err());
-    assert!(
-        Rules::parse(&base.replace("proposal_contexts = [\"l\"]", "proposal_contexts = []"))
-            .is_err()
-    );
+    for (from, to) in [
+        ("due = \"02:00\"", "due = \"2 o'clock\""),
+        ("zone = \"UTC\"\n", ""),
+        ("a = [\"j\"]", "a = [\"other\"]"),
+        ("a = [\"j\"]", "a = []"),
+        ("none = \"stateless\"", "none = \"\""),
+        ("proposal_contexts = [\"l\"]", "proposal_contexts = []"),
+        ("root = \"m/\"", "root = \"m/\"\nsurprise = 1"),
+    ] {
+        let text = base.replace(from, to);
+        assert_ne!(text, base);
+        assert!(Rules::parse(&text).is_err(), "{to}");
+    }
 }
 
 #[test]
@@ -654,7 +698,10 @@ fn several_files_of_several_apps_land_as_one_commit_that_lists_them_app_by_app()
         write(w, "apps/a/deployment.yaml", &manifest("1.3.0", NEW));
         write(w, "apps/b/deployment.yaml", &manifest("1.3.0", NEW));
     });
-    c.settings.rules.apps.insert("b".into(), Vec::new());
+    c.settings
+        .rules
+        .apps
+        .insert("b".into(), Backup::None("stateless".into()));
     // both apps are applied by the one Kustomization of the fake, b needs its own
     c.fake.apps = vec!["a", "b"];
     assert_eq!(run(&c), Outcome::Done);
@@ -684,4 +731,137 @@ fn a_secrets_path_is_refused_and_a_name_that_only_mentions_secrets_is_not() {
             why(&c)
         );
     }
+}
+
+#[test]
+fn a_rebuild_under_the_same_tag_goes_through() {
+    let c = case(|w| write(w, "apps/a/deployment.yaml", &manifest("1.2.0", NEW)));
+    c.fake
+        .digests
+        .borrow_mut()
+        .insert("docker.io/o/a:1.2.0".into(), NEW.into());
+    assert_eq!(run(&c), Outcome::Done);
+    assert_ne!(main_of(&c), c.fake.first_main);
+}
+
+#[test]
+fn what_a_person_took_back_is_not_signed_again() {
+    let c = case(bump("1.3.0"));
+    assert_eq!(run(&c), Outcome::Done);
+    // the person's revert; the proposal is still open
+    git(&c.work, &["checkout", "-q", "main"]);
+    git(&c.work, &["pull", "-q", c.origin.to_str().unwrap(), "main"]);
+    git(&c.work, &["config", "commit.gpgsign", "true"]);
+    write(&c.work, "apps/a/deployment.yaml", &manifest("1.2.0", OLD));
+    git(&c.work, &["commit", "-qam", "take it back"]);
+    git(&c.work, &["push", "-q", c.origin.to_str().unwrap(), "main"]);
+    let reverted = main_of(&c);
+    let again = Fake {
+        first_main: reverted.clone(),
+        ..c.fake.clone()
+    };
+    assert!(why(&c).contains("was taken back"), "{}", why(&c));
+    assert_eq!(adopt(&c.settings, &again, &again), Outcome::Done);
+    assert_eq!(main_of(&c), reverted);
+}
+
+#[test]
+fn an_older_main_that_flux_applies_is_not_ours() {
+    let c = case(bump("1.3.0"));
+    c.fake.stale.set(2);
+    assert_eq!(run(&c), Outcome::Done);
+    assert_eq!(c.fake.waited.get(), 2);
+    assert!(!c.settings.state.join("applying").exists());
+}
+
+#[test]
+fn a_data_hold_goes_only_for_the_image_and_tag_the_rules_name() {
+    let mut c = case(bump("2.0.0"));
+    c.fake.proposals.borrow_mut()[0].branch = "renovate/data-hold-x".into();
+    git(
+        &c.work,
+        &[
+            "push",
+            "-q",
+            c.origin.to_str().unwrap(),
+            "renovate/x:renovate/data-hold-x",
+        ],
+    );
+    refused(&c, "no major named");
+    c.settings.rules.majors.push(Major {
+        image: "docker.io/o/a".into(),
+        tag: "3.0.0".into(),
+    });
+    refused(&c, "another major named");
+    c.settings.rules.majors.push(Major {
+        image: "docker.io/o/a".into(),
+        tag: "2.0.0".into(),
+    });
+    assert_eq!(run(&c), Outcome::Done);
+    assert_ne!(main_of(&c), c.fake.first_main);
+}
+
+#[test]
+fn only_what_flux_can_watch_and_a_cronjob_is_named() {
+    let of = |kind: &str| {
+        let c = case(|w| write(w, "apps/a/spare.yaml", &manifest("1.3.0", NEW)));
+        git(&c.work, &["checkout", "-q", "main"]);
+        git(&c.work, &["config", "commit.gpgsign", "true"]);
+        write(
+            &c.work,
+            "apps/a/spare.yaml",
+            &manifest("1.2.0", OLD).replace("kind: Deployment", kind),
+        );
+        git(&c.work, &["commit", "-qam", "kind"]);
+        git(&c.work, &["push", "-q", c.origin.to_str().unwrap(), "main"]);
+        git(&c.work, &["checkout", "-qB", "renovate/x"]);
+        git(&c.work, &["config", "commit.gpgsign", "false"]);
+        write(
+            &c.work,
+            "apps/a/spare.yaml",
+            &manifest("1.3.0", NEW).replace("kind: Deployment", kind),
+        );
+        git(&c.work, &["commit", "-qam", "deps"]);
+        git(
+            &c.work,
+            &["push", "-qf", c.origin.to_str().unwrap(), "renovate/x"],
+        );
+        let head = git(&c.work, &["rev-parse", "HEAD"]);
+        let git = cidq::gitproc::Git::in_dir(&c.origin);
+        cidq::adopt::check::check(&git, &c.settings.rules, "refs/heads/main", &head)
+    };
+    assert_eq!(of("kind: CronJob").unwrap().cronjobs, ["apps/a/spare.yaml"]);
+    assert!(of("kind: Cluster")
+        .unwrap_err()
+        .contains("cannot tell whether it runs"));
+    assert!(of("metadata: {}").unwrap_err().contains("without a kind"));
+}
+
+#[test]
+fn the_keyring_does_not_outlive_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("gnupg");
+    std::fs::create_dir_all(home.join("private-keys-v1.d")).unwrap();
+    std::fs::write(home.join("private-keys-v1.d/k"), "secret").unwrap();
+    // a run that fails before it does anything: the environment names no rules
+    let state = dir.path().to_string_lossy().into_owned();
+    let get = move |name: &str| (name == "ADOPT_STATE").then(|| state.clone());
+    assert_eq!(cidq::adopt::run(&get, false), 1);
+    assert!(!home.exists());
+}
+
+#[test]
+fn flux_waiting_for_another_is_no_red_and_the_origin_commit_counts() {
+    let k = cidq::adopt::outside::parse_kustomizations(
+        r#"{"items":[{"metadata":{"namespace":"ns","name":"a.after"},"spec":{"path":"apps/a/after","wait":true},"status":{"lastAppliedRevision":"latest@sha256:aa","lastAppliedOriginRevision":"green@sha1:bb","conditions":[{"type":"Ready","status":"False","reason":"DependencyNotReady"}]}},{"metadata":{"namespace":"ns","name":"b"},"spec":{"path":"apps/b"},"status":{"lastAppliedRevision":"green@sha1:cc","conditions":[{"type":"Ready","status":"False","reason":"HealthCheckFailed"}]}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        (k[0].ready, k[0].wait, k[0].revision.as_str()),
+        (None, true, "green@sha1:bb")
+    );
+    assert_eq!(
+        (k[1].ready, k[1].wait, k[1].revision.as_str()),
+        (Some(false), false, "green@sha1:cc")
+    );
 }
