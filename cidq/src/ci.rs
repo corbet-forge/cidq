@@ -822,9 +822,21 @@ pub fn own_red(runs: &[Run], workflows: &[String]) -> bool {
 }
 
 /// [`own_red`] for the runs of the queue's batches and of main: whether the last one of a gating workflow on that commit
-/// failed. A later green one on main, also one somebody started by hand, takes back what a batch found.
+/// failed. A later green one on main, also one somebody started by hand, takes back what a batch found. One which was
+/// cancelled, or of a batch and never ended, gave no answer: the queue stops what still goes, its clean-up too, and the
+/// forge then calls also a run `cancelled` which had a failed job. That is never taken for a green.
 pub fn batch_red(runs: &[Run], workflows: &[String]) -> bool {
-    newest_red(runs, workflows, of_a_batch_or_main)
+    let unanswered = |r: &Run| of_a_batch(r) && !is_finished(&r.status);
+    newest(runs, workflows, of_a_batch_or_main)
+        .values()
+        .any(|r| is_red_status(&r.status) || unanswered(r))
+}
+
+/// Whether a run of a gating workflow on main itself failed. A cancelled one says nothing.
+pub fn main_failed(runs: &[Run], workflows: &[String]) -> bool {
+    runs_of(runs, "main", workflows)
+        .iter()
+        .any(|r| matches!(r.status.as_str(), "failure" | "error"))
 }
 
 /// Whether the queue's checks of `sha` say something else than a green, later than those of a commit with the runs

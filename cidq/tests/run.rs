@@ -266,6 +266,10 @@ struct Script {
 impl Script {
     /// Whether a run whose commit the script left open is one of `sha`: the queue says which commit a batch is.
     fn may_be_on(&self, run: &Value, sha: &str) -> bool {
+        self.said_on(run).is_none_or(|commit| commit == sha)
+    }
+
+    fn said_on(&self, run: &Value) -> Option<String> {
         let batch = format!("queue: batch {}: ", run["prettyref"].as_str().unwrap_or(""));
         self.said
             .lock()
@@ -273,7 +277,7 @@ impl Script {
             .iter()
             .rev()
             .find_map(|l| l.strip_prefix(&batch)?.rsplit_once(" -> "))
-            .is_none_or(|(_, commit)| commit == sha)
+            .map(|(_, commit)| commit.to_owned())
     }
 }
 
@@ -472,6 +476,19 @@ impl cidf::http::Http for ForgeHttp {
                 let status_q = q.get("status").cloned();
                 let all: Vec<Value> = if let Some(sha) = q.get("head_sha") {
                     let key = sha.clone();
+                    // Once a run was started and the queue said which commit its batch is, it is on that one alone.
+                    let mut runs = std::mem::take(&mut state.runs);
+                    for run in runs.iter_mut().filter(|r| r["commit_sha"] == "") {
+                        let started = state
+                            .dispatched_refs
+                            .iter()
+                            .any(|d| run["prettyref"] == **d);
+                        if started && state.said_on(run).is_some_and(|commit| commit == *sha) {
+                            run["commit_sha"] = json!(sha);
+                            run["known"] = json!(true);
+                        }
+                    }
+                    state.runs = runs;
                     if let Some(seq) = state.run_seq.get(&key).cloned() {
                         let at = state.run_seq_at.entry(key.clone()).or_insert(0);
                         let idx = (*at).min(seq.len().saturating_sub(1));
@@ -483,10 +500,11 @@ impl cidf::http::Http for ForgeHttp {
                             .iter()
                             .filter(|r| {
                                 r["commit_sha"].as_str() == Some(sha.as_str())
-                                    || (state
-                                        .dispatched_refs
-                                        .iter()
-                                        .any(|d| r["prettyref"].as_str() == Some(d.as_str()))
+                                    || (r["known"] != true
+                                        && state
+                                            .dispatched_refs
+                                            .iter()
+                                            .any(|d| r["prettyref"].as_str() == Some(d.as_str()))
                                         && state.may_be_on(r, sha))
                             })
                             .cloned()
@@ -6407,6 +6425,87 @@ fn a_main_only_the_queue_found_red_is_checked_again_by_the_next_run() {
     assert_eq!(drain(&mut q, &f, None), 0);
     assert_eq!(batches(&sink)[5..], ["main", "a b"], "{}", sink.joined());
     assert!(landed(&f, "a") && landed(&f, "b"), "{}", sink.joined());
+}
+
+/// The last check of main gave no answer: the forge calls it `cancelled`, whoever stopped it and whatever its jobs said, or
+/// it never ends. One entry waits, and it is red too. It is not rejected for that: main is checked first, and only on a
+/// green main the red is the entry's own.
+#[test]
+fn a_check_of_main_without_an_answer_rejects_nobody() {
+    for (of, called) in [
+        ("queue-batch/1-1", "failure"),
+        ("queue-batch/1-1", "cancelled"),
+        ("queue-batch/1-1", "blocked"),
+        ("main", "cancelled"),
+    ] {
+        for main_says in ["green", "cancelled", REAL_FAIL] {
+            let f = Fixture::new();
+            f.add_queue("a", "a.txt", 1);
+            let (clock, sink) = (FakeClock::new(), TestSink::default());
+            let mut script = Script::default();
+            script.runs.push(main_run(&f, 8, "success"));
+            let mut last = main_run(&f, 9, called);
+            last["prettyref"] = json!(of);
+            script.runs.push(last);
+            let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+            answer_by_entries(&sink, &forge, move |entries| {
+                if entries == "main" {
+                    main_says
+                } else {
+                    REAL_FAIL
+                }
+            });
+            drain(&mut q, &f, None);
+            let case = format!("{of} {called}, then {main_says}: {}", sink.joined());
+            let made = batches(&sink);
+            assert_eq!(made[0], "main", "{case}");
+            assert_eq!(made.iter().filter(|b| *b == "main").count(), 1, "{case}");
+            assert_eq!(rejected(&f, "a"), main_says == "green", "{case}");
+            assert_eq!(queued(&f, "a"), main_says != "green", "{case}");
+        }
+    }
+}
+
+/// The failed job of the queue's check of main has a dependant which never starts, so its clean-up cancels the run. The
+/// forge calls the run `cancelled` from then on, and that is no answer about main: the next run rejects nobody for it.
+#[test]
+fn the_clean_up_of_a_red_check_of_main_makes_no_verdict() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    f.add_queue("b", "b.txt", 2);
+    let (clock, sink) = (FakeClock::new(), TestSink::default());
+    let mut script = Script::default();
+    script.runs.push(main_run(&f, 8, "success"));
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+    answer_by_entries(&sink, &forge, |_| REAL_FAIL);
+    let mut answers = sink.on_line.lock().unwrap().take().unwrap();
+    let inner = forge.inner.clone();
+    *sink.on_line.lock().unwrap() = Some(Box::new(move |line: &str| {
+        answers(line);
+        let made = line.strip_prefix("queue: batch ");
+        if let Some((name, commit)) = made.and_then(|l| l.split_once(": main -> ")) {
+            let mut script = inner.lock().unwrap();
+            let run = script.runs.last_mut().unwrap();
+            let id = run["id"].as_u64().unwrap();
+            *run = dispatched_json(id, "ci.yml", "blocked", name, commit);
+        }
+    }));
+    drain(&mut q, &f, None);
+    assert_eq!(batches(&sink)[3], "main", "{}", sink.joined());
+    let stopped = forge.with(|s| s.cancelled.clone());
+    assert_eq!(stopped.len(), 1, "{}", sink.joined());
+    forge.with(|s| {
+        let run = s.runs.iter_mut().find(|r| r["id"] == stopped[0]).unwrap();
+        run["status"] = json!("cancelled");
+    });
+
+    // one entry is left, and main is still broken
+    git_in(&f.work, &["push", "-q", "origin", ":refs/heads/queue/b"]);
+    let before = batches(&sink).len();
+    answer_by_entries(&sink, &forge, |_| REAL_FAIL);
+    drain(&mut next_run(&f, &forge, &sink, &clock, 7, 20), &f, None);
+    assert_eq!(batches(&sink)[before], "main", "{}", sink.joined());
+    assert!(queued(&f, "a"), "{}", sink.joined());
 }
 
 /// Main is green at the second look: each of them is bad itself. When that look judges nothing, nobody is rejected.

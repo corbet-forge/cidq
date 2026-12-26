@@ -736,8 +736,8 @@ impl<'a> QueueRun<'a> {
             .into_iter()
             .cloned()
             .collect();
-        // Or the queue found main red itself, see [`Self::check_main_again`].
-        if ci::verdict(&runs, &list) == CiVerdict::Failure || ci::batch_red(&all, &list) {
+        // Or the queue found main red itself, see [`Self::check_main_again`], or its last check gave no answer.
+        if ci::main_failed(&all, &list) || ci::batch_red(&all, &list) {
             return Some(true);
         }
         // A push made with a workflow's own token starts nothing, whatever a file declares: what the queue landed
@@ -2241,10 +2241,13 @@ impl<'a> QueueRun<'a> {
         out
     }
 
-    /// Whether main is red only by a check of the queue's own, made in an earlier run: main's own runs are not.
+    /// Whether main is red only by a check of the queue's own, made in an earlier run, or by one which was cancelled:
+    /// main's own runs did not fail.
     fn only_the_queue_says_red(&mut self) -> bool {
         self.main_tip().is_some_and(|main| {
-            main != self.state.main_checked && self.verdict_of(&main, "main") != CiVerdict::Failure
+            main != self.state.main_checked
+                && !ci::runs_on(&*self.api, &self.repo, &main)
+                    .is_some_and(|runs| ci::main_failed(&runs, &self.cfg.ci_list()))
         })
     }
 
