@@ -1099,7 +1099,7 @@ impl<'a> QueueRun<'a> {
         if own.is_none() && !self.no_green_behind(&record.sha) {
             self.say_batch_stays(
                 batch_ref,
-                "it was red, or cannot be read, and an older green of its tree is not deleted",
+                "it was not green, or cannot be read, and an older green of its tree is not deleted",
                 head.as_deref(),
             );
             return;
@@ -1669,7 +1669,7 @@ impl<'a> QueueRun<'a> {
         let tree = self.tree_of(&sha);
         let vref = self
             .verdict_ref(&tree)
-            .filter(|green| !self.a_batch_was_red_since(&tree, green));
+            .filter(|green| !self.a_batch_was_not_green_since(&tree, green));
         if let Some(left) = self.state.red_main_tries {
             // What was red on this very main is red on it still.
             if self.tried_ref(&tree).is_some_and(|v| self.batch_red(&v)) {
@@ -2375,26 +2375,28 @@ impl<'a> QueueRun<'a> {
         false
     }
 
-    /// Whether a batch whose branch is still there, as of the last fetch, was red on this tree after `green` was not.
+    /// Whether the checks of a batch whose branch is still there, as of the last fetch, were anything but green on this
+    /// tree after those of `green`.
     /// Where the forge does not say, the tree is checked again.
-    fn a_batch_was_red_since(&self, tree: &str, green: &str) -> bool {
+    fn a_batch_was_not_green_since(&self, tree: &str, green: &str) -> bool {
         let batches = crate::batch::batches_of_tree(&self.git, BATCHES_HERE, tree);
         !batches.is_empty()
             && ci::runs_on(&*self.api, &self.repo, green).is_none_or(|runs| {
                 let list = self.cfg.ci_list();
-                let red = |b: &String| ci::red_since(&*self.api, &self.repo, b, &runs, &list);
-                batches.iter().any(|b| red(b) != Some(false))
+                let later =
+                    |b: &String| ci::not_green_since(&*self.api, &self.repo, b, &runs, &list);
+                batches.iter().any(|b| later(b) != Some(false))
             })
     }
 
-    /// Whether the branch of an earlier run's batch may go: where it was red, no older green of its tree may be left
-    /// behind it.
+    /// Whether the branch of an earlier run's batch may go: where its checks were not green, no older green of its tree
+    /// may be left behind it.
     fn no_green_behind(&self, sha: &str) -> bool {
         let list = self.cfg.ci_list();
         let Some(runs) = ci::runs_on(&*self.api, &self.repo, sha) else {
             return false;
         };
-        if !ci::batch_red(&runs, &list) {
+        if ci::batch_green(&runs, &list) {
             return true;
         }
         if !self.git.succeeds_quietly(&format!("{sha}^{{tree}}"))
@@ -2410,7 +2412,7 @@ impl<'a> QueueRun<'a> {
             return true;
         };
         let since = ci::runs_on(&*self.api, &self.repo, &green)
-            .and_then(|runs| ci::red_since(&*self.api, &self.repo, sha, &runs, &list));
+            .and_then(|runs| ci::not_green_since(&*self.api, &self.repo, sha, &runs, &list));
         let old = format!(":refs/verdicts/{tree}");
         since == Some(false) || self.gitq_quiet(&["push", "-q", "origin", &old]) == 0
     }

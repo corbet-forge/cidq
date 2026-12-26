@@ -615,7 +615,11 @@ fn a_red_batch_of_the_tree_counts_before_an_older_green() {
     let run = |id: u64, status: &str| (id, status.to_owned());
     for (runs, code, said) in [
         (Some(vec![run(6, "failure")]), 1, "'not green'"),
+        // a job of it was red, and the queue stopped the others
+        (Some(vec![run(6, "cancelled")]), 1, "'not green'"),
+        (Some(vec![run(6, "running")]), 1, "'not green'"),
         (Some(vec![run(4, "failure")]), 0, ""),
+        (Some(vec![run(4, "cancelled")]), 0, ""),
         (Some(vec![run(6, "failure"), run(7, "success")]), 0, ""),
         (Some(vec![]), 0, ""),
         (None, 4, "'unreadable'"),

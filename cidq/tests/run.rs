@@ -5799,10 +5799,16 @@ fn batch_branches(f: &Fixture) -> usize {
 }
 
 /// The forge does not let the old green go. The red counts all the same, in this run and in later ones which remember
-/// nothing: the branch of the red batch stays and tells of it, until the green is gone or a newer check is green.
+/// nothing: the branch of the red batch stays and tells of it, until the green is gone or a newer check is green. The
+/// forge calls the red run `cancelled` when the queue stopped the jobs which still went.
 #[test]
 fn a_red_counts_before_an_old_green_which_cannot_be_deleted() {
-    for ends_with in ["the green can be deleted", "a green check"] {
+    for (ends_with, called) in [
+        ("the green can be deleted", "failure"),
+        ("a green check", "failure"),
+        ("the green can be deleted", "cancelled"),
+        ("a green check", "cancelled"),
+    ] {
         let f = Fixture::new();
         let mut script = Script::default();
         let (old, verdict) = green_before(&f, &mut script, true);
@@ -5832,6 +5838,13 @@ fn a_red_counts_before_an_old_green_which_cannot_be_deleted() {
         );
         assert_eq!(f.origin_ref(&verdict), Some(old.clone()));
         assert_eq!(batch_branches(&f), 1);
+        let end_the_red = || {
+            forge.with(|s| {
+                let red = s.runs.iter_mut().filter(|r| r["status"] == "failure");
+                red.for_each(|r| r["status"] = json!(called));
+            });
+        };
+        end_the_red();
 
         // the same content again, in runs which remember nothing: it is checked each time
         let tree = verdict.trim_start_matches("refs/verdicts/");
@@ -5853,6 +5866,7 @@ fn a_red_counts_before_an_old_green_which_cannot_be_deleted() {
         assert_eq!(checks, 1, "{said}");
         assert!(rejected(&f, &name), "{said}");
         assert_eq!(f.origin_ref(&verdict), Some(old.clone()));
+        end_the_red();
 
         if ends_with == "a green check" {
             let (name, checks, said) = again("green");

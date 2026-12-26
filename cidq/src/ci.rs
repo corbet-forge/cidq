@@ -827,9 +827,11 @@ pub fn batch_red(runs: &[Run], workflows: &[String]) -> bool {
     newest_red(runs, workflows, of_a_batch_or_main)
 }
 
-/// Whether the queue's checks of `sha` were red after those of a commit with the runs `green` were not: a workflow whose
-/// newest run is red, and newer than its run there. `None`: the forge does not say.
-pub fn red_since(
+/// Whether the queue's checks of `sha` say something else than a green, later than those of a commit with the runs
+/// `green`: a workflow whose newest run is no success, and newer than its run there. The forge calls a run with a failed
+/// job `cancelled` once another job of it was stopped, so only a success says that nothing was red. The number of a run
+/// is its age, also of one which was started again. `None`: the forge does not say.
+pub fn not_green_since(
     api: &dyn Api,
     repo: &RepoId,
     sha: &str,
@@ -839,9 +841,8 @@ pub fn red_since(
     let runs = runs_on(api, repo, sha)?;
     let before = newest(green, workflows, of_a_batch_or_main);
     let later = |r: &Run| before.get(&r.workflow).is_none_or(|b| r.id > b.id);
-    Some(newest_red(&runs, workflows, |r| {
-        of_a_batch_or_main(r) && later(r)
-    }))
+    let newer = newest(&runs, workflows, |r| of_a_batch_or_main(r) && later(r));
+    Some(newer.values().any(|r| r.status != RunStatus::Success))
 }
 
 /// The other side of [`batch_red`]: the last such run of every gating workflow is a success.

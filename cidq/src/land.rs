@@ -425,17 +425,18 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
             {
                 state = judge(&*api, &repo, fetched, &wanted, None);
                 fetched.clone_into(&mut judged);
-                // A batch with this tree which was red after that is the later word; its branch stays while the green does.
+                // A batch with this tree whose checks were not green after that is the later word; where they were red its
+                // branch stays while the green does.
                 let mut others = batches_of_tree(&git, "refs/remotes/batch/", tree);
                 others.retain(|batch| batch != sha);
                 if state == Judged::Green && !others.is_empty() {
                     let green = ci::runs_on(&*api, &repo, fetched);
                     for batch in others {
-                        let red = green
-                            .as_ref()
-                            .and_then(|green| ci::red_since(&*api, &repo, &batch, green, &wanted));
-                        if red != Some(false) {
-                            state = red.map_or(Judged::Unreadable, |_| Judged::NotGreen);
+                        let later = green.as_ref().and_then(|green| {
+                            ci::not_green_since(&*api, &repo, &batch, green, &wanted)
+                        });
+                        if later != Some(false) {
+                            state = later.map_or(Judged::Unreadable, |_| Judged::NotGreen);
                             judged = batch;
                             break;
                         }
