@@ -917,12 +917,36 @@ impl<'a> QueueRun<'a> {
 
     fn say_batch_stays(&self, batch_ref: &str, why: &str, head: Option<&str>) {
         self.say_line(&format!("queue: the batch ref {batch_ref} stays: {why}"));
-        if let Some(commit) = head {
-            self.say_line(&format!(
-                "queue: if you have proven yourself that no run of {batch_ref} matters any more, delete it by its lease: \
-                 git push origin --force-with-lease=refs/heads/{batch_ref}:{commit} :refs/heads/{batch_ref}"
-            ));
+        let Some(commit) = head else {
+            return;
+        };
+        let proven =
+            format!("if you have proven yourself that no run of {batch_ref} matters any more");
+        let branch = format!("--force-with-lease=refs/heads/{batch_ref}:{commit}");
+        let tree = self.tree_of_batch(commit);
+        // The branch may be all that tells of a red: it goes together with an older green, never before it.
+        self.say_line(&match tree.map(|tree| (self.green_of(&tree), tree)) {
+            Some((Some(None), _)) => format!(
+                "queue: {proven}, delete it by its lease: git push origin {branch} :refs/heads/{batch_ref}"
+            ),
+            Some((Some(Some(green)), tree)) => format!(
+                "queue: refs/verdicts/{tree} still calls its content green, and without the branch nothing may tell of a red: \
+                 {proven}, delete that green first and the branch with it, both or neither: git push --atomic origin \
+                 --force-with-lease=refs/verdicts/{tree}:{green} {branch} :refs/verdicts/{tree} :refs/heads/{batch_ref}"
+            ),
+            Some((None, _)) | None => format!(
+                "queue: do not delete {batch_ref} now: whether a refs/verdicts/<tree> still calls its content green cannot be read; the next run looks again"
+            ),
+        });
+    }
+
+    /// The tree of a commit on the branch of a batch, fetched where it is not here. `None`: it cannot be read.
+    fn tree_of_batch(&self, sha: &str) -> Option<String> {
+        let here = self.git.succeeds_quietly(&format!("{sha}^{{tree}}"));
+        if !here && self.gitq_quiet(&["fetch", "-q", "--no-tags", "origin", sha]) != 0 {
+            return None;
         }
+        Some(self.tree_of(sha)).filter(|tree| !tree.is_empty())
     }
 
     /// The one line for this run's own batch when the record read is
@@ -2408,12 +2432,9 @@ impl<'a> QueueRun<'a> {
         if ci::batch_green(&runs, &list) {
             return true;
         }
-        if !self.git.succeeds_quietly(&format!("{sha}^{{tree}}"))
-            && self.gitq_quiet(&["fetch", "-q", "--no-tags", "origin", sha]) != 0
-        {
+        let Some(tree) = self.tree_of_batch(sha) else {
             return false;
-        }
-        let tree = self.tree_of(sha);
+        };
         let Some(green) = self.green_of(&tree) else {
             return false;
         };

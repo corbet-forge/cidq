@@ -5956,6 +5956,88 @@ fn what_was_red_on_main_does_not_come_back_on_an_older_green() {
     }
 }
 
+/// The command a run says for a batch which stays, as the arguments of git.
+fn said_command(sink: &TestSink) -> Option<Vec<String>> {
+    let lines = sink.lines();
+    let line = lines.iter().rev().find(|l| l.contains(": git push "))?;
+    let command = line.split_once(": git ")?.1;
+    Some(command.split(' ').map(str::to_owned).collect())
+}
+
+/// The branch of a red batch stays beside an older green. Whoever follows the text never deletes the one without the
+/// other: while the forge keeps the green the command does nothing, and after it the content is checked again.
+#[test]
+fn the_command_for_a_batch_which_stays_never_leaves_the_older_green() {
+    let f = Fixture::new();
+    let mut script = Script::default();
+    let (old, verdict) = green_before(&f, &mut script, true);
+    let hook = f.origin.join("hooks/update");
+    let body = "#!/bin/sh\ncase $1 in refs/verdicts/*) exit 1 ;; esac\n";
+    exec_file(&hook, body);
+    script.runs.push(main_run(&f, 8, "success"));
+    for id in [4242, 5001, 5002] {
+        let run = run_json(id, "queue.yml", "success", "main", &old);
+        script.run_by_id.insert(id, run);
+    }
+    let (clock, sink) = (FakeClock::new(), TestSink::default());
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+    answer_by_entries(&sink, &forge, |_| REAL_FAIL);
+    drain(&mut q, &f, None);
+    cleanup_all(&mut next_run(&f, &forge, &sink, &clock, 5001, 20));
+    let command = said_command(&sink).unwrap();
+    let follow = || {
+        let git = Command::new("git")
+            .args(&command)
+            .current_dir(&f.work)
+            .output();
+        git.unwrap().status.success()
+    };
+    assert!(!follow(), "{command:?}");
+    assert_eq!(batch_branches(&f), 1, "{command:?}");
+    std::fs::remove_file(hook).unwrap();
+    assert!(follow(), "{command:?}");
+    assert_eq!(batch_branches(&f), 0, "{command:?}");
+    assert_eq!(f.origin_ref(&verdict), None, "{command:?}");
+
+    let tree = verdict.trim_start_matches("refs/verdicts/");
+    let tip = git_in(&f.work, &["commit-tree", tree, "-p", "main", "-m", "again"]);
+    let spec = format!("{tip}:refs/heads/queue/again");
+    git_in(&f.work, &["push", "-q", "origin", &spec]);
+    drain(&mut next_run(&f, &forge, &sink, &clock, 5002, 20), &f, None);
+    assert!(rejected(&f, "again"), "{}", sink.joined());
+}
+
+/// A batch the queue has no record of: the command is for the branch alone where no green is left, and there is none while
+/// that cannot be read.
+#[test]
+fn the_command_for_a_batch_which_stays_names_the_branch_alone_only_without_a_green() {
+    for (green, reads) in [(false, true), (true, true), (false, false), (true, false)] {
+        let f = Fixture::new();
+        let mut script = Script::default();
+        let (_, verdict) = green_before(&f, &mut script, false);
+        let tree = verdict.trim_start_matches("refs/verdicts/");
+        let hand = git_in(&f.work, &["commit-tree", tree, "-m", "by hand"]);
+        let spec = format!("{hand}:refs/heads/queue-batch/hand");
+        git_in(&f.work, &["push", "-q", "origin", &spec]);
+        if !green {
+            git_in(&f.work, &["push", "-q", "origin", &format!(":{verdict}")]);
+        }
+        let (clock, sink) = (FakeClock::new(), TestSink::default());
+        let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, "true"));
+        if !reads {
+            // the batches are listed, and then the forge is gone
+            std::fs::write(git_goes_deaf(&f), "2").unwrap();
+        }
+        cleanup_all(&mut q);
+        let case = format!("{green} {reads}: {}", sink.joined());
+        let command = said_command(&sink).map(|c| c.join(" "));
+        assert_eq!(command.is_some(), reads, "{case}");
+        let command = command.unwrap_or_default();
+        assert_eq!(command.contains(&verdict), green && reads, "{case}");
+        assert_eq!(command.contains("--atomic"), green && reads, "{case}");
+    }
+}
+
 /// The returned file says which read of the forge by git fails from then on: `all`, or the n-th alone.
 fn git_goes_deaf(f: &Fixture) -> PathBuf {
     let (file, reader) = (f.root.join("deaf"), f.root.join("upload-pack.sh"));
