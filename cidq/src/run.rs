@@ -14,9 +14,9 @@
 use crate::batch::{Batch, BatchConfig, BATCHES_REFS, TRIED, TRIED_HERE, UNENDED, UNENDED_HERE};
 use crate::ci::{self, CiVerdict, Clock, SettleOutcome, SystemClock, WaitOutcome};
 use crate::gitproc::Git;
-use crate::http::connect;
 use crate::lock::{Gitq, Holder, Run as LockRun};
 use crate::verdict;
+use cidf::connect;
 use cidf::http::{Client, Redirects, Settings};
 use cidf::{Api, Forge, Kind, NewDispatch, RepoId, RunStatus, Token};
 use std::collections::{BTreeMap, HashSet, VecDeque};

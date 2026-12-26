@@ -899,11 +899,7 @@ pub fn is_orphan(run: &Run) -> bool {
     if run.workflow == "queue.yml" {
         return false;
     }
-    if run
-        .event
-        .split(' ')
-        .any(|name| name.starts_with("pull_request"))
-    {
+    if crate::verdict::events(run).any(|name| name.starts_with("pull_request")) {
         return false;
     }
     if run
@@ -1173,7 +1169,8 @@ impl BatchSnapshot {
 /// ref in the payload (`refs/heads/<batch_ref>`; a tag of the same name or a short name is
 /// not the batch branch), the short name the forge prints for that branch, and the commit.
 fn verified_dispatched(run: &Run, sha: &str, batch_ref: &str) -> bool {
-    run.event == "workflow_dispatch"
+    crate::verdict::events(run).next().is_some()
+        && crate::verdict::events(run).all(|name| name == "workflow_dispatch")
         && run.commit == sha
         && run.git_ref == batch_ref
         && run.payload_ref().as_deref() == Some(full_ref(batch_ref).as_str())
@@ -1628,6 +1625,7 @@ mod tests {
             git_ref: git_ref.to_owned(),
             commit: "0".repeat(40),
             event: "push".to_owned(),
+            trigger_event: String::new(),
             number: 0,
             title: String::new(),
             web_url: String::new(),
@@ -1873,9 +1871,10 @@ mod tests {
         queue_yml.workflow = "queue.yml".to_owned();
         assert!(!is_orphan(&queue_yml));
         let mut pull = orphan("hold/demo/gone");
-        for event in ["pull_request", "push pull_request_target"] {
+        for (event, trigger) in [("pull_request", ""), ("push", "pull_request_target")] {
             pull.event = event.to_owned();
-            assert!(!is_orphan(&pull), "{event}");
+            pull.trigger_event = trigger.to_owned();
+            assert!(!is_orphan(&pull), "{event} {trigger}");
         }
         let mut tag = orphan("v1");
         tag.event_payload = "{\"ref\":\"refs/tags/v1\"}".to_owned();

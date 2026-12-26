@@ -12,6 +12,7 @@
 //! canned `api()` did: runs by `head_sha`, jobs by run, logs by job, cancel and rerun as recorded writes. The
 //! wrapper's state is set between polls from the test, exactly as the shell reassigns `RUNS`/`JOBS`/`LOGS`.
 
+use cidf::connect;
 use cidf::http::{Method, Request, Response};
 use cidf::testing::FakeForgejo;
 use cidf::{Api, Forge, Kind, RepoId, Token};
@@ -21,7 +22,6 @@ use cidq::ci::{
     settle_faults, stalled_red, transient_log, verdict, wait_ci, BatchRecord, BatchSnapshot,
     CiConfig, Clock, RedLogs, SettleOutcome, SystemClock, WaitOutcome,
 };
-use cidq::http::connect;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -1369,6 +1369,7 @@ fn case_10_isolate_partition_keeps_order_and_never_asks_a_single_ref() {
         git_ref: "hold/demo/good".into(),
         commit: SHA_B2.into(),
         event: "push".into(),
+        trigger_event: "push".into(),
         number: 0,
         title: String::new(),
         web_url: String::new(),
@@ -1383,6 +1384,7 @@ fn case_10_isolate_partition_keeps_order_and_never_asks_a_single_ref() {
         git_ref: "hold/demo/bad".into(),
         commit: SHA_BAD.into(),
         event: "push".into(),
+        trigger_event: "push".into(),
         number: 0,
         title: String::new(),
         web_url: String::new(),

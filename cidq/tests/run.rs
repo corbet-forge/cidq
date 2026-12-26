@@ -11,11 +11,11 @@
 
 mod common;
 
+use cidf::connect;
 use cidf::http::{Method, Request, Response};
 use cidf::testing::FakeForgejo;
 use cidf::{Api, Forge, Kind, RepoId, Token};
 use cidq::ci::{Clock, SystemClock};
-use cidq::http::connect;
 use cidq::run::{land, Config, QueueRun};
 use common::exec_file;
 use serde_json::{json, Value};

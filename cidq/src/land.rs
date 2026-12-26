@@ -285,7 +285,7 @@ fn client() -> Client {
 fn api_of(env: &LandEnv) -> Result<(Box<dyn Api>, RepoId), String> {
     let forge = Forge::new(Kind::Forgejo, &env.forge).map_err(|e| e.to_string())?;
     let repo = RepoId::parse(&env.repo).map_err(|e| e.to_string())?;
-    let api = crate::http::connect(
+    let api = cidf::connect(
         forge,
         Arc::new(client()),
         Some(Token::new(env.read_token.clone())),

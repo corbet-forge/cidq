@@ -15,10 +15,17 @@ pub fn workflows(setting: &str) -> Vec<String> {
 /// is not named here does not count.
 pub const EVENTS: [&str; 2] = ["push", "workflow_dispatch"];
 
-/// Whether `run` may say that its commit is green: each name the forge gives for what started it (see
-/// [`crate::http::connect`]) is one of [`EVENTS`]. No name is none of them.
+/// The names the forge gives for what started `run`. It has two fields for that and leaves `event` empty for a run
+/// somebody dispatched.
+pub fn events(run: &Run) -> impl Iterator<Item = &str> {
+    [run.event.as_str(), run.trigger_event.as_str()]
+        .into_iter()
+        .filter(|name| !name.is_empty())
+}
+
+/// Whether `run` may say that its commit is green: each of its [`events`] is one of [`EVENTS`]. No name is none of them.
 pub fn counts(run: &Run) -> bool {
-    run.event.split(' ').all(|name| EVENTS.contains(&name))
+    events(run).next().is_some() && events(run).all(|name| EVENTS.contains(&name))
 }
 
 /// Whether every workflow in `wanted` has at least one run among `runs` and every such run is a success. A run of a
@@ -48,6 +55,7 @@ mod tests {
             git_ref: git_ref.to_owned(),
             commit: "0".repeat(40),
             event: String::new(),
+            trigger_event: String::new(),
             number: 0,
             title: String::new(),
             web_url: String::new(),
@@ -63,21 +71,23 @@ mod tests {
 
     #[test]
     fn a_run_counts_when_every_name_the_forge_gives_for_its_start_counts() {
-        for (event, does) in [
-            ("push", true),
-            ("workflow_dispatch", true),
-            ("push workflow_dispatch", true),
-            ("", false),
-            (" ", false),
-            ("pull_request", false),
-            ("push pull_request", false),
-            ("pull_request_target workflow_dispatch", false),
-            ("schedule", false),
-            ("an_event_nobody_knows", false),
+        for (event, trigger, does) in [
+            ("push", "push", true),
+            ("push", "", true),
+            ("", "workflow_dispatch", true),
+            ("push", "workflow_dispatch", true),
+            ("", "", false),
+            (" ", "", false),
+            ("pull_request", "pull_request", false),
+            ("push", "pull_request", false),
+            ("pull_request_target", "workflow_dispatch", false),
+            ("schedule", "schedule", false),
+            ("", "an_event_nobody_knows", false),
         ] {
             let mut r = run("ci.yml", RunStatus::Success, "main");
             r.event = event.to_owned();
-            assert_eq!(counts(&r), does, "{event:?}");
+            r.trigger_event = trigger.to_owned();
+            assert_eq!(counts(&r), does, "{event:?} {trigger:?}");
         }
     }
 
