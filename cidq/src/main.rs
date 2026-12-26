@@ -3,7 +3,7 @@
 use cidq::land;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40> | cidq run | cidq waiting | cidq regen [--config <path>] [--list | --check] | cidq qbatch <round> [--dry-classify | --settle] | cidq qbatch --retry <name>… | cidq dependents plan <repositories.json> <store> <owner/name>[=<git dir>@<revision>]...";
+const USAGE: &str = "usage: cidq land <sha40> | cidq land-remote <sha40> | cidq run | cidq waiting | cidq regen [--config <path>] [--list | --check] | cidq qbatch <round> [--dry-classify | --settle] | cidq qbatch --retry <name>… | cidq dependents plan|test <repositories.json> <store> <owner/name>[=<git dir>@<revision>]...";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
