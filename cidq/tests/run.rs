@@ -182,12 +182,6 @@ impl Fixture {
     fn lander(&self, mode: &str) -> String {
         let script = self.root.join("lander.sh");
         let body = match mode {
-            "3" => format!(
-                "#!/bin/sh\ngit -C \"{}\" push -q origin \"$1:refs/heads/main\" 2>/dev/null || true\n\
-                 git -C \"{}\" checkout -q main && echo moved >> f.txt && git add f.txt && git commit -qm moved && git push -q origin HEAD:refs/heads/main\nexit 3\n",
-                self.origin.display(),
-                self.work.display()
-            ),
             "1" => "#!/bin/sh\nexit 1\n".to_string(),
             _ => format!(
                 "#!/bin/sh\ngit -C \"{}\" push -q origin \"$1:refs/heads/main\"\n",
@@ -5730,6 +5724,7 @@ fn an_old_green_of_a_tree_ends_with_its_red() {
         }
         assert!(rejected(&f, "a"), "{}", sink.joined());
         assert_eq!(f.origin_ref(&verdict), None);
+        assert_eq!(batch_branches(&f), 0, "the red is told by its mark");
 
         let tree = verdict.trim_start_matches("refs/verdicts/");
         let again = git_in(&f.work, &["commit-tree", tree, "-p", "main", "-m", "again"]);
@@ -5742,35 +5737,114 @@ fn an_old_green_of_a_tree_ends_with_its_red() {
     }
 }
 
-/// The forge does not let the old green go. The run says so and judges nobody by this tree, and as long as it goes on it
-/// does not take that green for one.
+/// The branches of batches on the forge.
+fn batch_branches(f: &Fixture) -> usize {
+    let all = f.origin_refs().into_iter();
+    all.filter(|r| r.starts_with("refs/heads/queue-batch/"))
+        .count()
+}
+
+/// The forge does not let the old green go. The red counts all the same, in this run and in later ones which remember
+/// nothing: the branch of the red batch stays and tells of it, until the green is gone or a newer check is green.
 #[test]
-fn an_old_green_which_cannot_be_deleted_ends_the_round() {
-    let f = Fixture::new();
-    let mut script = Script::default();
-    let (old, verdict) = green_before(&f, &mut script, true);
-    // Only that ref is refused: the mark beside it has to stay out by itself.
-    exec_file(
-        &f.origin.join("hooks/update"),
-        "#!/bin/sh\ncase $1 in refs/verdicts/*) exit 1 ;; esac\n",
-    );
-    let sink = TestSink::default();
-    let clock = FakeClock::new();
-    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
-    answer_by_entries(&sink, &forge, |_| REAL_FAIL);
-    for checks in 1..=2 {
-        assert!(q.round(&["a".to_owned()]).fault);
-        assert!(q.state.fault);
-        assert!(queued(&f, "a"), "{}", sink.joined());
-        assert_eq!(forge.with(|s| s.dispatches.len()), checks);
-        assert_eq!(f.origin_ref(&verdict), Some(old.clone()));
-        assert!(tried(&f).is_empty());
+fn a_red_counts_before_an_old_green_which_cannot_be_deleted() {
+    for ends_with in ["the green can be deleted", "a green check"] {
+        let f = Fixture::new();
+        let mut script = Script::default();
+        let (old, verdict) = green_before(&f, &mut script, true);
+        exec_file(
+            &f.origin.join("hooks/update"),
+            &format!(
+                "#!/bin/sh\ncase $1,$3 in refs/verdicts/*,{}) exit 1 ;; esac\n",
+                "0".repeat(40)
+            ),
+        );
+        // main is green, and each queue run is known as finished to the later ones
+        script.runs.push(main_run(&f, 8, "success"));
+        for id in [4242, 5001, 5002] {
+            let run = run_json(id, "queue.yml", "success", "main", &old);
+            script.run_by_id.insert(id, run);
+        }
+        let clock = FakeClock::new();
+        let sink = TestSink::default();
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+        answer_by_entries(&sink, &forge, |_| REAL_FAIL);
+        drain(&mut q, &f, None);
+        assert!(rejected(&f, "a"), "{}", sink.joined());
         let said = sink.joined();
         assert!(
             said.contains("still says that this tree is green"),
             "{said}"
         );
+        assert_eq!(f.origin_ref(&verdict), Some(old.clone()));
+        assert_eq!(batch_branches(&f), 1);
+
+        // the same content again, in runs which remember nothing: it is checked each time
+        let tree = verdict.trim_start_matches("refs/verdicts/");
+        let mut pushed = 0;
+        let mut again = |says: &'static str| {
+            pushed += 1;
+            let name = format!("again{pushed}");
+            let tip = git_in(&f.work, &["commit-tree", tree, "-p", "main", "-m", &name]);
+            let spec = format!("{tip}:refs/heads/queue/{name}");
+            git_in(&f.work, &["push", "-q", "origin", &spec]);
+            let before = forge.with(|s| s.dispatches.len());
+            let mut q = next_run(&f, &forge, &sink, &clock, 5000 + pushed, 20);
+            answer_by_entries(&sink, &forge, move |_| says);
+            drain(&mut q, &f, None);
+            let checks = forge.with(|s| s.dispatches.len()) - before;
+            (name, checks, sink.joined())
+        };
+        let (name, checks, said) = again(REAL_FAIL);
+        assert_eq!(checks, 1, "{said}");
+        assert!(rejected(&f, &name), "{said}");
+        assert_eq!(f.origin_ref(&verdict), Some(old.clone()));
+
+        if ends_with == "a green check" {
+            let (name, checks, said) = again("green");
+            assert_eq!(checks, 1, "{said}");
+            assert!(landed(&f, &name), "{said}");
+            assert_ne!(f.origin_ref(&verdict), Some(old), "{said}");
+        } else {
+            std::fs::remove_file(f.origin.join("hooks/update")).unwrap();
+        }
+        // The next run clears up, with nothing in the queue too: the old green goes, a newer one stays.
+        drain(&mut next_run(&f, &forge, &sink, &clock, 6000, 20), &f, None);
+        assert_eq!(batch_branches(&f), 0, "{:?}", f.origin_refs());
+        assert_eq!(
+            f.origin_ref(&verdict).is_some(),
+            ends_with == "a green check"
+        );
     }
+}
+
+/// A branch somebody pushed by hand, with a red run on it, does not hold its tree back: it costs one check, whose green is
+/// newer. Before that green it counts, after it not, and the queue never deletes what it has no record of.
+#[test]
+fn a_red_branch_by_hand_costs_one_check_and_no_more() {
+    let f = Fixture::new();
+    let mut script = Script::default();
+    let (_, verdict) = green_before(&f, &mut script, false);
+    let tree = verdict.trim_start_matches("refs/verdicts/");
+    let forged = git_in(&f.work, &["commit-tree", tree, "-m", "by hand"]);
+    let spec = format!("{forged}:refs/heads/queue-batch/hand");
+    git_in(&f.work, &["push", "-q", "origin", &spec]);
+    let hand = run_json(6, "ci.yml", "failure", "queue-batch/hand", &forged);
+    script.runs.push(hand);
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("1")));
+    answer_by_entries(&sink, &forge, |_| "green");
+    let checks = || forge.with(|s| s.dispatches.iter().filter(|d| d.0 == "ci.yml").count());
+    // the first landing is refused, so that the same tree comes up again
+    let _ = q.round(&["a".to_owned()]);
+    assert_eq!(checks(), 1, "{}", sink.joined());
+    assert!(!landed(&f, "a"));
+    let mut q = next_run(&f, &forge, &sink, &clock, 7, 20);
+    let _ = q.round(&["a".to_owned()]);
+    assert!(landed(&f, "a"), "{}", sink.joined());
+    assert_eq!(checks(), 1, "{}", sink.joined());
+    assert_eq!(batch_branches(&f), 1);
 }
 
 /// Main was pushed with a token whose pushes start nothing. The queue found it red, and green at the next look: that is

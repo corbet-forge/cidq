@@ -606,6 +606,39 @@ fn an_older_green_of_the_tree_counts_only_where_the_batch_has_no_run() {
     }
 }
 
+/// Another batch with the same tree was red after the older commit was green: that is the later word. A red before it is
+/// not, nor one which a newer run of that batch took back, and where nobody can say, nothing lands.
+#[test]
+fn a_red_batch_of_the_tree_counts_before_an_older_green() {
+    let red = "queue-batch/10511690-1";
+    let v2 = |fx: &Fixture| json!([run_json(5, "ci.yml", "success", "main", &fx.v2)]);
+    let run = |id: u64, status: &str| (id, status.to_owned());
+    for (runs, code, said) in [
+        (Some(vec![run(6, "failure")]), 1, "'not green'"),
+        (Some(vec![run(4, "failure")]), 0, ""),
+        (Some(vec![run(6, "failure"), run(7, "success")]), 0, ""),
+        (Some(vec![]), 0, ""),
+        (None, 4, "'unreadable'"),
+    ] {
+        let fx = Fixture::new();
+        let work = fx.root.join("work");
+        let other = git_in(&work, &["commit-tree", &fx.tree_b2, "-m", "red"]);
+        let spec = format!("{other}:refs/heads/{red}");
+        git_in(&work, &["push", "-q", &fx.url(), &spec]);
+        let of = |(id, status): &(u64, String)| run_json(*id, "ci.yml", status, red, &other);
+        let listed = match &runs {
+            Some(runs) => json!(runs.iter().map(of).collect::<Vec<_>>()),
+            None => json!(500),
+        };
+        let all = json!({ fx.b2.as_str(): [], fx.v2.as_str(): v2(&fx), other.as_str(): listed });
+        let forge = Forge::start(&fx.root, &json!({"token": TOKEN, "runs": all}));
+        let out = land(&fx, &forge, &fx.b2, &[]);
+        assert_eq!(out.code, Some(code), "{runs:?}: {}", out.stderr);
+        assert!(out.stderr.contains(said), "{runs:?}: {}", out.stderr);
+        assert_eq!(fx.main_tip() == fx.b2, code == 0, "{runs:?}");
+    }
+}
+
 /// A wanted workflow which did not run is no green, and the batch has runs which count: no older green helps. A run of a
 /// workflow nobody asked about is none of them.
 #[test]

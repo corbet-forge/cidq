@@ -42,6 +42,8 @@ const RETRIED_REFS: &str = "refs/queue-retried";
 const TIMEOUT_REFS: &str = "refs/queue-timeouts";
 /// The workflow whose runs are queue runs.
 const QUEUE_WORKFLOW: &str = "queue.yml";
+/// Where a fetch puts the branches of the batches.
+const BATCHES_HERE: &str = "refs/remotes/origin/queue-batch/";
 
 /// The queue run which made the batch ref `queue-batch/<run id>-<seq>`; `None` for a ref of another
 /// shape. The digits are the whole name either side of the dash: a numeric branch name alone, a seq
@@ -309,8 +311,6 @@ pub struct RunState {
     pub checks_work: bool,
     /// The commit of main this run checked itself last ([`QueueRun::check_main_again`]).
     pub main_checked: String,
-    /// Trees which were red in this run while an older green of them could not be deleted.
-    pub still_green: HashSet<String>,
     /// The last read of the queue failed, also at the last try.
     pub blind: bool,
     /// The tips which got no verdict in this drain for a reason outside them, and none since: the other
@@ -1089,6 +1089,14 @@ impl<'a> QueueRun<'a> {
             }
             return;
         }
+        if own.is_none() && !self.no_green_behind(&record.sha) {
+            self.say_batch_stays(
+                batch_ref,
+                "it was red, or cannot be read, and an older green of its tree is not deleted",
+                head.as_deref(),
+            );
+            return;
+        }
         // Head and record go together or not at all, each leased on the
         // commit just read: one moved since then keeps both.
         self.say_line(&format!("queue: cleaning up the batch refs of {batch_ref}"));
@@ -1652,10 +1660,9 @@ impl<'a> QueueRun<'a> {
             return out;
         }
         let tree = self.tree_of(&sha);
-        let vref = match self.state.still_green.contains(&tree) {
-            true => None,
-            false => self.verdict_ref(&tree),
-        };
+        let vref = self
+            .verdict_ref(&tree)
+            .filter(|green| !self.a_batch_was_red_since(&tree, green));
         if let Some(left) = self.state.red_main_tries {
             // What was red on this very main is red on it still.
             if self.tried_ref(&tree).is_some_and(|v| self.batch_red(&v)) {
@@ -1794,8 +1801,11 @@ impl<'a> QueueRun<'a> {
             return out;
         }
 
-        // A shadow check reads the branch it was just started on: the next queue run cleans up behind it.
-        if !shadowed {
+        // A shadow check reads the branch it was just started on: the next queue run cleans up behind it. Beside an older
+        // green of the tree the branch is what tells of the red, until that green is gone.
+        let beside_a_green =
+            outcome == WaitOutcome::Red && self.green_of(&tree).is_none_or(|g| g.is_some());
+        if !shadowed && !beside_a_green {
             self.delete_own_batch(&batch_ref, &record_commit, &sha);
         }
         if runner_fault {
@@ -1899,10 +1909,8 @@ impl<'a> QueueRun<'a> {
                 self.state.lost.remove(&sha);
             }
         }
-        if !self.mark_red(&tree, &sha) {
-            self.state.fault = true;
-            out.fault = true;
-            return out;
+        if self.mark_red(&tree, &sha) && beside_a_green && !shadowed {
+            self.delete_own_batch(&batch_ref, &record_commit, &sha);
         }
         let Some(now) = self.main_tip() else {
             self.state.fault = true;
@@ -2259,20 +2267,22 @@ impl<'a> QueueRun<'a> {
             && ci::unjudged_red_api(&*self.api, &self.repo, &main, &batch_ref, &list).is_none()
             && ci::red_transient_api(&*self.api, &self.repo, &main, &batch_ref, &list)
                 == ci::RedLogs::Judged;
-        self.delete_own_batch(&batch_ref, &record, &main);
         let red = match outcome {
             WaitOutcome::Green => Some(false),
             WaitOutcome::Red if judged => Some(true),
             _ => None,
         };
         let tree = self.tree_of(&main);
-        match red {
-            Some(false) => self.set_verdict_ref(&tree, &main),
-            // Nobody is rejected either way.
-            Some(true) => {
-                self.mark_red(&tree, &main);
+        let recorded = match red {
+            Some(true) => self.mark_red(&tree, &main),
+            Some(false) => {
+                self.set_verdict_ref(&tree, &main);
+                true
             }
-            None => {}
+            None => true,
+        };
+        if recorded {
+            self.delete_own_batch(&batch_ref, &record, &main);
         }
         self.say_line(match red {
             Some(false) => "queue: main is green",
@@ -2328,19 +2338,21 @@ impl<'a> QueueRun<'a> {
     }
 
     /// The checks of `sha` made this tree red: it is marked, and an older green of it goes in the same push, all or
-    /// nothing. `false`: that green is still there, or nobody can say, and nothing may be made of this red.
+    /// nothing. `false`: that green is still there, or nobody can say, and the branch of the batch has to stay.
     fn mark_red(&mut self, tree: &str, sha: &str) -> bool {
-        let green = format!("refs/verdicts/{tree}");
         let mark = format!("+{sha}:{TRIED}/{tree}");
         for attempt in 1..=DISPATCH_TRIES {
-            let (code, there) = self.gitq_capture(&["ls-remote", "origin", &green]);
-            let old = (!there.trim().is_empty()).then(|| format!(":{green}"));
+            let green = self.green_of(tree);
+            let there = green != Some(None);
             let mut push = vec!["push", "-q", "--atomic", "origin", &mark];
-            push.extend(old.as_deref());
-            if code == 0 && self.gitq_quiet(&push) == 0 {
+            let old = format!(":refs/verdicts/{tree}");
+            if there {
+                push.push(&old);
+            }
+            if green.is_some() && self.gitq_quiet(&push) == 0 {
                 return true;
             }
-            if code == 0 && old.is_none() {
+            if !there {
                 self.say_line(&format!(
                     "queue: {TRIED}/{tree} cannot be written: on a red main the next run tries the same again"
                 ));
@@ -2351,10 +2363,49 @@ impl<'a> QueueRun<'a> {
             }
         }
         self.say_line(&format!(
-            "queue: {sha} is red, but {green} still says that this tree is green, or cannot be read, and is not deleted: nothing is made of this red"
+            "queue: {sha} is red, but refs/verdicts/{tree} still says that this tree is green, or cannot be read, and is not deleted: the batch branch stays, and its red counts before that green"
         ));
-        self.state.still_green.insert(tree.to_owned());
         false
+    }
+
+    /// Whether a batch whose branch is still there, as of the last fetch, was red on this tree after `green` was not.
+    /// Where the forge does not say, the tree is checked again.
+    fn a_batch_was_red_since(&self, tree: &str, green: &str) -> bool {
+        let batches = crate::batch::batches_of_tree(&self.git, BATCHES_HERE, tree);
+        !batches.is_empty()
+            && ci::runs_on(&*self.api, &self.repo, green).is_none_or(|runs| {
+                let list = self.cfg.ci_list();
+                let red = |b: &String| ci::red_since(&*self.api, &self.repo, b, &runs, &list);
+                batches.iter().any(|b| red(b) != Some(false))
+            })
+    }
+
+    /// Whether the branch of an earlier run's batch may go: where it was red, no older green of its tree may be left
+    /// behind it.
+    fn no_green_behind(&self, sha: &str) -> bool {
+        let list = self.cfg.ci_list();
+        let Some(runs) = ci::runs_on(&*self.api, &self.repo, sha) else {
+            return false;
+        };
+        if !ci::batch_red(&runs, &list) {
+            return true;
+        }
+        if !self.git.succeeds_quietly(&format!("{sha}^{{tree}}"))
+            && self.gitq_quiet(&["fetch", "-q", "--no-tags", "origin", sha]) != 0
+        {
+            return false;
+        }
+        let tree = self.tree_of(sha);
+        let Some(green) = self.green_of(&tree) else {
+            return false;
+        };
+        let Some(green) = green else {
+            return true;
+        };
+        let since = ci::runs_on(&*self.api, &self.repo, &green)
+            .and_then(|runs| ci::red_since(&*self.api, &self.repo, sha, &runs, &list));
+        let old = format!(":refs/verdicts/{tree}");
+        since == Some(false) || self.gitq_quiet(&["push", "-q", "origin", &old]) == 0
     }
 
     /// Main moved: what was red on another commit of it says nothing any more. A mark whose batch holds this very
@@ -2824,25 +2875,17 @@ impl<'a> QueueRun<'a> {
     }
 
     fn verdict_ref(&self, tree: &str) -> Option<String> {
+        self.green_of(tree).flatten()
+    }
+
+    /// The commit `refs/verdicts/<tree>` names, `Some(None)` where there is none, `None` when the forge does not say.
+    fn green_of(&self, tree: &str) -> Option<Option<String>> {
         if tree.is_empty() {
-            return None;
+            return Some(None);
         }
         let spec = format!("refs/verdicts/{tree}");
         let (code, out) = self.gitq_capture(&["ls-remote", "origin", &spec]);
-        if code != 0 {
-            return None;
-        }
-        let sha = out
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().next())
-            .unwrap_or("")
-            .to_owned();
-        if sha.is_empty() {
-            None
-        } else {
-            Some(sha)
-        }
+        (code == 0).then(|| out.split_whitespace().next().map(str::to_owned))
     }
 }
 

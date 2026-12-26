@@ -827,6 +827,23 @@ pub fn batch_red(runs: &[Run], workflows: &[String]) -> bool {
     newest_red(runs, workflows, of_a_batch_or_main)
 }
 
+/// Whether the queue's checks of `sha` were red after those of a commit with the runs `green` were not: a workflow whose
+/// newest run is red, and newer than its run there. `None`: the forge does not say.
+pub fn red_since(
+    api: &dyn Api,
+    repo: &RepoId,
+    sha: &str,
+    green: &[Run],
+    workflows: &[String],
+) -> Option<bool> {
+    let runs = runs_on(api, repo, sha)?;
+    let before = newest(green, workflows, of_a_batch_or_main);
+    let later = |r: &Run| before.get(&r.workflow).is_none_or(|b| r.id > b.id);
+    Some(newest_red(&runs, workflows, |r| {
+        of_a_batch_or_main(r) && later(r)
+    }))
+}
+
 /// The other side of [`batch_red`]: the last such run of every gating workflow is a success.
 pub fn batch_green(runs: &[Run], workflows: &[String]) -> bool {
     let newest = newest(runs, workflows, of_a_batch_or_main);

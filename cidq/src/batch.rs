@@ -954,6 +954,16 @@ impl<'a> Batch<'a> {
     }
 }
 
+/// The batches under `refs` which have this very tree.
+pub(crate) fn batches_of_tree(git: &Git, refs: &str, tree: &str) -> Vec<String> {
+    let (_, out) = git.capture(&["for-each-ref", "--format=%(tree) %(objectname)", refs]);
+    out.lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(of, _)| *of == tree)
+        .map(|(_, sha)| sha.to_owned())
+        .collect()
+}
+
 /// `gitq` of the shell: no machine configuration (`GIT_CONFIG_COUNT=0`, `GIT_CONFIG_SYSTEM=/dev/null`,
 /// so a plain fetch is not routed to a lagging local copy) and the forge credential as
 /// `-c http.extraHeader=Authorization: token <token>`. The token is never logged; with an empty token no
