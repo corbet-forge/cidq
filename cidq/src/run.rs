@@ -44,6 +44,8 @@ const TIMEOUT_REFS: &str = "refs/queue-timeouts";
 const QUEUE_WORKFLOW: &str = "queue.yml";
 /// Where a fetch puts the branches of the batches.
 const BATCHES_HERE: &str = "refs/remotes/origin/queue-batch/";
+/// And main.
+const MAIN_HERE: &str = "refs/remotes/origin/main";
 
 /// The queue run which made the batch ref `queue-batch/<run id>-<seq>`; `None` for a ref of another
 /// shape. The digits are the whole name either side of the dash: a numeric branch name alone, a seq
@@ -1669,7 +1671,7 @@ impl<'a> QueueRun<'a> {
         let tree = self.tree_of(&sha);
         let vref = self
             .verdict_ref(&tree)
-            .filter(|green| !self.a_batch_was_not_green_since(&tree, green));
+            .filter(|green| !self.was_not_green_since(&tree, green));
         if let Some(left) = self.state.red_main_tries {
             // What was red on this very main is red on it still.
             if self.tried_ref(&tree).is_some_and(|v| self.batch_red(&v)) {
@@ -2375,19 +2377,21 @@ impl<'a> QueueRun<'a> {
         false
     }
 
-    /// Whether the checks of a batch whose branch is still there, as of the last fetch, were anything but green on this
-    /// tree after those of `green`.
+    /// Whether the checks of a batch whose branch is still there, or of a commit of main, as of the last fetch, were
+    /// anything but green on this tree after those of `green`.
     /// Where the forge does not say, the tree is checked again.
-    fn a_batch_was_not_green_since(&self, tree: &str, green: &str) -> bool {
-        let Some(batches) = crate::batch::batches_of_tree(&self.git, BATCHES_HERE, tree) else {
+    fn was_not_green_since(&self, tree: &str, green: &str) -> bool {
+        let Some(checked) =
+            crate::batch::checked_with_tree(&self.git, BATCHES_HERE, MAIN_HERE, tree)
+        else {
             return true;
         };
-        !batches.is_empty()
+        !checked.is_empty()
             && ci::runs_on(&*self.api, &self.repo, green).is_none_or(|runs| {
                 let list = self.cfg.ci_list();
                 let later =
-                    |b: &String| ci::not_green_since(&*self.api, &self.repo, b, &runs, &list);
-                batches.iter().any(|b| later(b) != Some(false))
+                    |c: &String| ci::not_green_since(&*self.api, &self.repo, c, &runs, &list);
+                checked.iter().any(|c| later(c) != Some(false))
             })
     }
 

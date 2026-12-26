@@ -5891,6 +5891,53 @@ fn a_red_counts_before_an_old_green_which_cannot_be_deleted() {
     }
 }
 
+/// An entry lands on the green of another commit with its tree, and main's own checks of it are red, or cannot be read. Taken
+/// out of main and pushed again it is checked again, once: a red rejects it, a green is the newest word.
+#[test]
+fn what_was_red_on_main_does_not_come_back_on_an_older_green() {
+    for (on_main, says) in [
+        ("failure", REAL_FAIL),
+        ("cancelled", REAL_FAIL),
+        ("cancelled", "green"),
+        ("unreadable", "green"),
+    ] {
+        let f = Fixture::new();
+        let mut script = Script::default();
+        let (old, verdict) = green_before(&f, &mut script, false);
+        script.runs.push(main_run(&f, 8, "success"));
+        let (clock, sink) = (FakeClock::new(), TestSink::default());
+        let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &f.lander("ok")));
+        answer_by_entries(&sink, &forge, move |_| says);
+        drain(&mut q, &f, None);
+        assert!(landed(&f, "a"), "{}", sink.joined());
+        assert!(batches(&sink).len() == 1 && forge.with(|s| s.dispatches.is_empty()));
+
+        let bad = f.origin_ref("refs/heads/main").unwrap();
+        assert_ne!(bad, old);
+        let main = |tree: &str, on: &str, what: &str, to: &str| {
+            let new = git_in(&f.work, &["commit-tree", tree, "-p", on, "-m", what]);
+            git_in(&f.work, &["push", "-q", "origin", &format!("{new}:{to}")]);
+            new
+        };
+        let tree = verdict.trim_start_matches("refs/verdicts/");
+        let back = main(&format!("{bad}~1^{{tree}}"), &bad, "out", "refs/heads/main");
+        forge.with(|s| {
+            match on_main {
+                "unreadable" => s.runs_unreadable_sha = Some(bad.clone()),
+                called => s.runs.push(run_json(900, "ci.yml", called, "main", &bad)),
+            }
+            s.runs
+                .push(run_json(901, "ci.yml", "success", "main", &back));
+        });
+        main(tree, &back, "again", "refs/heads/queue/again");
+        drain(&mut next_run(&f, &forge, &sink, &clock, 5001, 20), &f, None);
+        let checks = forge.with(|s| s.dispatches.len());
+        assert_eq!(checks, 1, "{on_main} {says}: {}", sink.joined());
+        assert_eq!(landed(&f, "again"), says == "green", "{}", sink.joined());
+        assert_eq!(rejected(&f, "again"), says != "green", "{}", sink.joined());
+    }
+}
+
 /// The returned file says which read of the forge by git fails from then on: `all`, or the n-th alone.
 fn git_goes_deaf(f: &Fixture) -> PathBuf {
     let (file, reader) = (f.root.join("deaf"), f.root.join("upload-pack.sh"));

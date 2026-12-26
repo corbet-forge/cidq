@@ -647,6 +647,49 @@ fn a_red_batch_of_the_tree_counts_before_an_older_green() {
     }
 }
 
+/// The tree landed on the older green, main's own checks of it were red, and it was taken out of main again: when it comes
+/// back, no branch of a batch tells of that red, but the commit of main does.
+#[test]
+fn a_red_on_a_commit_of_main_counts_before_an_older_green_of_its_tree() {
+    for (listed, code, said) in [
+        (json!([[9, "failure"]]), 1, "'not green'"),
+        (json!([[9, "cancelled"]]), 1, "'not green'"),
+        (json!([[4, "failure"]]), 0, ""),
+        (json!([[9, "failure"], [11, "success"]]), 0, ""),
+        (json!([]), 0, ""),
+        (Value::Null, 4, "'unreadable'"),
+    ] {
+        let fx = Fixture::new();
+        let work = fx.root.join("work");
+        let commit = |tree: &str, on: &str, what: &str| {
+            git_in(&work, &["commit-tree", tree, "-p", on, "-m", what])
+        };
+        let bad = commit(&fx.tree_b2, &fx.c3, "landed");
+        let back = commit(&format!("{}^{{tree}}", fx.c3), &bad, "taken out");
+        let again = commit(&fx.tree_b2, &back, "again");
+        let main = format!("{back}:refs/heads/main");
+        let batch = format!("{again}:refs/heads/queue-batch/20-1");
+        git_in(&work, &["push", "-q", &fx.url(), &main, &batch]);
+        let of = |r: &Value| {
+            let (id, status) = (r[0].as_u64().unwrap(), r[1].as_str().unwrap());
+            run_json(id, "ci.yml", status, "main", &bad)
+        };
+        let of_bad = match listed.as_array() {
+            Some(runs) => json!(runs.iter().map(of).collect::<Vec<_>>()),
+            None => json!(500),
+        };
+        let green = run_json(5, "ci.yml", "success", "queue-batch/1-1", &fx.v2);
+        let all = json!({
+            again.as_str(): [], fx.b2.as_str(): [], fx.v2.as_str(): [green], bad.as_str(): of_bad,
+        });
+        let forge = Forge::start(&fx.root, &json!({"token": TOKEN, "runs": all}));
+        let out = land(&fx, &forge, &again, &[]);
+        assert_eq!(out.code, Some(code), "{listed}: {}", out.stderr);
+        assert!(out.stderr.contains(said), "{listed}: {}", out.stderr);
+        assert_eq!(fx.main_tip() == again, code == 0, "{listed}");
+    }
+}
+
 /// Of several batches with the tree each one is asked, before and behind the one which is to land.
 #[test]
 fn every_batch_of_the_tree_is_asked_for_a_later_red() {

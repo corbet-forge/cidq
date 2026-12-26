@@ -954,15 +954,30 @@ impl<'a> Batch<'a> {
     }
 }
 
-/// The batches under `refs` which have this very tree. `None`: git cannot read them.
-pub(crate) fn batches_of_tree(git: &Git, refs: &str, tree: &str) -> Option<Vec<String>> {
-    let (code, out) = git.capture(&["for-each-ref", "--format=%(tree) %(objectname)", refs]);
-    let of_tree = out
-        .lines()
-        .filter_map(|l| l.split_once(' '))
-        .filter(|(of, _)| *of == tree)
-        .map(|(_, sha)| sha.to_owned());
-    (code == 0).then(|| of_tree.collect())
+/// The commits the queue or main may have checked with this very tree: the batches under `refs`, and all of `main`, also
+/// one whose change was taken out again. `None`: git cannot read them.
+pub(crate) fn checked_with_tree(
+    git: &Git,
+    refs: &str,
+    main: &str,
+    tree: &str,
+) -> Option<Vec<String>> {
+    let batches = ["for-each-ref", "--format=%(tree) %(objectname)", refs];
+    let landed = ["log", "--no-show-signature", "--format=%T %H", main, "--"];
+    let mut found = Vec::new();
+    for ask in [&batches[..], &landed[..]] {
+        let (code, out) = git.capture(ask);
+        if code != 0 {
+            return None;
+        }
+        let of_tree = out
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .filter(|(of, _)| *of == tree)
+            .map(|(_, sha)| sha.to_owned());
+        found.extend(of_tree);
+    }
+    Some(found)
 }
 
 /// `gitq` of the shell: no machine configuration (`GIT_CONFIG_COUNT=0`, `GIT_CONFIG_SYSTEM=/dev/null`,
@@ -1082,22 +1097,27 @@ fn run_shell_capture(dir: &Option<std::path::PathBuf>, cmd: &str) -> (i32, Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{batches_of_tree, error_line, in_lane};
+    use super::{checked_with_tree, error_line, in_lane};
     use crate::gitproc::Git;
 
-    /// Batches which git cannot read are not the same as no batches.
+    /// Batches or a main which git cannot read are not the same as none.
     #[test]
-    fn a_batch_git_cannot_read_is_not_overlooked() {
+    fn a_batch_or_a_main_git_cannot_read_is_not_overlooked() {
         let dir = tempfile::tempdir().unwrap();
         let git = Git::in_dir(dir.path());
         assert_eq!(git.run(&["init", "-q"]), 0);
         let refs = "refs/remotes/origin/queue-batch/";
         let tree = "a".repeat(40);
-        assert_eq!(batches_of_tree(&git, refs, &tree), Some(Vec::new()));
+        let look = |main: &str| checked_with_tree(&git, refs, main, &tree);
+        assert_eq!(look("main"), None);
+        let who = ["-c", "user.name=t", "-c", "user.email=t@invalid"];
+        let commit = ["commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "c"];
+        assert_eq!(git.run(&[&who[..], &commit[..]].concat()), 0);
+        assert_eq!(look("HEAD"), Some(Vec::new()));
         let lost = dir.path().join(".git").join(refs).join("1-1");
         std::fs::create_dir_all(lost.parent().unwrap()).unwrap();
         std::fs::write(&lost, format!("{}\n", "b".repeat(40))).unwrap();
-        assert_eq!(batches_of_tree(&git, refs, &tree), None);
+        assert_eq!(look("HEAD"), None);
     }
 
     #[test]

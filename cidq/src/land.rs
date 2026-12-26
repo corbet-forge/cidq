@@ -15,7 +15,7 @@
 //! Exit codes of both: 0 landed (or already landed), 3 main moved (not a fast-forward: the queue rebuilds), 1 refused or
 //! anything else. `land` alone: 4 the forge did not say how the runs are. A failed git command ends the run with git's own
 //! exit code.
-use crate::batch::batches_of_tree;
+use crate::batch::checked_with_tree;
 use crate::ci;
 use crate::gitproc::{code_of, Git};
 use crate::landcheck;
@@ -425,21 +425,21 @@ fn run(env: &LandEnv, sha: &str, work: &Path) -> Result<i32, i32> {
             {
                 state = judge(&*api, &repo, fetched, &wanted, None);
                 fetched.clone_into(&mut judged);
-                // A batch with this tree whose checks were not green after that is the later word; where they were red its
-                // branch stays while the green does. Another branch may hold the very commit which is to land.
+                // A batch with this tree, or a commit of main, whose checks were not green after that is the later word; the
+                // branch of a red batch stays while the green does. Another branch may hold the very commit which is to land.
                 if state == Judged::Green {
                     let green = ci::runs_on(&*api, &repo, fetched);
-                    let later = |batch: &String| {
-                        ci::not_green_since(&*api, &repo, batch, green.as_ref()?, &wanted)
+                    let later = |commit: &String| {
+                        ci::not_green_since(&*api, &repo, commit, green.as_ref()?, &wanted)
                     };
-                    match batches_of_tree(&git, "refs/remotes/batch/", tree) {
+                    match checked_with_tree(&git, "refs/remotes/batch/", "refs/heads/main", tree) {
                         None => state = Judged::Unreadable,
                         Some(same) => {
-                            for batch in same {
-                                let later = later(&batch);
+                            for commit in same {
+                                let later = later(&commit);
                                 if later != Some(false) {
                                     state = later.map_or(Judged::Unreadable, |_| Judged::NotGreen);
-                                    judged = batch;
+                                    judged = commit;
                                     break;
                                 }
                             }
