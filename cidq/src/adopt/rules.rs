@@ -20,8 +20,6 @@ pub struct Rules {
     pub ignored_contexts: Vec<String>,
     /// Statuses the head of main must hold as `success` before anything is put on it.
     pub main_contexts: Vec<String>,
-    /// The most files one proposal may change.
-    pub max_files: usize,
     /// The age up to which a backup stamp counts.
     pub max_backup_age_hours: u64,
     /// Every directory below `root` whose images may move by themselves, with the stamp files of its backups (none: the
@@ -34,12 +32,11 @@ impl Rules {
     /// Parse the file; every key is required except `major`, and an unknown key is an error.
     pub fn parse(text: &str) -> Result<Self, String> {
         let table: toml::Table = text.parse().map_err(|e| format!("rules: {e}"))?;
-        const KEYS: [&str; 8] = [
+        const KEYS: [&str; 7] = [
             "root",
             "proposal_contexts",
             "ignored_contexts",
             "main_contexts",
-            "max_files",
             "max_backup_age_hours",
             "apps",
             "major",
@@ -104,7 +101,6 @@ impl Rules {
             proposal_contexts,
             ignored_contexts: strings(table.get("ignored_contexts"), "ignored_contexts")?,
             main_contexts,
-            max_files: usize::try_from(number("max_files")?).map_err(|e| e.to_string())?,
             max_backup_age_hours: number("max_backup_age_hours")?,
             apps,
             majors,
@@ -159,11 +155,7 @@ pub fn step(old: &Image, new: &Image, majors: &[Major]) -> Result<(), String> {
         return Err(format!("another image: {} to {}", old.name, new.name));
     }
     if old.tag == new.tag {
-        return if old.digest == new.digest {
-            at("nothing changed")
-        } else {
-            Ok(())
-        };
+        return at("no new tag");
     }
     let (Some((a, shape_a)), Some((b, shape_b))) = (version(&old.tag), version(&new.tag)) else {
         return at("the tag is not a version");

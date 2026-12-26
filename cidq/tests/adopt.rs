@@ -42,6 +42,7 @@ struct Fake {
     /// What Flux answers after the commit is on main.
     after: Cell<Option<bool>>,
     first_main: String,
+    apps: Vec<&'static str>,
 }
 
 impl Forge for Fake {
@@ -73,21 +74,25 @@ impl World for Fake {
     fn kustomizations(&self) -> Result<Vec<Kustomization>, String> {
         let main = git(&self.origin, &["rev-parse", "main"]);
         let applied = main != self.first_main;
-        Ok(vec![Kustomization {
-            id: "ns/a".into(),
-            path: "apps/a".into(),
-            ready: if applied {
-                self.after.get()
-            } else {
-                self.ready.get()
-            },
-            suspended: false,
-            revision: if applied && self.after.get() == Some(true) {
-                "two".into()
-            } else {
-                "one".into()
-            },
-        }])
+        Ok(self
+            .apps
+            .iter()
+            .map(|app| Kustomization {
+                id: format!("ns/{app}"),
+                path: format!("apps/{app}"),
+                ready: if applied {
+                    self.after.get()
+                } else {
+                    self.ready.get()
+                },
+                suspended: false,
+                revision: if applied && self.after.get() == Some(true) {
+                    "two".into()
+                } else {
+                    "one".into()
+                },
+            })
+            .collect())
     }
     fn pause(&self) {
         panic!("the run waits: {:?}", self.after.get());
@@ -110,6 +115,11 @@ fn write(dir: &Path, path: &str, text: &str) {
 
 /// main holds one app; `change` makes the proposal's commit on a branch from it.
 fn case(change: impl Fn(&Path)) -> Case {
+    case_with("apps/a/spare.yaml", change)
+}
+
+/// As [`case`], with one more manifest at `extra` on main.
+fn case_with(extra: &str, change: impl Fn(&Path)) -> Case {
     let dir = tempfile::tempdir().unwrap();
     let origin = dir.path().join("origin.git");
     let work = dir.path().join("work");
@@ -125,7 +135,8 @@ fn case(change: impl Fn(&Path)) -> Case {
     git(&work, &["config", "commit.gpgsign", "true"]);
     write(&work, "apps/a/deployment.yaml", &manifest("1.2.0", OLD));
     write(&work, "apps/a/two.yaml", &manifest("2.0.0", OLD));
-    write(&work, "apps/a/external-secrets.yaml", "a: 1\n");
+    write(&work, extra, &manifest("1.2.0", OLD));
+    write(&work, "apps/a/app-secret.yaml", "a: 1\n");
     write(
         &work,
         "apps/a/sealed.yaml",
@@ -162,7 +173,7 @@ fn case(change: impl Fn(&Path)) -> Case {
         .as_secs();
     std::fs::write(&stamp, format!("{at}\n")).unwrap();
     let rules = Rules::parse(&format!(
-        "root = \"apps/\"\nproposal_contexts = [\"check / lint (pull_request)\", \"check / render (pull_request)\"]\nignored_contexts = [\"check / signatures (pull_request)\"]\nmain_contexts = [\"check / lint (push)\", \"check / render (push)\"]\nmax_files = 1\nmax_backup_age_hours = 26\n[apps]\na = [\"{}\"]\n",
+        "root = \"apps/\"\nproposal_contexts = [\"check / lint (pull_request)\", \"check / render (pull_request)\"]\nignored_contexts = [\"check / signatures (pull_request)\"]\nmain_contexts = [\"check / lint (push)\", \"check / render (push)\"]\nmax_backup_age_hours = 26\n[apps]\na = [\"{}\"]\n",
         stamp.display()
     ))
     .unwrap();
@@ -201,6 +212,7 @@ fn case(change: impl Fn(&Path)) -> Case {
         ready: Cell::new(Some(true)),
         after: Cell::new(Some(true)),
         first_main,
+        apps: vec!["a"],
     };
     let settings = Settings {
         rules,
@@ -299,7 +311,7 @@ fn main_that_moved_elsewhere_keeps_its_change() {
 #[test]
 fn what_is_not_an_image_line_is_refused() {
     type Edit = (&'static str, &'static str, fn(&Path));
-    let edits: [Edit; 8] = [
+    let edits: [Edit; 10] = [
         ("another line too", "a change outside an image line", |w| {
             write(
                 w,
@@ -332,14 +344,24 @@ fn what_is_not_an_image_line_is_refused() {
             write(w, ".forgejo/workflows/x.yml", "a: 1\n")
         }),
         ("a secret file", "a key or secret file", |w| {
-            write(w, "apps/a/external-secrets.yaml", "a: 2\n")
+            write(w, "apps/a/app-secret.yaml", "a: 2\n")
         }),
         ("a key file", "added, removed", |w| {
             write(w, "allowed-signers.gpg.txt", "x\n")
         }),
-        ("two files", "at most 1 may change", |w| {
-            write(w, "apps/a/deployment.yaml", &manifest("1.3.0", NEW));
-            write(w, "apps/a/two.yaml", &manifest("1.3.0", NEW));
+        ("a removed file", "added, removed", |w| {
+            std::fs::remove_file(w.join("apps/a/two.yaml")).unwrap()
+        }),
+        ("a renamed file", "added, removed", |w| {
+            std::fs::rename(w.join("apps/a/two.yaml"), w.join("apps/a/three.yaml")).unwrap()
+        }),
+        ("another mode", "added, removed", |w| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                w.join("apps/a/two.yaml"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
         }),
     ];
     for (what, reason, edit) in edits {
@@ -386,7 +408,6 @@ fn versions() {
         ("v0.16.84", "v0.16.87"),
         ("3.22", "3.25"),
         ("9.2.1-alpine3.24", "9.2.1-alpine3.25"),
-        ("latest", "latest"),
     ];
     for (a, b) in ok {
         cidq::adopt::rules::step(&image(a, OLD), &image(b, NEW), &[])
@@ -398,6 +419,8 @@ fn versions() {
         ("v5.12.0", "v6.0.1"),
         ("1.2.0", "1.3.0-rc1"),
         ("latest", "stable"),
+        ("latest", "latest"),
+        ("1.2.0", "1.2.0"),
         ("1.2.0-alpine", "1.3.0"),
     ];
     for (a, b) in not {
@@ -556,9 +579,9 @@ fn flux_answers_are_read() {
 
 #[test]
 fn the_rules_refuse_what_they_do_not_know() {
-    let base = "root = \"m/\"\nproposal_contexts = [\"l\"]\nignored_contexts = []\nmain_contexts = [\"l\"]\nmax_files = 1\nmax_backup_age_hours = 1\n[apps]\n";
+    let base = "root = \"m/\"\nproposal_contexts = [\"l\"]\nignored_contexts = []\nmain_contexts = [\"l\"]\nmax_backup_age_hours = 1\n[apps]\n";
     assert!(Rules::parse(base).is_ok());
-    assert!(Rules::parse(&base.replace("max_files = 1\n", "")).is_err());
+    assert!(Rules::parse(&base.replace("max_backup_age_hours = 1\n", "")).is_err());
     assert!(Rules::parse(&format!("surprise = 1\n{base}")).is_err());
     assert!(
         Rules::parse(&base.replace("proposal_contexts = [\"l\"]", "proposal_contexts = []"))
@@ -584,11 +607,10 @@ fn a_main_head_nobody_signed_gets_no_signature_on_top() {
 #[test]
 fn every_step_is_judged_also_when_two_arrive_at_one_image() {
     // deployment.yaml comes from 1.2.0 (a major), two.yaml is on 2.x already; the second must not hide the first
-    let mut c = case(|w| {
+    let c = case(|w| {
         write(w, "apps/a/deployment.yaml", &manifest("2.1.0", NEW));
         write(w, "apps/a/two.yaml", &manifest("2.1.0", NEW));
     });
-    c.settings.rules.max_files = 2;
     assert!(why(&c).contains("a major version"), "{}", why(&c));
     refused(&c, "the major of one file");
 }
@@ -623,5 +645,43 @@ fn files_that_may_not_change_are_refused_by_name_or_content() {
         });
         assert!(why(&c).contains(reason), "{path}: {}", why(&c));
         refused(&c, path);
+    }
+}
+
+#[test]
+fn several_files_of_several_apps_land_as_one_commit_that_lists_them_app_by_app() {
+    let mut c = case(|w| {
+        write(w, "apps/a/deployment.yaml", &manifest("1.3.0", NEW));
+        write(w, "apps/b/deployment.yaml", &manifest("1.3.0", NEW));
+    });
+    c.settings.rules.apps.insert("b".into(), Vec::new());
+    // both apps are applied by the one Kustomization of the fake, b needs its own
+    c.fake.apps = vec!["a", "b"];
+    assert_eq!(run(&c), Outcome::Done);
+    let message = git(&c.origin, &["log", "-1", "--format=%B", "main"]);
+    let step = format!("  docker.io/o/a: 1.2.0@{OLD} -> 1.3.0@{NEW}");
+    assert!(
+        message.contains(&format!("a:\n{step}\n\nb:\n{step}\n")),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_secrets_path_is_refused_and_a_name_that_only_mentions_secrets_is_not() {
+    for (path, refused_as_secret) in [
+        ("apps/a/secrets/x.yaml", true),
+        ("apps/a/secret.yaml", true),
+        ("apps/a/db.enc.yaml", true),
+        ("apps/a/signing-key.yaml", true),
+        ("apps/a/Deployment-external-secrets.yaml", false),
+        ("apps/a/valkey.yaml", false),
+    ] {
+        let c = case_with(path, move |w| write(w, path, &manifest("1.3.0", NEW)));
+        assert_eq!(
+            why(&c).contains("a key or secret file"),
+            refused_as_secret,
+            "{path}: {}",
+            why(&c)
+        );
     }
 }

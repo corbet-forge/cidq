@@ -11,7 +11,8 @@ pub struct Change {
     /// The tree to commit.
     pub tree: String,
     pub files: Vec<String>,
-    pub images: BTreeSet<Image>,
+    /// What moved, as (app, old image, new image).
+    pub moved: BTreeSet<(String, Image, Image)>,
 }
 
 /// The app of a path: the directory below the root.
@@ -30,6 +31,21 @@ fn blob(git: &Git, tree: &str, path: &str) -> Result<String, String> {
         return Err(format!("{path}: not plain text"));
     }
     Ok(text)
+}
+
+/// A file below a directory of secrets, or one whose name says it holds a secret or a key. A name that only mentions
+/// secrets (the manifests of a secrets operator) is judged by its content and its lines like any other.
+fn secret_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let (dirs, file) = lower.rsplit_once('/').unwrap_or(("", &lower));
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    dirs.split('/').any(|d| d == "secret" || d == "secrets")
+        || file.contains("sops")
+        || file.contains("signers")
+        || ["secret", "secrets", "key", "keys"].contains(&stem)
+        || [".enc", ".secret", ".secrets", "-secret", ".key", "-key"]
+            .iter()
+            .any(|end| stem.ends_with(end))
 }
 
 /// The pairs of images of one file whose every changed line is an image line with nothing else changed on it.
@@ -85,20 +101,17 @@ pub fn check(git: &Git, rules: &Rules, main: &str, head: &str) -> Result<Change,
     let mut fields = raw.split('\0');
     let mut files = Vec::new();
     // Every step is kept: two files may arrive at one image from different ones.
-    let mut steps = BTreeSet::new();
+    let mut moved = BTreeSet::new();
     while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
         let m: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
         let plain = m.len() == 5 && m[0] == "100644" && m[1] == "100644" && m[4] == "M";
         if !plain {
             return Err(format!("{path}: a file added, removed or of another kind"));
         }
-        let lower = path.to_ascii_lowercase();
-        if ["secret", "sops", "signers", "key"]
-            .iter()
-            .any(|w| lower.rsplit('/').next().is_some_and(|f| f.contains(w)))
-        {
+        if secret_path(path) {
             return Err(format!("{path}: a key or secret file"));
         }
+        let lower = path.to_ascii_lowercase();
         if !(lower.ends_with(".yaml") || lower.ends_with(".yml"))
             || app_of(&rules.root, path).is_none()
         {
@@ -111,27 +124,17 @@ pub fn check(git: &Git, rules: &Rules, main: &str, head: &str) -> Result<Change,
         if new.starts_with("# GENERATED") {
             return Err(format!("{path}: a generated file"));
         }
+        let app = app_of(&rules.root, path).unwrap_or_default().to_owned();
         for (a, b) in image_lines(path, &old, &new)? {
-            steps.insert((b, a));
+            moved.insert((app.clone(), a, b));
         }
         files.push(path.to_owned());
     }
     if files.is_empty() {
         return Err("changes nothing on main".into());
     }
-    if files.len() > rules.max_files {
-        return Err(format!(
-            "{} files, at most {} may change at once",
-            files.len(),
-            rules.max_files
-        ));
-    }
-    for (new, old) in &steps {
+    for (_, old, new) in &moved {
         step(old, new, &rules.majors)?;
     }
-    Ok(Change {
-        tree,
-        files,
-        images: steps.into_iter().map(|(new, _)| new).collect(),
-    })
+    Ok(Change { tree, files, moved })
 }

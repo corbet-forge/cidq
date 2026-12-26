@@ -319,8 +319,9 @@ proposal's changes. It does so only when
 - main's head is signed by a key of `ADOPT_TRUSTED_KEYS` and holds every status of `main_contexts`;
 - the proposal's head holds every status of `proposal_contexts` and nothing else but `ignored_contexts` is short of green;
 - every changed file is an existing `.yaml`/`.yml` below `root`, no key, secret or generated file, and every changed line
-  is an `image:` line that differs only in the reference, at most `max_files` files;
-- each new tag is the same image, the same kind of tag, not older, not a new major (unless a `[[major]]` names image and
+  is an `image:` line that differs only in the reference, in any number of files; the commit message lists what moved,
+  app by app;
+- each step is the same image with a new tag, the same kind of tag, not older, not a new major (unless a `[[major]]` names image and
   tag), and the registry names exactly the proposal's digest for it;
 - each app touched is listed under `[apps]`, and each of its backup stamps is younger than `max_backup_age_hours` with no
   `failed/` stamp beside it;
@@ -346,7 +347,6 @@ root = "apps/"
 proposal_contexts = ["check / lint (pull_request)", "check / render (pull_request)"]
 ignored_contexts = ["check / signatures (pull_request)"]
 main_contexts = ["check / lint (push)", "check / render (push)", "check / signatures (push)"]
-max_files = 8
 max_backup_age_hours = 26
 
 [apps]                      # an app that is not listed never moves by itself

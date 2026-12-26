@@ -152,6 +152,25 @@ fn ready_owners(all: &[Kustomization], files: &[String]) -> Result<Vec<Kustomiza
     Ok(owners)
 }
 
+/// The commit message: the proposal's title, then what moved, app by app with both references, so that one app can be
+/// taken back alone.
+fn message(p: &Proposal, change: &Change) -> String {
+    let mut text = format!("{}\n", p.title);
+    let mut last = "";
+    for (app, old, new) in &change.moved {
+        if app != last {
+            text.push_str(&format!("\n{app}:\n"));
+            last = app;
+        }
+        text.push_str(&format!(
+            "  {}: {}@{} -> {}@{}\n",
+            new.name, old.tag, old.digest, new.tag, new.digest
+        ));
+    }
+    text.push_str(&format!("\nAdopted-From: {}@{}\n", p.branch, p.head));
+    text
+}
+
 struct Run<'a> {
     settings: &'a Settings,
     world: &'a dyn World,
@@ -310,7 +329,7 @@ impl Run<'_> {
         }
         let change = check::check(&self.git, rules, main, &p.head)?;
         backups(rules, &change)?;
-        for image in &change.images {
+        for (_, _, image) in &change.moved {
             let found = self.world.digest(&image.name, &image.tag)?;
             if found != image.digest {
                 return Err(format!(
@@ -331,7 +350,7 @@ impl Run<'_> {
         change: &Change,
         owners: &[Kustomization],
     ) -> Result<Option<String>, String> {
-        let message = format!("{}\n\nAdopted-From: {}@{}\n", p.title, p.branch, p.head);
+        let message = message(p, change);
         let gpg = format!("gpg.program={}", self.settings.gpg);
         let key = format!("-S{}", self.settings.signing_key);
         let (rc, sha) = self.git.capture(&[
