@@ -1053,8 +1053,8 @@ impl<'a> QueueRun<'a> {
         }
     }
 
-    /// A rejected entry's ref goes once its work is kept somewhere else, or once a later commit of its topic is on
-    /// main; else it stays, however old.
+    /// A rejected entry's ref goes once its work is kept somewhere else, or once a later commit of its topic which
+    /// changes at least the same files is on main; else it stays, however old.
     fn cleanup_rejected(&self) {
         if self.batch.fetch() != 0 {
             return;
@@ -1063,9 +1063,9 @@ impl<'a> QueueRun<'a> {
         for (name, sha) in self.rejected() {
             if self.kept_elsewhere(&name, &sha) {
                 self.delete_rejected(&name, &sha, "its work is on main or on another branch");
-            } else if let Some((_, tip)) = landed
+            } else if let Some((_, _, tip)) = landed
                 .iter()
-                .find(|(topic, tip)| *topic == name && self.replaces(tip, &sha))
+                .find(|(topic, base, tip)| *topic == name && self.replaces(base, tip, &sha))
             {
                 let why = format!("{tip} of the same topic is on main");
                 self.delete_rejected(&name, &sha, &why);
@@ -1089,8 +1089,8 @@ impl<'a> QueueRun<'a> {
             .collect()
     }
 
-    /// The entries main took by a merge of the queue: topic and the commit handed in.
-    fn landed_by_merge(&self) -> Vec<(String, String)> {
+    /// The entries main took by a merge of the queue: topic, the main commit merged into and the commit handed in.
+    fn landed_by_merge(&self) -> Vec<(String, String, String)> {
         let (code, out) = self
             .git
             .capture(&["log", "--merges", "--format=%P%x09%s", MAIN_HERE]);
@@ -1101,14 +1101,16 @@ impl<'a> QueueRun<'a> {
             .filter_map(|line| line.split_once('\t'))
             .filter_map(|(parents, subject)| {
                 let topic = subject.strip_prefix("queue: ")?;
-                let tip = parents.split(' ').nth(1)?;
-                Some((topic.to_owned(), tip.to_owned()))
+                let (base, tip) = parents.split_once(' ')?;
+                Some((topic.to_owned(), base.to_owned(), tip.to_owned()))
             })
             .collect()
     }
 
-    /// Whether `tip`, on main now, was written after the rejected `sha` and is no part of it.
-    fn replaces(&self, tip: &str, sha: &str) -> bool {
+    /// Whether `tip`, on main now and brought there onto `base`, was written after the rejected `sha`, is no part of
+    /// it, and changes every file `sha` changes. A name used again for other work, or only a part handed in again,
+    /// replaces nothing.
+    fn replaces(&self, base: &str, tip: &str, sha: &str) -> bool {
         let written = |commit: &str| {
             let (code, out) = self.git.capture(&["log", "-1", "--format=%ct", commit]);
             (code == 0)
@@ -1119,17 +1121,36 @@ impl<'a> QueueRun<'a> {
             .git
             .succeeds(&["merge-base", "--is-ancestor", tip, sha])
             && matches!((written(tip), written(sha)), (Some(new), Some(old)) if new > old)
+            && matches!(
+                (self.files_changed(MAIN_HERE, sha), self.files_changed(base, tip)),
+                (Some(old), Some(new)) if !old.is_empty() && old.is_subset(&new)
+            )
+    }
+
+    /// The files `tip` changed since it parted from `base`; `None` where git cannot say.
+    fn files_changed(&self, base: &str, tip: &str) -> Option<std::collections::BTreeSet<String>> {
+        let range = format!("{base}...{tip}");
+        let (code, out) =
+            self.git
+                .capture(&["diff", "--name-only", "--no-renames", "-z", &range, "--"]);
+        (code == 0).then(|| {
+            out.split('\0')
+                .map(str::trim_end)
+                .filter(|file| !file.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
     }
 
     /// The entries of a batch which landed replace what was rejected under their names before.
-    fn drop_replaced(&self, entries: &[String], built: &[Option<String>]) {
+    fn drop_replaced(&self, base: &str, entries: &[String], built: &[Option<String>]) {
         for (name, sha) in self.rejected() {
             let tip = entries
                 .iter()
                 .zip(built)
                 .find(|(entry, _)| **entry == name)
                 .and_then(|(_, tip)| tip.as_deref());
-            if let Some(tip) = tip.filter(|tip| self.replaces(tip, &sha)) {
+            if let Some(tip) = tip.filter(|tip| self.replaces(base, tip, &sha)) {
                 let why = format!("{tip} of the same topic is on main");
                 self.delete_rejected(&name, &sha, &why);
             }
@@ -2179,7 +2200,7 @@ impl<'a> QueueRun<'a> {
                 if self.refresh() {
                     self.batch.landed_cleanup_at(&kept, &built);
                     self.fold_refused(&mut out);
-                    self.drop_replaced(&kept, &built);
+                    self.drop_replaced(&base, &kept, &built);
                 }
                 out.kept.extend(kept.iter().cloned());
                 return out;

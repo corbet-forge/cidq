@@ -1143,6 +1143,75 @@ fn a_rejected_ref_stays_for_its_indentation_and_goes_when_its_successor_lands() 
     assert!(sink.joined().contains(&nested), "{}", sink.joined());
 }
 
+/// A successor replaces a rejected entry only where it changes every file that one changed.
+#[test]
+fn a_successor_replaces_only_what_it_covers() {
+    for (case, next, goes) in [
+        ("same files", &["x.txt", "y.txt"][..], true),
+        ("superset", &["x.txt", "y.txt", "z.txt"][..], true),
+        ("one file missing", &["x.txt"][..], false),
+        ("the name used again", &["z.txt"][..], false),
+    ] {
+        let f = Fixture::new();
+        let commit = |files: &[&str], text: &str, tick: u32| {
+            git_in(&f.work, &["checkout", "-q", "-B", "side", "origin/main"]);
+            for file in files {
+                write(&f.work.join(file), text);
+            }
+            git_in(&f.work, &["add", "-A"]);
+            let date = format!("2024-01-01T00:00:{tick:02} +0000");
+            git_in_env(
+                &f.work,
+                &["commit", "-q", "-m", text],
+                &[("GIT_COMMITTER_DATE", &date)],
+            );
+            let tip = git_in(&f.work, &["rev-parse", "HEAD"]);
+            git_in(&f.work, &["checkout", "-q", "main"]);
+            tip
+        };
+        let old = commit(&["x.txt", "y.txt"], "old\n", 1);
+        let to = format!("{old}:refs/heads/queue-rejected/topic");
+        git_in(&f.work, &["push", "-q", "origin", &to]);
+        let new = commit(next, "new\n", 2);
+        git_in(
+            &f.work,
+            &["merge", "-q", "--no-ff", "-m", "queue: topic", &new],
+        );
+        git_in(&f.work, &["push", "-q", "origin", "main"]);
+        let (clock, sink) = (FakeClock::new(), TestSink::default());
+        let (mut q, _) = queue_run(&f, Script::default(), &sink, &clock, cfg_for(&f, "true"));
+        cleanup_all(&mut q);
+        let there = f.origin_ref("refs/heads/queue-rejected/topic");
+        assert_eq!(there.is_none(), goes, "{case}: {}", sink.joined());
+    }
+}
+
+/// The landing itself replaces too, without a merge commit to tell of it.
+#[test]
+fn a_landing_takes_the_rejected_predecessor_with_it() {
+    let f = Fixture::new();
+    git_in(&f.work, &["checkout", "-q", "-B", "side", "origin/main"]);
+    write(&f.work.join("a.txt"), "old\n");
+    git_in(&f.work, &["add", "-A"]);
+    git_in_env(
+        &f.work,
+        &["commit", "-q", "-m", "old"],
+        &[("GIT_COMMITTER_DATE", "2000-01-01T00:00:00 +0000")],
+    );
+    let spec = "HEAD:refs/heads/queue-rejected/a";
+    git_in(&f.work, &["push", "-q", "origin", spec]);
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    f.add_queue("a", "a.txt", 1);
+    let (clock, sink) = (FakeClock::new(), TestSink::default());
+    let cfg = cfg_for(&f, &f.lander("ok"));
+    let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
+    answer_by_entries(&sink, &forge, |_| "green");
+    let _ = q.round(&["a".to_owned()]);
+    assert!(landed(&f, "a"), "{}", sink.joined());
+    let there = f.origin_ref("refs/heads/queue-rejected/a");
+    assert_eq!(there, None, "{}", sink.joined());
+}
+
 /// A rejected ref goes when its work is on main, the same commit or the same change; one which is nowhere else stays.
 #[test]
 fn a_rejected_ref_goes_once_its_work_is_kept_elsewhere_and_not_before() {
