@@ -1770,11 +1770,7 @@ fn a_conflict_the_generator_cannot_resolve_for_the_network_rejects_nobody() {
 /// Ended by a signal, itself or a program under its shell: nothing is told about any entry.
 #[test]
 fn a_generator_ended_by_a_signal_rejects_nobody() {
-    for (body, named) in [
-        ("kill -9 $$", "signal 9"),
-        ("exit 143", "signal 15"),
-        ("/nonexistent-generator-program", "could not be started"),
-    ] {
+    for (body, named) in [("kill -9 $$", "signal 9"), ("exit 143", "signal 15")] {
         let f = queued_fixture(&[("x", "gen/x")]);
         let (mut cfg, runs) = counted_generator(&f, body);
         cfg.generator_lane = "gen/".to_owned();
@@ -1802,4 +1798,55 @@ fn a_real_error_beside_a_cache_warning_is_the_entrys() {
     let kept = b.build(&entries(&["one/x", "one/y"]));
     assert_eq!(kept, entries(&["one/y"]), "{}", sink.joined());
     assert!(f.origin_ref("refs/heads/queue-rejected/one/x").is_some());
+}
+
+/// An entry which breaks a command of the generator is rejected; where main's does not start either, nobody is.
+#[test]
+fn a_command_which_is_not_there_is_the_entrys_only_where_main_has_it() {
+    let f = queued_fixture(&[("x", "gen/x"), ("y", "one/y")]);
+    let body =
+        "[ ! -e x.rule ] || { /nonexistent-generator-program; exit $?; }\necho fresh > count.txt";
+    let (mut cfg, _) = counted_generator(&f, body);
+    cfg.generator_lane = "gen/".to_owned();
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, cfg);
+    let kept = b.build(&entries(&["gen/x", "one/y"]));
+    assert_eq!(kept, entries(&["one/y"]), "{}", sink.joined());
+    assert!(f.origin_ref("refs/heads/queue-rejected/gen/x").is_some());
+
+    let f = queued_fixture(&[("x", "gen/x")]);
+    let (mut cfg, _) = counted_generator(&f, "/nonexistent-generator-program");
+    cfg.generator_lane = "gen/".to_owned();
+    let sink = TestSink::default();
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let mut b = f.batch_gone(&sink, cfg, said.clone());
+    assert!(
+        b.build(&entries(&["gen/x"])).is_empty(),
+        "{}",
+        sink.joined()
+    );
+    assert!(f.origin_ref("refs/heads/queue/gen/x").is_some());
+    let said = said.lock().unwrap().join("\n");
+    assert!(
+        said.contains("could not be started, on main either"),
+        "{said}"
+    );
+}
+
+/// cargo names the cause below its error; a wrapper's summary below the command's own says nothing.
+#[test]
+fn a_cause_below_the_error_and_a_summary_below_curl_read_as_the_network() {
+    for errors in [
+        "error: failed to get `x` as a dependency\n\nCaused by:\n  [6] Could not resolve host: example.invalid",
+        "curl: (6) Could not resolve host: example.invalid\nregen-generated: the download failed",
+    ] {
+        let f = queued_fixture(&[("x", "one/x")]);
+        let body = format!("cat >&2 <<'E'\n{errors}\nE\nexit 1");
+        let (cfg, runs) = counted_generator(&f, &body);
+        let sink = TestSink::default();
+        let mut b = f.batch(&sink, cfg);
+        assert!(b.build(&entries(&["one/x"])).is_empty(), "{errors}");
+        assert_eq!(fs::read_to_string(runs).unwrap().trim(), "3", "{errors}");
+        assert!(f.origin_ref("refs/heads/queue/one/x").is_some(), "{errors}");
+    }
 }

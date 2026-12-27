@@ -202,6 +202,8 @@ pub struct Batch<'a> {
     later: Vec<String>,
     /// The error output of a generator the network stopped while a conflict was resolved.
     unreached: Option<String>,
+    /// The generator could not be started while a conflict was resolved.
+    unstarted: bool,
 }
 
 impl<'a> Batch<'a> {
@@ -217,6 +219,7 @@ impl<'a> Batch<'a> {
             refused: Vec::new(),
             later: Vec::new(),
             unreached: None,
+            unstarted: false,
             stderr_sink: Box::new(|line| {
                 let _ = writeln!(std::io::stderr(), "{line}");
             }),
@@ -243,6 +246,7 @@ impl<'a> Batch<'a> {
             refused: Vec::new(),
             later: Vec::new(),
             unreached: None,
+            unstarted: false,
             stderr_sink: Box::new(gone),
         }
     }
@@ -592,7 +596,10 @@ impl<'a> Batch<'a> {
         if let Some(what) = no_answer(code, &errors) {
             return Regen::NoAnswer(what);
         }
-        if matches!(kept.as_slice(), [entry] if in_lane(entry, &self.cfg.generator_lane)) {
+        // one which did not start is the entry's only where main's starts: the run on main tells (`find_cause`)
+        if !could_not_start(code)
+            && matches!(kept.as_slice(), [entry] if in_lane(entry, &self.cfg.generator_lane))
+        {
             self.reject_for_generator(&kept[0], &errors);
             kept.clear();
         }
@@ -640,6 +647,7 @@ impl<'a> Batch<'a> {
     }
 
     fn note_no_answer(&mut self, code: i32, errors: &str) {
+        self.unstarted |= could_not_start(code);
         if let Some(what) = no_answer(code, errors) {
             self.unreached = Some(what);
         }
@@ -782,6 +790,7 @@ impl<'a> Batch<'a> {
         loop {
             let before = self.untracked();
             self.unreached = None;
+            self.unstarted = false;
             let (mut kept, points) = self.merge_all(&refs, &before);
             if let Some(what) = self.unreached.take() {
                 self.say_no_answer(&refs, &what);
@@ -867,18 +876,23 @@ impl<'a> Batch<'a> {
         points: &[String],
         before: &Option<HashSet<String>>,
     ) -> Result<Found, String> {
-        if self.probe("origin/main", before)?.is_some() {
+        if let Some((code, _)) = self.probe("origin/main", before)? {
+            if could_not_start(code) {
+                return Err(format!(
+                    "could not be started, on main either (exit {code})"
+                ));
+            }
             return Ok(Found::Nothing);
         }
         // the first point the generator fails on: it passes before `low` and fails at `high`
         let (mut low, mut high) = (0, points.len() - 1);
-        let Some(mut errors) = self.probe(&points[high], before)? else {
+        let Some((_, mut errors)) = self.probe(&points[high], before)? else {
             return Ok(Found::PassesNow);
         };
         while low < high {
             let middle = low + (high - low) / 2;
             match self.probe(&points[middle], before)? {
-                Some(failed) => (high, errors) = (middle, failed),
+                Some((_, failed)) => (high, errors) = (middle, failed),
                 None => low = middle + 1,
             }
         }
@@ -894,7 +908,7 @@ impl<'a> Batch<'a> {
                     None
                 }
             };
-            let Some(failed) = failed else {
+            let Some((_, failed)) = failed else {
                 (self.stderr_sink)(&format!(
                     "queue: the generator fails on queue/{cause} only behind the entries before it; it waits for a later batch"
                 ));
@@ -908,12 +922,13 @@ impl<'a> Batch<'a> {
         Ok(Found::Cause(cause))
     }
 
-    /// Run the generator on `commit`: `None` it succeeds, else its error output. The checkout is put back.
+    /// Run the generator on `commit`: `None` it succeeds, else its exit code and error output. The checkout is put
+    /// back.
     fn probe(
         &mut self,
         commit: &str,
         before: &Option<HashSet<String>>,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<(i32, String)>, String> {
         if self.git.run(&["checkout", "-q", "--detach", commit]) != 0 {
             return Err(format!("could not be run: {commit} cannot be checked out"));
         }
@@ -924,7 +939,7 @@ impl<'a> Batch<'a> {
         match no_answer(code, &errors) {
             _ if code == 0 => Ok(None),
             Some(what) => Err(what),
-            None => Ok(Some(errors)),
+            None => Ok(Some((code, errors))),
         }
     }
 
@@ -1025,6 +1040,14 @@ impl<'a> Batch<'a> {
             if self.unreached.is_some() {
                 break;
             }
+            // nor does one which does not start on main either; the others go on
+            if std::mem::take(&mut self.unstarted) && !self.starts_on_main(before) {
+                (self.stderr_sink)(&format!(
+                    "queue: queue/{r} stays queued: its conflict needs the generator, which does not start on main"
+                ));
+                self.refuse(r);
+                continue;
+            }
             // Git says 1 for a conflict, and for a fast-forward it could not write. What has no commit in common with
             // main never merges either.
             let conflict = match code {
@@ -1045,6 +1068,13 @@ impl<'a> Batch<'a> {
             points.push(self.head());
         }
         (kept, points)
+    }
+
+    /// Whether the generator can be started on main; the checkout is left on the branch `batch`.
+    fn starts_on_main(&mut self, before: &Option<HashSet<String>>) -> bool {
+        let probed = self.probe("origin/main", before);
+        let _ = self.git.run(&["checkout", "-q", "batch"]);
+        !matches!(probed, Ok(Some((code, _))) if could_not_start(code))
     }
 
     fn head(&self) -> String {
@@ -1300,26 +1330,40 @@ fn run_shell_errors(dir: &Option<PathBuf>, cmd: &str, stdout: Stdio) -> (i32, St
     (code, out, String::from_utf8_lossy(&errors).into_owned())
 }
 
-/// What happened to a failed run of the generator which says nothing about the tree: it was ended by a signal or did
-/// not start (`126` and up is how a shell says either), or the network stopped it. `None`: it judged the tree.
-///
-/// Of the error output, the generator's own last error decides: a warning about a cache beside a real failure is
-/// none. Only where it names no error does any line count.
+/// A shell's exit codes for a command it cannot execute and for one it does not find.
+fn could_not_start(code: i32) -> bool {
+    matches!(code, 126 | 127)
+}
+
+/// What happened to a failed run of the generator which says nothing about the tree: it was ended by a signal
+/// (`129` and up is how a shell says that) or the network stopped it. `None`: it judged the tree, or could not be
+/// started ([`could_not_start`]: what that says is for the run on main to tell).
 fn no_answer(code: i32, errors: &str) -> Option<String> {
     match code {
-        0 => return None,
-        126 | 127 => return Some(format!("could not be started (exit {code})")),
+        0 | 126 | 127 => return None,
         129.. => return Some(format!("was ended by signal {} (exit {code})", code - 128)),
         _ => {}
     }
-    let decides = match last_error(errors) {
-        Some(line) => line.to_ascii_lowercase(),
-        None => errors.to_ascii_lowercase(),
-    };
-    NETWORK_ERRORS
-        .iter()
-        .any(|words| decides.contains(words))
+    stopped_by_network(errors)
         .then(|| format!("could not reach the network ({})", error_line(errors)))
+}
+
+/// Of the error output, what follows the generator's own last `error:` or `fatal:` line decides (cargo names the
+/// cause below it), without nix's warnings and the log lines of a builder (`> `): a warning about a cache beside a
+/// real failure is none. Where no line is such an error, all of it counts. A wrapper's `regen-generated:` summary
+/// is none either: the error is above it.
+fn stopped_by_network(errors: &str) -> bool {
+    let lines: Vec<&str> = errors.lines().map(str::trim_start).collect();
+    let from = lines
+        .iter()
+        .rposition(|line| line.starts_with("error:") || line.starts_with("fatal:"));
+    lines[from.unwrap_or(0)..]
+        .iter()
+        .filter(|line| from.is_none() || !(line.starts_with("warning:") || line.starts_with('>')))
+        .any(|line| {
+            let line = line.to_ascii_lowercase();
+            NETWORK_ERRORS.iter().any(|words| line.contains(words))
+        })
 }
 
 /// The paths `--list` printed, one per line.
