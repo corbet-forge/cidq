@@ -249,7 +249,6 @@ impl Config {
             snapshot: None,
             wait_all: false,
             deadline: None,
-            keep_going: self.detach,
         }
     }
 }
@@ -302,6 +301,8 @@ struct OpenBatch {
     entries: Vec<String>,
     /// Its checks are still going, or cannot be read.
     going: bool,
+    /// Something of its checks runs, or cannot be read.
+    held: bool,
 }
 
 /// An entry whose checks were red alone, at the tip they ran on.
@@ -325,6 +326,8 @@ pub struct RunState {
     pub timed_out: std::collections::HashMap<String, usize>,
     /// What this run changed of the marks of [`UNENDED`]: the number, 0 where the mark is gone.
     pub unended: std::collections::HashMap<String, usize>,
+    /// The batches this run waited for and has its answer about, also where the forge did not let them go.
+    pub done_with: std::collections::HashSet<String>,
     /// A batch without a verdict is being halved.
     pub halving: bool,
     /// Main is red in this round: nobody is rejected, and there is nothing to run again by itself.
@@ -1054,7 +1057,7 @@ impl<'a> QueueRun<'a> {
             }
         }
         // A batch which was started and left waits for its result: it is no leftover.
-        if own.is_none() && self.cfg.detach {
+        if own.is_none() {
             if let (Some(head), Some(record)) = (&head, &record_commit) {
                 let main = self
                     .git
@@ -1749,7 +1752,7 @@ impl<'a> QueueRun<'a> {
         }
         // What an earlier run started for exactly this content is taken over; what it found red is not checked again.
         let mut adopted = None;
-        if self.detaching() {
+        if self.may_leave() {
             match self.open_batch() {
                 Some(open) if !open.going && self.tree_of(&open.sha) == tree => {
                     adopted = Some(open)
@@ -1762,7 +1765,12 @@ impl<'a> QueueRun<'a> {
             }
             let red_before = self.tried_ref(&tree).is_some_and(|v| self.batch_red(&v));
             // Halved without being checked again; one entry alone is always checked anew, whatever its tree was before.
-            if adopted.is_none() && vref.is_none() && red_before && kept.len() > 1 {
+            if self.cfg.detach
+                && adopted.is_none()
+                && vref.is_none()
+                && red_before
+                && kept.len() > 1
+            {
                 self.state.last_red = "red when it was checked before".to_owned();
                 self.judged_red(&mut out, &kept, &built, &base);
                 return out;
@@ -1828,6 +1836,11 @@ impl<'a> QueueRun<'a> {
             }
             (outcome, runner_fault) =
                 self.wait_for_checks(&batch_ref, &sha, &record_commit, kept.len() == 1);
+            if outcome != WaitOutcome::Green && !runner_fault && self.goes_on(&sha, &batch_ref) {
+                self.leave(&batch_ref);
+                return out;
+            }
+            self.state.done_with.insert(batch_ref.clone());
             if outcome != WaitOutcome::Green && !runner_fault {
                 self.state.last_red = ci::reasons_api(
                     &*self.api,
@@ -1906,6 +1919,7 @@ impl<'a> QueueRun<'a> {
                 return out;
             }
             self.say_notice(&cidn::Notice::LanderRefused { exit: lrc });
+            self.state.last_red = format!("the lander refused the green batch with exit {lrc}");
             self.state.fault = true;
             out.fault = true;
             return out;
@@ -2089,10 +2103,29 @@ impl<'a> QueueRun<'a> {
     /// Whether a batch made now is started and left. On a red main, and while a batch without a verdict is halved,
     /// the run waits as ever: what it knows there is not written down.
     fn detaching(&self) -> bool {
-        self.cfg.detach
-            && !self.state.halving
-            && !self.state.no_detach
-            && self.state.red_main_tries.is_none()
+        self.cfg.detach && self.may_leave()
+    }
+
+    /// Whether what this run knows about a batch made now is written down, so that a later run can take it over.
+    fn may_leave(&self) -> bool {
+        !self.state.halving && !self.state.no_detach && self.state.red_main_tries.is_none()
+    }
+
+    /// Whether the run's own time is up while something of these checks still runs or waits, or cannot be read.
+    fn goes_on(&mut self, sha: &str, batch_ref: &str) -> bool {
+        let list = self.cfg.ci_list();
+        let jobs_of = |id| self.api.run_jobs(&self.repo, id).ok().flatten();
+        let alive = ci::runs_of_api(&*self.api, &self.repo, sha, batch_ref, &list)
+            .is_none_or(|runs| ci::still_going(&runs, &jobs_of, batch_ref, &list));
+        alive && self.clock.epoch_secs() >= self.deadline()
+    }
+
+    /// The run ends and the batch stays as it is: nothing of its checks is cancelled, and nothing is counted.
+    fn leave(&mut self, batch_ref: &str) {
+        self.say_line(&format!(
+            "queue: {batch_ref} is still being checked at the end of this run; it stays as it is, and a later run takes its result"
+        ));
+        self.state.pending = true;
     }
 
     fn process_waiting(&mut self, refs: &[String]) -> RoundOutcome {
@@ -2145,10 +2178,14 @@ impl<'a> QueueRun<'a> {
         let jobs_of = |id| self.api.run_jobs(&self.repo, id).ok().flatten();
         let alive = runs
             .as_ref()
-            .is_some_and(|runs| ci::still_going(runs, &jobs_of, batch_ref, &list));
+            .is_none_or(|runs| ci::holds(runs, &jobs_of, batch_ref, &list));
         // No run at all after that time: the checks were never started, or their runs are gone. Nothing was judged,
         // so there is nothing to take over, and the entries are batched anew.
-        if old && runs.is_some_and(|runs| runs.is_empty()) {
+        if old && runs.as_ref().is_some_and(|runs| runs.is_empty()) {
+            return None;
+        }
+        // A check of main which has ended: its runs are on main itself, where they are read.
+        if finished && entries.is_empty() {
             return None;
         }
         Some(OpenBatch {
@@ -2157,6 +2194,7 @@ impl<'a> QueueRun<'a> {
             record_commit: record_commit.to_owned(),
             entries,
             going: !finished && (!old || alive),
+            held: !finished && alive,
         })
     }
 
@@ -2180,7 +2218,9 @@ impl<'a> QueueRun<'a> {
             }
         }
         listed.into_iter().find_map(|(batch_ref, pair)| match pair {
-            (Some(head), Some(record)) => self.open_at(&batch_ref, &head, &record, &main),
+            (Some(head), Some(record)) if !self.state.done_with.contains(&batch_ref) => {
+                self.open_at(&batch_ref, &head, &record, &main)
+            }
             _ => None,
         })
     }
@@ -2487,6 +2527,11 @@ impl<'a> QueueRun<'a> {
             return None;
         }
         let (outcome, runner_fault) = self.wait_for_checks(&batch_ref, &main, &record, true);
+        if outcome != WaitOutcome::Green && !runner_fault && self.goes_on(&main, &batch_ref) {
+            self.leave(&batch_ref);
+            return None;
+        }
+        self.state.done_with.insert(batch_ref.clone());
         let list = self.cfg.ci_list();
         let judged = !runner_fault
             && ci::unjudged_red_api(&*self.api, &self.repo, &main, &batch_ref, &list).is_none()
@@ -3208,23 +3253,25 @@ impl LockRun for QueueRun<'_> {
         self.state.checks_work = false;
         self.state.reds.clear();
         self.state.pending = false;
-        if self.cfg.detach {
-            if !self.refresh() {
-                return false;
+        if !self.refresh() {
+            return false;
+        }
+        match self.open_batch() {
+            // Without `QUEUE_DETACH` only a batch of which something runs is waited for by a run which did not make it.
+            Some(open) if open.held || (open.going && self.cfg.detach) => {
+                self.say_line(&format!(
+                    "queue: {} is still being checked; the waiting refs are tried when it has its result",
+                    open.batch_ref
+                ));
+                self.state.pending = true;
+                return true;
             }
-            match self.open_batch() {
-                Some(open) if open.going => {
-                    self.say_line(&format!(
-                        "queue: {} is still being checked; the waiting refs are tried when it has its result",
-                        open.batch_ref
-                    ));
-                    self.state.pending = true;
-                    return true;
-                }
-                // Its own entries first: with others beside them they would not make the content which was checked.
-                Some(open) if !self.main_red_now() => return self.round(&open.entries).ok(),
-                _ => {}
+            // Its own entries first: with others beside them they would not make the content which was checked. A
+            // check of main itself holds no entry.
+            Some(open) if !open.going && !open.entries.is_empty() && !self.main_red_now() => {
+                return self.round(&open.entries).ok()
             }
+            _ => {}
         }
         self.round(refs).ok()
     }

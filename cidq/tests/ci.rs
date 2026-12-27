@@ -141,7 +141,6 @@ fn config(workflows: &[&str], wait_secs: u64, poll_secs: u64) -> CiConfig {
         poll: Duration::from_secs(poll_secs),
         wait_all: false,
         deadline: None,
-        keep_going: false,
     }
 }
 
@@ -2155,6 +2154,7 @@ fn wait_one(script: Script) -> (WaitOutcome, Vec<u64>) {
     let mut cfg = config(&["fleet.yml", "gate.yml"], 4, 1);
     cfg.wait_all = true;
     let clock = FakeClock::new();
+    cfg.deadline = Some(clock.epoch_secs() + 100);
     let said = new_said();
     let outcome = wait_ci(
         &*api,
@@ -2467,22 +2467,29 @@ fn the_heads_are_read_after_the_runs_an_orphan_is_judged_by() {
     assert!(forge.with(|s| s.cancelled.is_empty()));
 }
 
-/// With `keep_going`, `ci_wait` ends no job which runs or waits; the queue's own deadline still does.
+/// `ci_wait` ends no job which runs, and nothing which cannot be read; the queue's own deadline ends the poll. Jobs
+/// which only wait are given up past it, as before.
 #[test]
-fn with_keep_going_a_job_which_runs_or_waits_is_waited_for_past_the_wait() {
-    for (status, keep_going, long) in [
-        ("running", true, true),
-        ("waiting", true, true),
-        ("success", true, false),
-        ("running", false, false),
+fn the_wait_gives_up_only_what_is_known_not_to_run() {
+    for (status, runs_unreadable, jobs_unreadable, long) in [
+        ("running", false, false, true),
+        ("running", true, false, true),
+        ("waiting", false, true, true),
+        ("waiting", false, false, false),
+        ("success", false, false, false),
     ] {
         let mut script = Script::default();
         script.runs = vec![two_runs("running").remove(1)];
         script.jobs.insert(62, vec![job_json(621, "gate", status)]);
+        script.runs_unreadable = runs_unreadable;
+        script.jobs_unreadable = if jobs_unreadable {
+            vec![62]
+        } else {
+            Vec::new()
+        };
         let forge = Scripted::new(script);
         let api = forge.api();
         let mut cfg = config(&["gate.yml"], 4, 1);
-        cfg.keep_going = keep_going;
         let clock = FakeClock::new();
         cfg.deadline = Some(clock.epoch_secs() + 100);
         let said = new_said();
@@ -2496,11 +2503,12 @@ fn with_keep_going_a_job_which_runs_or_waits_is_waited_for_past_the_wait() {
             &mut said.sink(),
             &mut said.line_sink(),
         );
-        assert_eq!(outcome, WaitOutcome::Timeout, "{status}");
+        let case = format!("{status} {runs_unreadable} {jobs_unreadable}");
+        assert_eq!(outcome, WaitOutcome::Timeout, "{case}");
         assert_eq!(
             clock.total_slept() > Duration::from_secs(50),
             long,
-            "{status} {keep_going}"
+            "{case}"
         );
     }
 }

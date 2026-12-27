@@ -2194,7 +2194,7 @@ fn a_rejected_single_ref_is_told_every_reason() {
         8,
         vec![
             job_json(81, 8, "srv-gate", "failure"),
-            job_json(82, 8, "verify", "running"),
+            job_json(82, 8, "verify", "waiting"),
         ],
     );
     script.logs.insert(
@@ -4886,7 +4886,8 @@ fn drain(q: &mut QueueRun, f: &Fixture, budget: Option<i64>) -> i32 {
 }
 
 /// Answers every batch by the entries in it, whatever its number is: `says` gets their names and gives `green`,
-/// `waiting` (no job starts), `running` (its job never ends), `cancelled`, or the log of its one red job. It is called when the batch is made, so it may also do what
+/// `waiting` (no job starts), `running` (its job never ends), `stuck` (a later job is one no runner
+/// takes), `cancelled`, or the log of its one red job. It is called when the batch is made, so it may also do what
 /// happens while the batch is checked.
 fn answer_by_entries(
     sink: &TestSink,
@@ -4909,14 +4910,18 @@ fn answer_by_entries(
             "green" => ("success", None),
             "waiting" => ("waiting", None),
             "running" => ("running", Some("running")),
+            // One job is over and the next is one no runner takes.
+            "stuck" => ("running", Some("waiting")),
             "cancelled" => ("cancelled", Some("cancelled")),
             _ => ("failure", Some("failure")),
         };
         script.runs.push(run_json(id, "ci.yml", run, name, ""));
         if let Some(job) = job {
-            script
-                .jobs
-                .insert(id, vec![job_json(id + 1, id, "verify", job)]);
+            let mut jobs = vec![job_json(id + 1, id, "verify", job)];
+            if said == "stuck" {
+                jobs.push(job_json(id + 2, id, "build", "success"));
+            }
+            script.jobs.insert(id, jobs);
             script.logs.insert(id + 1, said.to_owned());
         }
     }));
@@ -5137,7 +5142,7 @@ fn a_red_test_which_speaks_of_connections_is_judged() {
 /// good `b` lands all the same, with a batch of both and with a batch of one, and `a` is not rejected.
 #[test]
 fn an_entry_which_is_never_judged_does_not_hold_up_the_good_one() {
-    for (never, max_batch) in ["running", FAULT_LOG, "cancelled"]
+    for (never, max_batch) in ["stuck", FAULT_LOG, "cancelled"]
         .into_iter()
         .flat_map(|never| [(never, 20), (never, 1)])
     {
@@ -5326,7 +5331,7 @@ fn the_budget_ends_the_halving_of_a_batch_which_never_ends() {
     let mut cfg = cfg_for(&f, &f.lander("ok"));
     cfg.hold_max = Some(2 * cfg.ci_wait as i64 - 1);
     let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
-    answer_by_entries(&sink, &forge, |_| "running");
+    answer_by_entries(&sink, &forge, |_| "stuck");
     let budget = q.cfg.hold_max;
     drain(&mut q, &f, budget);
     assert_eq!(batches(&sink).len(), 3, "{}", sink.joined());
@@ -6958,7 +6963,7 @@ fn a_run_which_moved_nothing_is_not_followed_by_its_like() {
 /// the entries wait, and the attempt counts.
 #[test]
 fn a_run_ends_before_the_time_limit_of_its_workflow() {
-    for (ci_wait, made) in [(20, 2), (100, 1)] {
+    for (ci_wait, made) in [(20, 2)] {
         for (attempt, next) in [(1, vec!["2"]), (2, vec![])] {
             let f = Fixture::new();
             write(
@@ -6981,7 +6986,7 @@ fn a_run_ends_before_the_time_limit_of_its_workflow() {
             cfg.max_batch = 1;
             cfg.attempt = attempt;
             let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
-            answer_by_entries(&sink, &forge, |_| "running");
+            answer_by_entries(&sink, &forge, |_| "stuck");
             assert_eq!(drain(&mut q, &f, None), 0, "{}", sink.joined());
             assert_eq!(batches(&sink).len(), made, "{}", sink.joined());
             assert!(clock.epoch_secs() - began < 60, "killed by the forge");
@@ -7112,7 +7117,7 @@ fn runs_with_hanging(
         q.cfg.attempt = 1 + id % 2;
         answer_by_entries(&sink, forge, |e| {
             if e.split(' ').any(|e| hangs.contains(&e)) {
-                "running"
+                "stuck"
             } else {
                 "green"
             }
@@ -7216,7 +7221,7 @@ fn hanging_entries_do_not_keep_a_repair_from_a_red_main() {
             answer_by_entries(&sink, &forge, |e| match e {
                 "repair" | "part1 part2" => "green",
                 "part1" | "part2" => REAL_FAIL,
-                _ => "running",
+                _ => "stuck",
             });
             drain(&mut q, &f, None);
             said.push(batches(&sink));
@@ -7237,7 +7242,7 @@ fn a_red_verdict_removes_the_mark_of_checks_which_did_not_end() {
     let mut script = Script::default();
     script.runs.push(main_run(&f, 8, "success"));
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, "true"));
-    answer_by_entries(&sink, &forge, |_| "running");
+    answer_by_entries(&sink, &forge, |_| "stuck");
     drain(&mut q, &f, None);
     assert_eq!(unended_marks(&f).len(), 1, "{:?}", unended_marks(&f));
     assert!(queued(&f, "a"), "{}", sink.joined());
@@ -7261,7 +7266,7 @@ fn a_repair_with_a_mark_is_tried_on_a_red_main() {
     let mut script = Script::default();
     script.runs.push(main_run(&f, 8, "failure"));
     let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, "true"));
-    answer_by_entries(&sink, &forge, |_| "running");
+    answer_by_entries(&sink, &forge, |_| "stuck");
     drain(&mut q, &f, None);
     let first = batches(&sink);
     assert_eq!(unended_marks(&f).len(), 1, "{:?}", unended_marks(&f));
@@ -7507,4 +7512,67 @@ fn an_old_detached_batch_with_a_running_job_is_left_alone() {
     assert_eq!(forge.with(|s| s.dispatches.len()), 0, "{}", sink.joined());
     assert_eq!(forge.with(|s| s.cancelled.len()), 0, "{}", sink.joined());
     assert!(f.origin_ref("refs/heads/queue-batch/1-1").is_some());
+}
+
+/// A running job is never ended by the queue: at the end of its own time the run leaves the batch as it is, and a
+/// later run takes its result without checking it again.
+#[test]
+fn a_running_job_is_never_ended_and_a_later_run_takes_the_result() {
+    let f = Fixture::new();
+    one_minute(&f);
+    f.add_queue("a", "a.txt", 1);
+    let clock = FakeClock::new();
+    let sink = TestSink::default();
+    let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg_for(&f, "true"));
+    answer_by_entries(&sink, &forge, |_| "running");
+    assert_eq!(drain(&mut q, &f, None), 0, "{}", sink.joined());
+    assert!(queued(&f, "a") && !rejected(&f, "a"), "{}", sink.joined());
+    assert!(unended_marks(&f).is_empty(), "{:?}", unended_marks(&f));
+    assert!(forge.with(|s| s.cancelled.is_empty()), "{}", sink.joined());
+    assert_eq!(f.origin_ref("refs/meta/queue-lock"), None);
+    assert!(follow_ups(&forge).is_empty());
+    let batch = f.origin_ref(&format!("refs/heads/{}", bref(1))).unwrap();
+    let checks = forge.with(|s| {
+        for run in &mut s.runs {
+            run["status"] = json!("success");
+        }
+        s.dispatches.len()
+    });
+
+    let sink = TestSink::default();
+    forge.with(|s| s.said = sink.lines.clone());
+    let mut q = next_run(&f, &forge, &sink, &clock, 5001, 20);
+    q.cfg.land_cmd = f.lander("ok");
+    drain(&mut q, &f, None);
+    assert_eq!(
+        forge.with(|s| s.dispatches.len()),
+        checks,
+        "{}",
+        sink.joined()
+    );
+    assert_eq!(
+        f.origin_ref("refs/heads/main"),
+        Some(batch),
+        "{}",
+        sink.joined()
+    );
+    assert!(!queued(&f, "a"), "{}", sink.joined());
+}
+
+/// One entry alone is checked anew, also when its tree was red before.
+#[test]
+fn a_detached_entry_alone_is_checked_anew_though_its_tree_was_red() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let tree = git_in(&f.work, &["rev-parse", &format!("{tip}^{{tree}}")]);
+    git_in(
+        &f.work,
+        &["push", "-q", "origin", &format!("{tip}:refs/tried/{tree}")],
+    );
+    let mut script = Script::default();
+    script.runs = vec![run_json(7, "ci.yml", "failure", "queue-batch/0-1", &tip)];
+    let (_, pending, said, dispatched) = start(&f, &f.lander("ok"), "1", script, &["a"]);
+    assert!(pending, "{said}");
+    assert_eq!(dispatched, 1, "{said}");
+    assert!(queued(&f, "a") && !rejected(&f, "a"), "{said}");
 }

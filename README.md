@@ -166,8 +166,16 @@ queue, because a wait can also run out while the runners are busy. A verdict rem
 new entries keep a run busy to its end, marked ones wait. A run from which no entry left the queue is followed as after a give-up
 (`attempt + 1`), never by a fresh first attempt. A job which did not run is run
 again once; when it does not run then, or the forge refuses the re-run, or the checks have not ended after
-`QUEUE_CI_WAIT`, or they were stopped from outside twice, that is no verdict: several entries are halved, and one
+`QUEUE_CI_WAIT` and nothing of them runs, or they were stopped from outside twice, that is no verdict: several entries are halved, and one
 alone stays queued, the round counting as failed.
+
+**The queue ends no running job, however old.** `QUEUE_CI_WAIT` gives up only checks of which no job runs: jobs
+which only wait, or no run at all. A running job, jobs which cannot be read and a listing which cannot be read are
+waited for; the run says so once. Whether a running job is stuck is the runner's business, and `cidq waiting` names
+the batch. When the run's own time (below) is up while something of the checks still runs or waits, the run ends and
+leaves the batch as it is: nothing is cancelled and nothing is marked, and a later run takes its result without
+checking it again. Such a later run is started by the next push, or by the batch's own workflow (`QUEUE_AFTER_RUN`
+below).
 
 Checks of which no job started within `QUEUE_CI_WAIT` say that no runner took them, so nothing is halved: each try
 costs the whole wait. An entry can only be the reason when it changes a workflow file (in `.forgejo/workflows`,
@@ -182,7 +190,7 @@ halves. While no entry has left the queue in this run, it makes one more batch o
 behind an entry without a verdict gets its turn; a batch which is made again counts as the same one. In any case
 the next batch has to fit, with its whole `QUEUE_CI_WAIT`, before the time limit of the queue's workflow
 (`timeout-minutes` of `queue.yml` on main, the least where jobs differ, else three hours, less a quarter and at most
-five minutes for the work around it), and no wait goes on past that: the forge would kill the run, and its lock
+five minutes for the work around it), and no run waits past that: the forge would kill the run, and its lock
 would stay. What is not tried any more stays queued, and the run hands over. That time has to be enough for two
 `QUEUE_CI_WAIT`: with room for one, an entry which changes a workflow file and whose jobs no runner takes keeps those
 behind it waiting.
@@ -244,7 +252,7 @@ string with arguments works. It finds the batch branch in `QUEUE_BATCH_REF`; `ci
 
 ### Without a waiting run (`QUEUE_DETACH`)
 
-A run which waits for its batch's checks holds a runner for as long as they take. With `QUEUE_DETACH=1` it publishes the batch, starts the checks and ends. Nothing new is stored: the batch's record, its runs, `refs/verdicts` and `refs/tried` say what is left to do. The next run finds the batch whose record stands on the current main and whose entries all wait at the recorded tips. While its checks go on, that run ends at once; when they have ended, it lands the batch, or rejects or halves it, and starts the next one. `QUEUE_CI_WAIT` ends no checks here: while a job of the batch runs or waits at the forge, the batch is left alone however old it is. One older than that of which nothing runs or waits is taken over and judged by what there is; one which has no run at all by then was never judged, and its entries are batched anew. A red batch is rejected or halved by the run which finds it, and the halves are started and left in the same way. Runs after a failure nobody can put on an entry, the halving of a batch whose checks did not end, and everything on a red main wait as before. Set it for `cidq run` in `queue.yml` only.
+A run which waits for its batch's checks holds a runner for as long as they take. With `QUEUE_DETACH=1` it publishes the batch, starts the checks and ends. Nothing new is stored: the batch's record, its runs, `refs/verdicts` and `refs/tried` say what is left to do. The next run finds the batch whose record stands on the current main and whose entries all wait at the recorded tips. While its checks go on, that run ends at once; when they have ended, it lands the batch, or rejects or halves it, and starts the next one. A batch of which something runs is left alone however old it is. One older than `QUEUE_CI_WAIT` of which nothing runs is taken over and judged by what there is; one which has no run at all by then was never judged, and its entries are batched anew. A red batch is rejected or halved by the run which finds it, and the halves are started and left in the same way. Runs after a failure nobody can put on an entry, the halving of a batch whose waiting jobs were not taken, and everything on a red main wait as before. Set it for `cidq run` in `queue.yml` only.
 
 Something has to start the queue when the checks end. A push to `queue/**` does, so a lost start is made up by the next entry. For the rest, a last job in the batch's workflow dispatches `queue.yml`:
 
