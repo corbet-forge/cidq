@@ -1086,6 +1086,63 @@ fn a_red_whose_jobs_the_forge_will_not_list_keeps_the_entry_queued() {
     assert!(last.2.starts_with("still queued"), "{said:?}");
 }
 
+/// Indentation is content: what differs from main only in it stays. A later commit of a topic which lands takes the
+/// rejected one with it.
+#[test]
+fn a_rejected_ref_stays_for_its_indentation_and_goes_when_its_successor_lands() {
+    let f = Fixture::new();
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    write(&f.work.join("y.yml"), "a:\nb:\n");
+    git_in(&f.work, &["add", "-A"]);
+    git_in(&f.work, &["commit", "-q", "-m", "y"]);
+    git_in(&f.work, &["push", "-q", "origin", "main"]);
+    let set_aside = |name: &str, tip: &str| {
+        let to = format!("{tip}:refs/heads/queue-rejected/{name}");
+        let gone = format!(":refs/heads/queue/{name}");
+        git_in(&f.work, &["push", "-q", "origin", &to, &gone]);
+    };
+    let change = |branch: &str, text: &str, tick: u32| {
+        git_in(&f.work, &["checkout", "-q", "-B", branch, "main"]);
+        write(&f.work.join("y.yml"), text);
+        let date = format!("2024-01-01T00:00:{tick:02} +0000");
+        git_in_env(
+            &f.work,
+            &["commit", "-q", "-a", "-m", branch],
+            &[("GIT_COMMITTER_DATE", &date)],
+        );
+        let tip = git_in(&f.work, &["rev-parse", "HEAD"]);
+        git_in(&f.work, &["checkout", "-q", "main"]);
+        tip
+    };
+    let nested = change("nested", "a:\n  d: 3\nb:\n", 1);
+    let spec = format!("{nested}:refs/heads/queue/nested");
+    git_in(&f.work, &["push", "-q", "origin", &spec]);
+    set_aside("nested", &nested);
+    let flat = change("flat", "a:\nd: 3\nb:\n", 2);
+    git_in(&f.work, &["merge", "-q", "--ff-only", &flat]);
+    git_in(&f.work, &["push", "-q", "origin", "main"]);
+    let (clock, sink) = (FakeClock::new(), TestSink::default());
+    let (mut q, _forge) = queue_run(&f, Script::default(), &sink, &clock, cfg_for(&f, "true"));
+    cleanup_all(&mut q);
+    let there = || f.origin_ref("refs/heads/queue-rejected/nested");
+    assert_eq!(there(), Some(nested.clone()), "{}", sink.joined());
+
+    // the author's next commit of the topic reaches main through a merge of the queue
+    let next = change("nested", "a:\nb:\n  e: 4\n", 3);
+    git_in(
+        &f.work,
+        &["commit", "-q", "--allow-empty", "-m", "meanwhile"],
+    );
+    git_in(
+        &f.work,
+        &["merge", "-q", "--no-ff", "-m", "queue: nested", &next],
+    );
+    git_in(&f.work, &["push", "-q", "origin", "main"]);
+    cleanup_all(&mut q);
+    assert_eq!(there(), None, "{}", sink.joined());
+    assert!(sink.joined().contains(&nested), "{}", sink.joined());
+}
+
 /// A rejected ref goes when its work is on main, the same commit or the same change; one which is nowhere else stays.
 #[test]
 fn a_rejected_ref_goes_once_its_work_is_kept_elsewhere_and_not_before() {

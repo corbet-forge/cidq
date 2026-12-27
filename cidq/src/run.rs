@@ -1053,34 +1053,100 @@ impl<'a> QueueRun<'a> {
         }
     }
 
-    /// A rejected entry's ref goes once its work is kept somewhere else; else it stays, however old.
+    /// A rejected entry's ref goes once its work is kept somewhere else, or once a later commit of its topic is on
+    /// main; else it stays, however old.
     fn cleanup_rejected(&self) {
         if self.batch.fetch() != 0 {
             return;
         }
+        let landed = self.landed_by_merge();
+        for (name, sha) in self.rejected() {
+            if self.kept_elsewhere(&name, &sha) {
+                self.delete_rejected(&name, &sha, "its work is on main or on another branch");
+            } else if let Some((_, tip)) = landed
+                .iter()
+                .find(|(topic, tip)| *topic == name && self.replaces(tip, &sha))
+            {
+                let why = format!("{tip} of the same topic is on main");
+                self.delete_rejected(&name, &sha, &why);
+            }
+        }
+    }
+
+    /// The rejected entries here: name and commit.
+    fn rejected(&self) -> Vec<(String, String)> {
         let (code, out) = self.git.capture(&[
             "for-each-ref",
             "--format=%(objectname) %(refname:strip=4)",
             "refs/remotes/origin/queue-rejected/",
         ]);
         if code != 0 {
-            return;
+            return Vec::new();
         }
-        for (sha, name) in out.lines().filter_map(|line| line.split_once(' ')) {
-            if !self.kept_elsewhere(name, sha) {
-                continue;
-            }
-            let refname = format!("refs/heads/queue-rejected/{name}");
-            if self.delete_refs(&[(refname, sha)]) {
-                self.say_line(&format!(
-                    "queue: queue-rejected/{name} is removed: its work is on main or on another branch"
-                ));
+        out.lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(sha, name)| (name.to_owned(), sha.to_owned()))
+            .collect()
+    }
+
+    /// The entries main took by a merge of the queue: topic and the commit handed in.
+    fn landed_by_merge(&self) -> Vec<(String, String)> {
+        let (code, out) = self
+            .git
+            .capture(&["log", "--merges", "--format=%P%x09%s", MAIN_HERE]);
+        if code != 0 {
+            return Vec::new();
+        }
+        out.lines()
+            .filter_map(|line| line.split_once('\t'))
+            .filter_map(|(parents, subject)| {
+                let topic = subject.strip_prefix("queue: ")?;
+                let tip = parents.split(' ').nth(1)?;
+                Some((topic.to_owned(), tip.to_owned()))
+            })
+            .collect()
+    }
+
+    /// Whether `tip`, on main now, was written after the rejected `sha` and is no part of it.
+    fn replaces(&self, tip: &str, sha: &str) -> bool {
+        let written = |commit: &str| {
+            let (code, out) = self.git.capture(&["log", "-1", "--format=%ct", commit]);
+            (code == 0)
+                .then(|| out.trim().parse::<i64>().ok())
+                .flatten()
+        };
+        !self
+            .git
+            .succeeds(&["merge-base", "--is-ancestor", tip, sha])
+            && matches!((written(tip), written(sha)), (Some(new), Some(old)) if new > old)
+    }
+
+    /// The entries of a batch which landed replace what was rejected under their names before.
+    fn drop_replaced(&self, entries: &[String], built: &[Option<String>]) {
+        for (name, sha) in self.rejected() {
+            let tip = entries
+                .iter()
+                .zip(built)
+                .find(|(entry, _)| **entry == name)
+                .and_then(|(_, tip)| tip.as_deref());
+            if let Some(tip) = tip.filter(|tip| self.replaces(tip, &sha)) {
+                let why = format!("{tip} of the same topic is on main");
+                self.delete_rejected(&name, &sha, &why);
             }
         }
     }
 
-    /// Whether another branch holds `sha` (not one which goes by itself), or main or the entry handed in again holds
-    /// every one of its changes. A branch with a merge in it is only held by the commit itself.
+    fn delete_rejected(&self, name: &str, sha: &str, why: &str) {
+        let refname = format!("refs/heads/queue-rejected/{name}");
+        if self.delete_refs(&[(refname, sha)]) {
+            self.say_line(&format!(
+                "queue: queue-rejected/{name} ({sha}) is removed: {why}"
+            ));
+        }
+    }
+
+    /// Whether another branch holds `sha` (not one which goes by itself), or merging it into main, or into the entry
+    /// handed in again, would change nothing there, byte for byte.
     fn kept_elsewhere(&self, name: &str, sha: &str) -> bool {
         let (code, holders) = self.git.capture(&[
             "for-each-ref",
@@ -1100,18 +1166,17 @@ impl<'a> QueueRun<'a> {
         if holders.lines().any(holds) {
             return true;
         }
-        let since_main = format!("{MAIN_HERE}..{sha}");
-        let (code, merges) = self
-            .git
-            .capture(&["rev-list", "--merges", "--count", &since_main]);
-        if code != 0 || merges.trim() != "0" {
-            return false;
-        }
         let again = format!("refs/remotes/origin/queue/{name}");
         [MAIN_HERE, again.as_str()].iter().any(|upstream| {
-            // `git cherry`: `-` for a change the upstream has, `+` for one it lacks
-            let (code, out) = self.git.capture(&["cherry", upstream, sha, MAIN_HERE]);
-            code == 0 && !out.trim().is_empty() && out.lines().all(|l| l.starts_with('-'))
+            let tree = format!("{upstream}^{{tree}}");
+            let (there, has) = self.git.capture(&["rev-parse", "--verify", "-q", &tree]);
+            if there != 0 {
+                return false;
+            }
+            let (code, merged) = self
+                .git
+                .capture(&["merge-tree", "--write-tree", upstream, sha]);
+            code == 0 && merged.lines().next() == Some(has.trim())
         })
     }
 
@@ -2114,6 +2179,7 @@ impl<'a> QueueRun<'a> {
                 if self.refresh() {
                     self.batch.landed_cleanup_at(&kept, &built);
                     self.fold_refused(&mut out);
+                    self.drop_replaced(&kept, &built);
                 }
                 out.kept.extend(kept.iter().cloned());
                 return out;

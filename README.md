@@ -290,8 +290,8 @@ waited counts against no deadline of the checks.
 ### What the queue removes
 
 While it holds the lock, a run removes a `queue-rejected/<entry>` whose work is kept elsewhere: the commit is on main or
-on another branch, or main or the entry handed in again has every one of its changes. One whose work is nowhere else
-stays, however old, and `cidq waiting` lists it with its age. A `queue-batch/*` of a finished queue run goes too, also
+on another branch, or merging it into main (or into the entry handed in again) would change nothing there; or a later
+commit of the same topic has reached main. The log line names the commit. One which neither holds for stays, however old, and `cidq waiting` lists it with its age. A `queue-batch/*` of a finished queue run goes too, also
 without a record, unless a run on it still goes or it is all that tells of a red.
 
 ### A silent connection
