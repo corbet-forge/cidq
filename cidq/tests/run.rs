@@ -7639,3 +7639,32 @@ fn a_commit_landed_on_an_older_green_says_where_it_was_checked() {
         "{said:?}"
     );
 }
+
+/// One lost connection of the lander's push must not leave a green batch lying until the next push.
+#[test]
+fn a_lander_which_fails_once_is_asked_again_and_lands() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    let once = f.root.join("lander-once.sh");
+    exec_file(
+        &once,
+        &format!(
+            "#!/bin/sh\nif [ ! -e \"{root}/tried\" ]; then : > \"{root}/tried\"; exit 1; fi\ngit -C \"{work}\" push -q origin \"$1:refs/heads/main\"\n",
+            root = f.root.display(),
+            work = f.work.display()
+        ),
+    );
+    let clock = FakeClock::new();
+    let sink = TestSink::default();
+    let cfg = cfg_for(&f, &once.to_string_lossy());
+    let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
+    answer_by_entries(&sink, &forge, |_| "green");
+    assert_eq!(drain(&mut q, &f, None), 0, "{}", sink.joined());
+    assert!(!queued(&f, "a"), "{}", sink.joined());
+    assert!(
+        sink.joined()
+            .contains("the lander ended with exit 1 (try 1 of 3), asked again"),
+        "{}",
+        sink.joined()
+    );
+}

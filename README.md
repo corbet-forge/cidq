@@ -191,7 +191,8 @@ on main, the least where jobs differ, else three hours, less a quarter and at mo
 it). No run waits past it: the forge would kill the run, and its lock would stay. What is not tried any more stays
 queued, and the run hands over.
 
-A lander which exits 1 refused: the same refs on the same main could only be refused again, so no follow-up run is
+A lander which ends with neither 0 nor 3 is asked up to three times, five seconds apart, since a push which did not get
+through looks to it like a refused one. A lander which still exits 1 then refused: the same refs on the same main could only be refused again, so no follow-up run is
 started, and the status of each waiting entry says so. A commit which lands because its tree was green before has no
 run of its own; its status `queue` names the commit which was checked.
 

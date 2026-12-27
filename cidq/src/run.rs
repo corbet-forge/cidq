@@ -1631,6 +1631,24 @@ impl<'a> QueueRun<'a> {
         Some(tip.to_owned())
     }
 
+    /// Hand the green batch to the lander. A lander cannot always tell a push which was refused from one which did not
+    /// get through, so an exit which is neither 0 nor 3 is asked again, [`DISPATCH_TRIES`] times in all, with a pause:
+    /// a refusal is only refused again, and a green batch does not lie until the next push for one lost connection.
+    fn hand_to_the_lander(&mut self, sha: &str, batch_ref: &str) -> i32 {
+        let mut attempt = 1;
+        loop {
+            let lrc = land(&self.cfg.land_cmd, sha, batch_ref);
+            if lrc == 0 || lrc == 3 || attempt >= DISPATCH_TRIES {
+                return lrc;
+            }
+            self.say_line(&format!(
+                "queue: the lander ended with exit {lrc} (try {attempt} of {DISPATCH_TRIES}), asked again"
+            ));
+            self.clock.sleep(DISPATCH_PAUSE);
+            attempt += 1;
+        }
+    }
+
     /// The lander said that main moved: the batch `sha`, built on main `base`, is built again, at most
     /// [`DISPATCH_TRIES`] times in a round. After that the refs wait for the next round of the holder, which has
     /// its own bounds. Where main did not move at all, the lander's answer is a fault: the same batch would come
@@ -1933,7 +1951,7 @@ impl<'a> QueueRun<'a> {
         if outcome == WaitOutcome::Green {
             self.clear_time_marks(&kept);
             self.clear_unended(&built);
-            let lrc = land(&self.cfg.land_cmd, &sha, &batch_ref);
+            let lrc = self.hand_to_the_lander(&sha, &batch_ref);
             if lrc == 0 {
                 self.say_where_checked(&tree, &sha);
             }
