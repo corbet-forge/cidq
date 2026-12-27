@@ -69,6 +69,10 @@ impl Clock for FakeClock {
         *self.t.lock().unwrap() += dur;
         *self.slept.lock().unwrap() += dur;
     }
+
+    fn epoch_secs(&self) -> i64 {
+        1_000_000 + self.total_slept().as_secs() as i64
+    }
 }
 
 /// The shell's `say` output, collected: each notice rendered by `cidn` (lines only; statuses set none here).
@@ -137,6 +141,7 @@ fn config(workflows: &[&str], wait_secs: u64, poll_secs: u64) -> CiConfig {
         poll: Duration::from_secs(poll_secs),
         wait_all: false,
         deadline: None,
+        keep_going: false,
     }
 }
 
@@ -2460,4 +2465,42 @@ fn the_heads_are_read_after_the_runs_an_orphan_is_judged_by() {
     };
     assert!(cancel_orphans(&*api, &repo(), &heads).is_empty());
     assert!(forge.with(|s| s.cancelled.is_empty()));
+}
+
+/// With `keep_going`, `ci_wait` ends no job which runs or waits; the queue's own deadline still does.
+#[test]
+fn with_keep_going_a_job_which_runs_or_waits_is_waited_for_past_the_wait() {
+    for (status, keep_going, long) in [
+        ("running", true, true),
+        ("waiting", true, true),
+        ("success", true, false),
+        ("running", false, false),
+    ] {
+        let mut script = Script::default();
+        script.runs = vec![two_runs("running").remove(1)];
+        script.jobs.insert(62, vec![job_json(621, "gate", status)]);
+        let forge = Scripted::new(script);
+        let api = forge.api();
+        let mut cfg = config(&["gate.yml"], 4, 1);
+        cfg.keep_going = keep_going;
+        let clock = FakeClock::new();
+        cfg.deadline = Some(clock.epoch_secs() + 100);
+        let said = new_said();
+        let outcome = wait_ci(
+            &*api,
+            &repo(),
+            SHA,
+            "",
+            &cfg,
+            &clock,
+            &mut said.sink(),
+            &mut said.line_sink(),
+        );
+        assert_eq!(outcome, WaitOutcome::Timeout, "{status}");
+        assert_eq!(
+            clock.total_slept() > Duration::from_secs(50),
+            long,
+            "{status} {keep_going}"
+        );
+    }
 }

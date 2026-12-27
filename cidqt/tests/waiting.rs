@@ -65,6 +65,11 @@ impl StubForge {
                     && target == "/api/v1/repos/org/repo/git/refs/heads/queue/"
                 {
                     refs_resp.clone()
+                } else if method == "GET"
+                    && target == "/api/v1/repos/org/repo/git/refs/queue-batches/"
+                    && commits.contains_key("rec")
+                {
+                    (200, r#"[{"ref":"refs/queue-batches/queue-batch/7-1","object":{"sha":"rec"}},{"ref":"refs/queue-batches/queue-batch/6-1","object":{"sha":"old"}}]"#.to_owned())
                 } else if method == "GET" {
                     if let Some(sha) = target.strip_prefix("/api/v1/repos/org/repo/git/commits/") {
                         commits
@@ -539,4 +544,43 @@ fn helpers_reject_malformed_inputs() {
     let v: Value =
         json!({"commit": {"committer": {"date": 123}}, "created": "2026-06-01T00:00:00Z"});
     assert_eq!(extract_commit_date(&v), None);
+}
+
+/// A batch whose entry still waits is listed beside it; the record of one whose entries are gone is not.
+#[test]
+fn an_unsettled_batch_is_listed_while_an_entry_of_it_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let tok = write_token(&dir, "secret\n");
+    let record = |message: &str| {
+        let date = format_utc(NOW - 9000);
+        (
+            200,
+            json!({"commit": {"committer": {"date": date}, "message": message}}).to_string(),
+        )
+    };
+    let commits = HashMap::from([
+        ("aaaa".to_owned(), commit_date(NOW - 100, "committer")),
+        (
+            "rec".to_owned(),
+            record("sha\nbranch: queue-batch/7-1\nentries: a/b aaaa\n"),
+        ),
+        (
+            "old".to_owned(),
+            record("sha\nbranch: queue-batch/6-1\nentries: a/b gone\n"),
+        ),
+    ]);
+    let refs = json!([{"ref": "refs/heads/queue/a/b", "object": {"sha": "aaaa"}}]).to_string();
+    let forge = StubForge::start("secret", (200, refs), commits);
+    let now = NOW.to_string();
+    let (code, out, _) = invoke(&[
+        ("QUEUE_FORGE", &forge.addr),
+        ("QUEUE_REPO", "org/repo"),
+        ("QUEUE_READ_TOKEN_FILE", &tok),
+        ("QUEUE_NOW", &now),
+    ]);
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(
+        out,
+        "9000 queue-batch/7-1 (a batch which is not settled)\n100 queue/a/b\n"
+    );
 }

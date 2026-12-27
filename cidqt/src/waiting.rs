@@ -87,8 +87,34 @@ pub fn run(
 
     let mut rows: Vec<(i64, String)> = Vec::with_capacity(refs.len());
     let mut oldest: i64 = 0;
+    let Ok(batches) = client.batch_records() else {
+        let _ = writeln!(
+            stderr,
+            "queue-wait: the forge could not be asked for the batches"
+        );
+        return 2;
+    };
+    for (ref_name, sha) in &batches {
+        let Ok((t, message)) = client.commit(sha) else {
+            let _ = writeln!(
+                stderr,
+                "queue-wait: the forge could not be asked for the commit {sha} of {ref_name}"
+            );
+            return 2;
+        };
+        // A record whose entries all left the queue is a leftover, not a batch somebody waits for.
+        if !names_one_of(&message, refs.iter().map(|(_, tip)| tip.as_str())) {
+            continue;
+        }
+        let age = now.saturating_sub(t).max(0);
+        oldest = oldest.max(age);
+        let name = ref_name
+            .strip_prefix("refs/queue-batches/")
+            .unwrap_or(ref_name);
+        rows.push((age, format!("{name} (a batch which is not settled)")));
+    }
     for (ref_name, sha) in refs {
-        let Ok(t) = client.tip_time(&sha) else {
+        let Ok((t, _)) = client.commit(&sha) else {
             let _ = writeln!(
                 stderr,
                 "queue-wait: the forge could not be asked for the commit {sha} of {ref_name}"
@@ -168,14 +194,30 @@ impl Client {
         }
     }
 
-    fn tip_time(&self, sha: &str) -> Result<i64, ()> {
+    /// The records of the batches (`refs/queue-batches/**`) as `(ref_name, sha)`.
+    fn batch_records(&self) -> Result<Vec<(String, String)>, ()> {
+        let (status, body) = self.get("git/refs/queue-batches/")?;
+        match status {
+            200 => parse_refs(&body, "refs/queue-batches/").ok_or(()),
+            404 => Ok(Vec::new()),
+            _ => Err(()),
+        }
+    }
+
+    /// The commit's time and message.
+    fn commit(&self, sha: &str) -> Result<(i64, String), ()> {
         let (status, body) = self.get(&format!("git/commits/{sha}"))?;
         if status != 200 {
             return Err(());
         }
         let value: Value = serde_json::from_slice(&body).map_err(|_| ())?;
         let iso = extract_commit_date(&value).ok_or(())?;
-        parse_rfc3339(iso).ok_or(())
+        let message = value
+            .get("commit")
+            .and_then(|c| c.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        Ok((parse_rfc3339(iso).ok_or(())?, message.to_owned()))
     }
 }
 
@@ -184,6 +226,19 @@ impl Client {
 /// Forgejo answers an array of ref objects, or a single object for an exact match.
 /// Only refs starting with `refs/heads/queue/` are kept.
 pub fn parse_waiting_refs(body: &[u8]) -> Option<Vec<(String, String)>> {
+    parse_refs(body, QUEUE_REF_PREFIX)
+}
+
+/// Whether the `entries:` line of a batch record names one of the tips.
+fn names_one_of<'a>(message: &str, mut tips: impl Iterator<Item = &'a str>) -> bool {
+    let entries = message
+        .lines()
+        .find_map(|l| l.strip_prefix("entries:"))
+        .unwrap_or_default();
+    tips.any(|tip| entries.split_whitespace().any(|word| word == tip))
+}
+
+fn parse_refs(body: &[u8], prefix: &str) -> Option<Vec<(String, String)>> {
     let value: Value = serde_json::from_slice(body).ok()?;
     let items: &[Value] = match &value {
         Value::Array(arr) => arr.as_slice(),
@@ -193,7 +248,7 @@ pub fn parse_waiting_refs(body: &[u8]) -> Option<Vec<(String, String)>> {
     let mut out = Vec::new();
     for item in items {
         let ref_name = item.get("ref").and_then(Value::as_str)?;
-        if !ref_name.starts_with(QUEUE_REF_PREFIX) {
+        if !ref_name.starts_with(prefix) {
             continue;
         }
         let sha = item

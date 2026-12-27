@@ -244,7 +244,7 @@ string with arguments works. It finds the batch branch in `QUEUE_BATCH_REF`; `ci
 
 ### Without a waiting run (`QUEUE_DETACH`)
 
-A run which waits for its batch's checks holds a runner for as long as they take. With `QUEUE_DETACH=1` it publishes the batch, starts the checks and ends. Nothing new is stored: the batch's record, its runs, `refs/verdicts` and `refs/tried` say what is left to do. The next run finds the batch whose record stands on the current main and whose entries all wait at the recorded tips. While its checks go on, that run ends at once; when they have ended, it lands the batch, or rejects or halves it, and starts the next one. A batch older than `QUEUE_CI_WAIT` is waited for as without the setting, which ends it; one which has no run at all by then was never judged, and its entries are batched anew. A red batch is rejected or halved by the run which finds it, and the halves are started and left in the same way. Runs after a failure nobody can put on an entry, the halving of a batch whose checks did not end, and everything on a red main wait as before. Set it for `cidq run` in `queue.yml` only.
+A run which waits for its batch's checks holds a runner for as long as they take. With `QUEUE_DETACH=1` it publishes the batch, starts the checks and ends. Nothing new is stored: the batch's record, its runs, `refs/verdicts` and `refs/tried` say what is left to do. The next run finds the batch whose record stands on the current main and whose entries all wait at the recorded tips. While its checks go on, that run ends at once; when they have ended, it lands the batch, or rejects or halves it, and starts the next one. `QUEUE_CI_WAIT` ends no checks here: while a job of the batch runs or waits at the forge, the batch is left alone however old it is. One older than that of which nothing runs or waits is taken over and judged by what there is; one which has no run at all by then was never judged, and its entries are batched anew. A red batch is rejected or halved by the run which finds it, and the halves are started and left in the same way. Runs after a failure nobody can put on an entry, the halving of a batch whose checks did not end, and everything on a red main wait as before. Set it for `cidq run` in `queue.yml` only.
 
 Something has to start the queue when the checks end. A push to `queue/**` does, so a lost start is made up by the next entry. For the rest, a last job in the batch's workflow dispatches `queue.yml`:
 
@@ -401,7 +401,9 @@ tag = "3.0.0"
 ## `cidq waiting`
 
 The waiting-ref age probe: asks the forge's Git API for `refs/heads/queue/` and each waiting ref's tip-commit timestamp, prints
-`<age> <ref>` lines oldest first, and judges the age against `QUEUE_WAIT_MAX`.
+`<age> <ref>` lines oldest first, and judges the age against `QUEUE_WAIT_MAX`. A batch whose record names a tip which still
+waits is listed too, as `<age> <batch> (a batch which is not settled)`: one which nobody settles (its last job never ran and
+nothing was pushed since) is seen here, and its entries turn the probe red.
 
 | Variable | Meaning |
 |---|---|

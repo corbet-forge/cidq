@@ -249,6 +249,7 @@ impl Config {
             snapshot: None,
             wait_all: false,
             deadline: None,
+            keep_going: self.detach,
         }
     }
 }
@@ -1760,7 +1761,8 @@ impl<'a> QueueRun<'a> {
                 _ => {}
             }
             let red_before = self.tried_ref(&tree).is_some_and(|v| self.batch_red(&v));
-            if adopted.is_none() && vref.is_none() && red_before {
+            // Halved without being checked again; one entry alone is always checked anew, whatever its tree was before.
+            if adopted.is_none() && vref.is_none() && red_before && kept.len() > 1 {
                 self.state.last_red = "red when it was checked before".to_owned();
                 self.judged_red(&mut out, &kept, &built, &base);
                 return out;
@@ -2140,6 +2142,10 @@ impl<'a> QueueRun<'a> {
             .trim()
             .parse::<i64>()
             .is_ok_and(|at| self.clock.epoch_secs() - at > self.cfg.ci_wait as i64);
+        let jobs_of = |id| self.api.run_jobs(&self.repo, id).ok().flatten();
+        let alive = runs
+            .as_ref()
+            .is_some_and(|runs| ci::still_going(runs, &jobs_of, batch_ref, &list));
         // No run at all after that time: the checks were never started, or their runs are gone. Nothing was judged,
         // so there is nothing to take over, and the entries are batched anew.
         if old && runs.is_some_and(|runs| runs.is_empty()) {
@@ -2150,7 +2156,7 @@ impl<'a> QueueRun<'a> {
             sha: head.to_owned(),
             record_commit: record_commit.to_owned(),
             entries,
-            going: !finished && !old,
+            going: !finished && (!old || alive),
         })
     }
 
@@ -2406,7 +2412,8 @@ impl<'a> QueueRun<'a> {
         }
         let mut main_was = String::new();
         if !self.state.checks_work {
-            if reds.len() > 1 {
+            // A detached run sees one red at a time, so one red is not enough to leave main unread.
+            if reds.len() > 1 || self.cfg.detach {
                 match self.check_main_again() {
                     Some(false) => {}
                     red => {

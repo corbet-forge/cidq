@@ -7385,7 +7385,14 @@ fn a_detached_red_batch_is_halved_across_runs_and_only_the_culprit_leaves() {
 
     let (_, pending, said, _) = start(&f, &lander, "4", Script::default(), &["bad"]);
     assert!(pending, "{said}");
-    let (_, pending, said, _) = start(&f, &lander, "5", red("4"), &["bad"]);
+    // One red alone: main is checked once more before the entry is rejected.
+    let main = f.origin_ref("refs/heads/main").unwrap();
+    let mut script = red("4");
+    script.after_dispatch_runs.insert(
+        "queue-batch/5-1".to_owned(),
+        vec![run_json(8, "ci.yml", "success", "queue-batch/5-1", &main)],
+    );
+    let (_, pending, said, _) = start(&f, &lander, "5", script, &["bad"]);
     assert!(!pending, "{said}");
     assert!(
         f.origin_ref("refs/heads/queue-rejected/bad").is_some(),
@@ -7447,4 +7454,57 @@ fn a_detached_batch_without_any_run_is_not_judged_and_is_made_again() {
     assert!(f.origin_ref("refs/heads/queue-batch/2-1").is_some());
     assert_eq!(f.origin_ref("refs/heads/main").unwrap(), main);
     assert!(f.origin_ref("refs/heads/queue/a").is_some());
+}
+
+/// Runners which fail everything: each half is red alone in its own run, and main is read before anybody leaves.
+#[test]
+fn detached_reds_one_per_run_reject_nobody_while_main_is_not_proven() {
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    f.add_queue("b", "b.txt", 2);
+    let lander = f.lander("ok");
+    let red = |run_id: &str| {
+        let mut script = checked(&f, run_id, "failure");
+        script
+            .jobs
+            .insert(7, vec![job_json(11, 7, "build", "failure")]);
+        script.logs.insert(11, REAL_FAIL.to_owned());
+        script
+    };
+    start(&f, &lander, "1", Script::default(), &["a", "b"]);
+    start(&f, &lander, "2", red("1"), &["a", "b"]);
+    let (_, _, said, _) = start(&f, &lander, "3", red("2"), &["a", "b"]);
+    assert!(said.contains("main itself is checked once more"), "{said}");
+    assert!(
+        f.origin_ref("refs/heads/queue-rejected/a").is_none(),
+        "{said}"
+    );
+    assert!(
+        f.origin_ref("refs/heads/queue-rejected/b").is_none(),
+        "{said}"
+    );
+}
+
+/// Past the wait, a batch whose jobs still run or wait is neither ended nor made again.
+#[test]
+fn an_old_detached_batch_with_a_running_job_is_left_alone() {
+    use cidq::lock::Run as _;
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    start(&f, &lander, "1", Script::default(), &["a"]);
+    let mut script = checked(&f, "1", "running");
+    script
+        .jobs
+        .insert(7, vec![job_json(11, 7, "build", "running")]);
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    *clock.epoch.lock().unwrap() = 4_000_000_000;
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, detached(&f, &lander, "2"));
+    q.cleanup();
+    let ok = cidq::lock::Run::process(&mut q, &["a".to_owned()]);
+    assert!(ok && q.pending(), "{}", sink.joined());
+    assert_eq!(forge.with(|s| s.dispatches.len()), 0, "{}", sink.joined());
+    assert_eq!(forge.with(|s| s.cancelled.len()), 0, "{}", sink.joined());
+    assert!(f.origin_ref("refs/heads/queue-batch/1-1").is_some());
 }
