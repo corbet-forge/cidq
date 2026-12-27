@@ -132,12 +132,12 @@ fn repo() -> RepoId {
     RepoId::parse(REPO).unwrap()
 }
 
-fn config(workflows: &[&str], wait_secs: u64, poll_secs: u64) -> CiConfig {
+fn config(workflows: &[&str], poll_secs: u64) -> CiConfig {
     CiConfig {
         token: None,
         snapshot: None,
         workflows: workflows.iter().map(|s| s.to_string()).collect(),
-        ci_wait: Duration::from_secs(wait_secs),
+        runner_labels: vec!["linux".to_owned()],
         poll: Duration::from_secs(poll_secs),
         wait_all: false,
         deadline: None,
@@ -552,7 +552,7 @@ fn case_1_the_stuck_run_of_2026_11_27_is_red_after_two_polls() {
         &repo(),
         SHA,
         "",
-        &config(&["ci.yml"], 4, 1),
+        &config(&["ci.yml"], 1),
         &clock,
         &mut said.sink(),
         &mut said.line_sink(),
@@ -593,7 +593,7 @@ fn stalled_needs_two_consecutive_polls() {
         &repo(),
         SHA,
         "",
-        &config(&["ci.yml"], 4, 1),
+        &config(&["ci.yml"], 1),
         &clock,
         &mut said.sink(),
         &mut said.line_sink(),
@@ -666,7 +666,7 @@ fn case_2_a_failed_job_is_red_at_once_and_cancels_only_the_batch_run() {
 
     let clock = FakeClock::new();
     let said = new_said();
-    let mut cfg9 = config(&["ci.yml"], 4, 1);
+    let mut cfg9 = config(&["ci.yml"], 1);
     cfg9.snapshot = Some({
         // The fresh reading the wait cancels from: this test's own forge,
         // made through the one reading function over the forge interface,
@@ -755,7 +755,7 @@ fn case_2_a_failed_job_is_red_at_once_and_cancels_only_the_batch_run() {
         &repo(),
         SHA,
         "",
-        &config(&["ci.yml"], 4, 1),
+        &config(&["ci.yml"], 1),
         &clock,
         &mut said3.sink(),
         &mut said3.line_sink(),
@@ -879,7 +879,7 @@ fn case_2b_a_failed_ci_verdict_alone_never_fails_fast_and_a_running_job_times_ou
         &repo(),
         SHA,
         "queue-batch/9-1",
-        &config(&["ci.yml"], 4, 1),
+        &config(&["ci.yml"], 1),
         &clock,
         &mut said.sink(),
         &mut said.line_sink(),
@@ -954,7 +954,7 @@ fn case_5_a_finished_run_is_never_asked_for_its_jobs() {
             &repo(),
             SHA,
             "",
-            &config(&["ci.yml"], 4, 1),
+            &config(&["ci.yml"], 1),
             &clock,
             &mut said.sink(),
             &mut said.line_sink()
@@ -969,7 +969,7 @@ fn case_5_a_finished_run_is_never_asked_for_its_jobs() {
             &repo(),
             SHA,
             "",
-            &config(&["ci.yml"], 4, 1),
+            &config(&["ci.yml"], 1),
             &clock,
             &mut said2.sink(),
             &mut said2.line_sink()
@@ -1244,7 +1244,7 @@ fn case_12_only_the_batch_ref_counts_beside_the_hold_runs() {
             &repo(),
             SHA,
             "queue-batch/12-1",
-            &config(&["ci.yml"], 4, 1),
+            &config(&["ci.yml"], 1),
             &clock,
             &mut said.sink(),
             &mut said.line_sink()
@@ -1268,7 +1268,7 @@ fn case_12_only_the_batch_ref_counts_beside_the_hold_runs() {
             &repo(),
             SHA,
             "queue-batch/12-1",
-            &config(&["ci.yml"], 4, 1),
+            &config(&["ci.yml"], 1),
             &clock,
             &mut said2.sink(),
             &mut said2.line_sink()
@@ -1844,7 +1844,7 @@ fn settle_script() -> Script {
 }
 
 fn settle_cfg() -> CiConfig {
-    config(&["fleet.yml", "history.yml"], 4, 1)
+    config(&["fleet.yml", "history.yml"], 1)
 }
 
 #[test]
@@ -2079,7 +2079,7 @@ fn case_1_through_fake_forgejo_drives_the_real_api() {
         &repo(),
         SHA,
         "",
-        &config(&["ci.yml"], 4, 1),
+        &config(&["ci.yml"], 1),
         &clock,
         &mut said.sink(),
         &mut said.line_sink(),
@@ -2118,7 +2118,7 @@ fn verdict_failure_error_and_cancelled_words_are_failure() {
                 &repo(),
                 SHA,
                 "",
-                &config(&["ci.yml"], 4, 1),
+                &config(&["ci.yml"], 1),
                 &clock,
                 &mut said.sink(),
                 &mut said.line_sink()
@@ -2151,7 +2151,7 @@ fn two_runs(second: &str) -> Vec<Value> {
 fn wait_one(script: Script) -> (WaitOutcome, Vec<u64>) {
     let forge = Scripted::new(script);
     let api = forge.api();
-    let mut cfg = config(&["fleet.yml", "gate.yml"], 4, 1);
+    let mut cfg = config(&["fleet.yml", "gate.yml"], 1);
     cfg.wait_all = true;
     let clock = FakeClock::new();
     cfg.deadline = Some(clock.epoch_secs() + 100);
@@ -2312,7 +2312,7 @@ fn a_replaced_record_is_refused_in_the_wait_with_the_one_line() {
     let api = forge.api();
     let api2 = forge.api();
     let repo2 = repo();
-    let mut cfg9 = config(&["ci.yml"], 4, 1);
+    let mut cfg9 = config(&["ci.yml"], 1);
     cfg9.snapshot = Some((
         Arc::new(move || {
             BatchSnapshot::read(
@@ -2467,20 +2467,30 @@ fn the_heads_are_read_after_the_runs_an_orphan_is_judged_by() {
     assert!(forge.with(|s| s.cancelled.is_empty()));
 }
 
-/// `ci_wait` ends no job which runs, and nothing which cannot be read; the queue's own deadline ends the poll. Jobs
-/// which only wait are given up past it, as before.
+/// No age ends anything: what runs, waits for a served label or cannot be read is waited for until the queue's own
+/// deadline. Given up at once: a job which waits for a label no runner serves, and a run which has ended.
 #[test]
-fn the_wait_gives_up_only_what_is_known_not_to_run() {
-    for (status, runs_unreadable, jobs_unreadable, long) in [
-        ("running", false, false, true),
-        ("running", true, false, true),
-        ("waiting", false, true, true),
-        ("waiting", false, false, false),
-        ("success", false, false, false),
+fn the_wait_gives_up_only_what_is_known_not_to_go_on() {
+    for (status, label, served, runs_unreadable, jobs_unreadable, long) in [
+        ("running", "linux", "linux", false, false, true),
+        // A started job is never touched, whatever the list says.
+        ("running", "nobody", "linux", false, false, true),
+        ("running", "linux", "linux", true, false, true),
+        ("waiting", "nobody", "linux", false, true, true),
+        ("waiting", "linux", "linux", false, false, true),
+        // No list, or no label said: nothing is known.
+        ("waiting", "nobody", "", false, false, true),
+        ("waiting", "", "linux", false, false, true),
+        ("waiting", "nobody", "linux", false, false, false),
+        ("success", "linux", "linux", false, false, false),
     ] {
         let mut script = Script::default();
         script.runs = vec![two_runs("running").remove(1)];
-        script.jobs.insert(62, vec![job_json(621, "gate", status)]);
+        let mut job = job_json(621, "gate", status);
+        if !label.is_empty() {
+            job["runs_on"] = json!([label]);
+        }
+        script.jobs.insert(62, vec![job]);
         script.runs_unreadable = runs_unreadable;
         script.jobs_unreadable = if jobs_unreadable {
             vec![62]
@@ -2489,7 +2499,8 @@ fn the_wait_gives_up_only_what_is_known_not_to_run() {
         };
         let forge = Scripted::new(script);
         let api = forge.api();
-        let mut cfg = config(&["gate.yml"], 4, 1);
+        let mut cfg = config(&["gate.yml"], 1);
+        cfg.runner_labels = served.split_whitespace().map(str::to_owned).collect();
         let clock = FakeClock::new();
         cfg.deadline = Some(clock.epoch_secs() + 100);
         let said = new_said();
@@ -2503,12 +2514,75 @@ fn the_wait_gives_up_only_what_is_known_not_to_run() {
             &mut said.sink(),
             &mut said.line_sink(),
         );
-        let case = format!("{status} {runs_unreadable} {jobs_unreadable}");
+        let case = format!("{status} {label} [{served}] {runs_unreadable} {jobs_unreadable}");
         assert_eq!(outcome, WaitOutcome::Timeout, "{case}");
         assert_eq!(
             clock.total_slept() > Duration::from_secs(50),
             long,
             "{case}"
         );
+    }
+}
+
+/// Counts the requests made of the forge, and ends a test which loops without end.
+struct Counted {
+    inner: Arc<dyn cidf::http::Http>,
+    requests: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl cidf::http::Http for Counted {
+    fn send(&self, request: &Request) -> cidf::Result<Response> {
+        let n = self
+            .requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(n < 1000, "a wait which does not pause between two looks");
+        self.inner.send(request)
+    }
+}
+
+/// Every look at the forge is followed by a pause, also where it answers nothing usable and `QUEUE_POLL` is 0.
+#[test]
+fn a_forge_which_never_answers_properly_is_asked_once_a_pause() {
+    for (runs_unreadable, jobs_unreadable, wait_all) in [
+        (true, false, false),
+        (true, false, true),
+        (false, true, false),
+        (false, true, true),
+    ] {
+        let mut script = Script::default();
+        script.runs = vec![two_runs("running").remove(1)];
+        script.runs_unreadable = runs_unreadable;
+        script.jobs_unreadable = if jobs_unreadable {
+            vec![62]
+        } else {
+            Vec::new()
+        };
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let api = connect(
+            Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap(),
+            Arc::new(Counted {
+                inner: Scripted::new(script).http(),
+                requests: requests.clone(),
+            }),
+            Some(Token::new("tok")),
+        );
+        let mut cfg = config(&["gate.yml"], 0);
+        cfg.wait_all = wait_all;
+        let clock = FakeClock::new();
+        cfg.deadline = Some(clock.epoch_secs() + 60);
+        let said = new_said();
+        wait_ci(
+            &*api,
+            &repo(),
+            SHA,
+            "",
+            &cfg,
+            &clock,
+            &mut said.sink(),
+            &mut said.line_sink(),
+        );
+        // A minute, one look a second, and a few requests in each look.
+        let asked = requests.load(std::sync::atomic::Ordering::SeqCst);
+        assert!((30..=300).contains(&asked), "{asked}");
     }
 }

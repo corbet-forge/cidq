@@ -97,6 +97,9 @@ fn nonempty(get: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<String> 
     get(name).filter(|v| !v.is_empty())
 }
 
+/// What a refusal of the lander is called, in the reason and in the statuses.
+const LANDER_REFUSED: &str = "the lander refused the green batch";
+
 /// The environment of `cidq run` (`queue-run.sh:1-30`), read through `get`.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -114,7 +117,7 @@ pub struct Config {
     pub generated_cmd: String,
     pub generator_lane: String,
     pub max_batch: usize,
-    pub ci_wait: u64,
+    pub runner_labels: String,
     pub poll: u64,
     pub run_id: String,
     pub attempt: u32,
@@ -145,8 +148,11 @@ impl Config {
         let generated_cmd = nonempty(get, "QUEUE_GENERATED_CMD").unwrap_or_default();
         let generator_lane = nonempty(get, "QUEUE_GENERATOR_LANE").unwrap_or_default();
         let max_batch = num(get, "QUEUE_MAX_BATCH", 20).max(0) as usize;
-        let ci_wait = num(get, "QUEUE_CI_WAIT", 3600).max(0) as u64;
-        let poll = num(get, "QUEUE_POLL", 15).max(0) as u64;
+        if nonempty(get, "QUEUE_CI_WAIT").is_some() {
+            println!("queue: QUEUE_CI_WAIT is no longer used: the queue ends nothing for its age");
+        }
+        let runner_labels = nonempty(get, "QUEUE_RUNNER_LABELS").unwrap_or_default();
+        let poll = num(get, "QUEUE_POLL", 15).max(1) as u64;
         // The forge's run id, handed in by the workflow that runs the queue
         // (`QUEUE_RUN_ID`, or the forge's own `GITHUB_RUN_ID`): it cannot repeat,
         // so a second run never presents itself under the first's id. Without one
@@ -211,7 +217,7 @@ impl Config {
             generated_cmd,
             generator_lane,
             max_batch,
-            ci_wait,
+            runner_labels,
             poll,
             run_id,
             attempt,
@@ -243,7 +249,11 @@ impl Config {
     pub fn ci_config(&self) -> ci::CiConfig {
         ci::CiConfig {
             workflows: self.ci_list(),
-            ci_wait: Duration::from_secs(self.ci_wait),
+            runner_labels: self
+                .runner_labels
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
             poll: Duration::from_secs(self.poll),
             token: Some(Token::new(self.token.clone())),
             snapshot: None,
@@ -301,8 +311,8 @@ struct OpenBatch {
     entries: Vec<String>,
     /// Its checks are still going, or cannot be read.
     going: bool,
-    /// Something of its checks runs, or cannot be read.
-    held: bool,
+    /// Every run of it has ended: it has a result to take.
+    ended: bool,
 }
 
 /// An entry whose checks were red alone, at the tip they ran on.
@@ -1310,6 +1320,15 @@ impl<'a> QueueRun<'a> {
                     self.cfg.run_id
                 ),
             );
+        } else if red == format!("{LANDER_REFUSED} with exit 1") {
+            // It refused and did not fail: the same refs on the same main can only be refused again.
+            self.say_line(&format!(
+                "queue: {red}: no follow-up run; the next push tries again"
+            ));
+            self.set_statuses(
+                &tips,
+                &format!("still queued, not landed: {red}; the next push tries again"),
+            );
         } else if self.cfg.attempt < 2 {
             let next = self.cfg.attempt + 1;
             self.say_notice(&cidn::Notice::FollowUpRun {
@@ -1511,9 +1530,9 @@ impl<'a> QueueRun<'a> {
             return None;
         }
         let now = self.clock.epoch_secs();
-        if now + self.cfg.ci_wait as i64 > self.deadline() {
+        if now >= self.deadline() {
             self.state.out_of_time = true;
-            return Some("its checks may not end before the time limit of the queue's workflow");
+            return Some("the time of this run is up");
         }
         let held = now - self.began;
         let spent = self.cfg.hold_max.is_some_and(|b| b > 0 && held >= b);
@@ -1754,7 +1773,11 @@ impl<'a> QueueRun<'a> {
         let mut adopted = None;
         if self.may_leave() {
             match self.open_batch() {
-                Some(open) if !open.going && self.tree_of(&open.sha) == tree => {
+                Some(open)
+                    if !open.going
+                        && self.tree_of(&open.sha) == tree
+                        && (open.ended || !self.marked_unended(&open.entries)) =>
+                {
                     adopted = Some(open)
                 }
                 Some(open) if !open.going => {
@@ -1810,6 +1833,9 @@ impl<'a> QueueRun<'a> {
         let mut outcome = WaitOutcome::Red;
         let mut runner_fault = false;
         let mut unstarted = false;
+        // Why nobody can take a waiting job, and how long the batch was waited for.
+        let mut untaken = None;
+        let mut waited = 0;
         if let Some(v) = &vref {
             if self.verdict_of(v, "") == CiVerdict::Success {
                 self.say_notice(&cidn::Notice::TreeAlreadyGreen {
@@ -1834,6 +1860,7 @@ impl<'a> QueueRun<'a> {
                     return out;
                 }
             }
+            let waited_from = self.clock.epoch_secs();
             (outcome, runner_fault) =
                 self.wait_for_checks(&batch_ref, &sha, &record_commit, kept.len() == 1);
             if outcome != WaitOutcome::Green && !runner_fault && self.goes_on(&sha, &batch_ref) {
@@ -1851,10 +1878,18 @@ impl<'a> QueueRun<'a> {
                 );
             }
             // Asked before the clean-up cancels what still waits.
+            if outcome == WaitOutcome::Timeout {
+                waited = (self.clock.epoch_secs() - waited_from).max(0) as u64;
+                untaken = self.untaken(&sha, &batch_ref);
+            }
             unstarted = outcome == WaitOutcome::Timeout && !self.any_job_started(&sha, &batch_ref);
-            if unstarted {
-                self.state.last_red = format!("no job started in {} s", self.cfg.ci_wait);
-            } else if !runner_fault {
+            if let Some(why) = &untaken {
+                self.say_line(&format!("queue: {why}"));
+                self.state.last_red.clone_from(why);
+            } else if unstarted {
+                self.state.last_red = "no job of the checks started".to_owned();
+            }
+            if !unstarted && !runner_fault {
                 self.state.runners = true;
             }
             // Red and judged, after the reasons were read: a run that outlasted the wait is cancelled, nobody
@@ -1899,6 +1934,9 @@ impl<'a> QueueRun<'a> {
             self.clear_time_marks(&kept);
             self.clear_unended(&built);
             let lrc = land(&self.cfg.land_cmd, &sha, &batch_ref);
+            if lrc == 0 {
+                self.say_where_checked(&tree, &sha);
+            }
             self.delete_own_batch(&batch_ref, &record_commit, &sha);
             if lrc == 0 {
                 self.say_notice(&cidn::Notice::BatchLanded {
@@ -1919,7 +1957,7 @@ impl<'a> QueueRun<'a> {
                 return out;
             }
             self.say_notice(&cidn::Notice::LanderRefused { exit: lrc });
-            self.state.last_red = format!("the lander refused the green batch with exit {lrc}");
+            self.state.last_red = format!("{LANDER_REFUSED} with exit {lrc}");
             self.state.fault = true;
             out.fault = true;
             return out;
@@ -1940,7 +1978,7 @@ impl<'a> QueueRun<'a> {
         if outcome == WaitOutcome::Timeout {
             self.say_notice(&cidn::Notice::CiTimedOut {
                 sha: sha.clone(),
-                seconds: self.cfg.ci_wait,
+                seconds: waited,
             });
             if !unstarted || kept.len() == 1 {
                 self.mark_unended(&built);
@@ -1948,7 +1986,9 @@ impl<'a> QueueRun<'a> {
             out.fold(if unstarted {
                 self.nothing_started(&kept, &sha)
             } else {
-                self.dropped(&kept, "the checks did not end in time")
+                let why =
+                    untaken.unwrap_or_else(|| "the checks ended without a verdict".to_owned());
+                self.dropped(&kept, &why)
             });
             return out;
         }
@@ -2114,10 +2154,20 @@ impl<'a> QueueRun<'a> {
     /// Whether the run's own time is up while something of these checks still runs or waits, or cannot be read.
     fn goes_on(&mut self, sha: &str, batch_ref: &str) -> bool {
         let list = self.cfg.ci_list();
+        let served = self.cfg.ci_config().runner_labels;
         let jobs_of = |id| self.api.run_jobs(&self.repo, id).ok().flatten();
         let alive = ci::runs_of_api(&*self.api, &self.repo, sha, batch_ref, &list)
-            .is_none_or(|runs| ci::still_going(&runs, &jobs_of, batch_ref, &list));
+            .is_none_or(|runs| ci::still_going(&runs, &jobs_of, batch_ref, &list, &served));
         alive && self.clock.epoch_secs() >= self.deadline()
+    }
+
+    /// Why nobody can take a waiting job of the checks of `sha` ([`ci::unserved`]).
+    fn untaken(&self, sha: &str, batch_ref: &str) -> Option<String> {
+        let list = self.cfg.ci_list();
+        let served = self.cfg.ci_config().runner_labels;
+        let jobs_of = |id| self.api.run_jobs(&self.repo, id).ok().flatten();
+        let runs = ci::runs_of_api(&*self.api, &self.repo, sha, batch_ref, &list)?;
+        ci::unserved(&runs, &jobs_of, batch_ref, &list, &served)
     }
 
     /// The run ends and the batch stays as it is: nothing of its checks is cancelled, and nothing is counted.
@@ -2167,21 +2217,14 @@ impl<'a> QueueRun<'a> {
         let finished = runs.as_ref().is_some_and(|runs| {
             !runs.is_empty() && runs.iter().all(|run| ci::is_finished(&run.status))
         });
-        // Past the time a batch is waited for, it is taken over all the same: the wait then says what is missing.
-        let (_, made) = self
-            .git
-            .capture(&["log", "-1", "--format=%ct", record_commit]);
-        let old = made
-            .trim()
-            .parse::<i64>()
-            .is_ok_and(|at| self.clock.epoch_secs() - at > self.cfg.ci_wait as i64);
+        let served = self.cfg.ci_config().runner_labels;
         let jobs_of = |id| self.api.run_jobs(&self.repo, id).ok().flatten();
         let alive = runs
             .as_ref()
-            .is_none_or(|runs| ci::holds(runs, &jobs_of, batch_ref, &list));
-        // No run at all after that time: the checks were never started, or their runs are gone. Nothing was judged,
-        // so there is nothing to take over, and the entries are batched anew.
-        if old && runs.as_ref().is_some_and(|runs| runs.is_empty()) {
+            .is_none_or(|runs| ci::still_going(runs, &jobs_of, batch_ref, &list, &served));
+        // No run at all: the checks were never started, or their runs are gone. Nothing was judged, so there is nothing
+        // to take over, and the entries are batched anew.
+        if runs.as_ref().is_some_and(|runs| runs.is_empty()) {
             return None;
         }
         // A check of main which has ended: its runs are on main itself, where they are read.
@@ -2193,8 +2236,8 @@ impl<'a> QueueRun<'a> {
             sha: head.to_owned(),
             record_commit: record_commit.to_owned(),
             entries,
-            going: !finished && (!old || alive),
-            held: !finished && alive,
+            going: !finished && alive,
+            ended: finished,
         })
     }
 
@@ -2593,19 +2636,31 @@ impl<'a> QueueRun<'a> {
 
     /// The last job of a batch's workflow starts the queue, so its run is not over yet: wait for that one
     /// (`QUEUE_AFTER_RUN`), else its batch reads as still going.
-    pub fn wait_for_the_run_which_started_this(&self) {
+    pub fn wait_for_the_run_which_started_this(&mut self) {
+        let until = self.deadline();
         let Some(id) = self.cfg.after_run else {
             return;
         };
-        let mut left = self.cfg.ci_wait;
         while matches!(self.api.run(&self.repo, id), Ok(Some(run)) if !ci::is_finished(&run.status))
+            && self.clock.epoch_secs() < until
         {
-            if left == 0 {
-                return;
-            }
-            let step = self.cfg.poll.clamp(1, left);
-            self.clock.sleep(Duration::from_secs(step));
-            left -= step;
+            self.clock.sleep(Duration::from_secs(self.cfg.poll.max(1)));
+        }
+    }
+
+    /// A commit which landed because its tree was green before has no run of its own: its status says which commit was
+    /// checked.
+    fn say_where_checked(&mut self, tree: &str, sha: &str) {
+        let Some(checked) = self.verdict_ref(tree).filter(|checked| checked != sha) else {
+            return;
+        };
+        let status = cidn::Status {
+            state: cidf::StatusState::Success,
+            description: format!("checked at {checked}: the same tree"),
+            target_url: None,
+        };
+        if self.sink.set_status(sha, &status).is_err() {
+            self.say_line(&format!("queue: could not set the status of {sha}"));
         }
     }
 
@@ -3032,6 +3087,15 @@ impl<'a> QueueRun<'a> {
         marks
     }
 
+    /// Whether one of these entries has a mark of [`UNENDED`].
+    fn marked_unended(&mut self, entries: &[String]) -> bool {
+        let marks = self.unended();
+        entries
+            .iter()
+            .filter_map(|e| self.batch.queue_sha(e))
+            .any(|tip| marks.get(&tip).is_some_and(|n| *n > 0))
+    }
+
     /// The checks of a batch with these tips did not end in time.
     fn mark_unended(&mut self, tips: &[Option<String>]) {
         self.change_unended(tips, |n| n + 1);
@@ -3257,8 +3321,7 @@ impl LockRun for QueueRun<'_> {
             return false;
         }
         match self.open_batch() {
-            // Without `QUEUE_DETACH` only a batch of which something runs is waited for by a run which did not make it.
-            Some(open) if open.held || (open.going && self.cfg.detach) => {
+            Some(open) if open.going => {
                 self.say_line(&format!(
                     "queue: {} is still being checked; the waiting refs are tried when it has its result",
                     open.batch_ref
@@ -3268,7 +3331,13 @@ impl LockRun for QueueRun<'_> {
             }
             // Its own entries first: with others beside them they would not make the content which was checked. A
             // check of main itself holds no entry.
-            Some(open) if !open.going && !open.entries.is_empty() && !self.main_red_now() => {
+            // One whose entries are already known not to end waits its turn like them.
+            Some(open)
+                if !open.going
+                    && !open.entries.is_empty()
+                    && (open.ended || !self.marked_unended(&open.entries))
+                    && !self.main_red_now() =>
+            {
                 return self.round(&open.entries).ok()
             }
             _ => {}
@@ -3629,7 +3698,6 @@ mod tests {
         .unwrap();
         assert_eq!(c.ci_workflows, "ci.yml");
         assert_eq!(c.max_batch, 20);
-        assert_eq!(c.ci_wait, 3600);
         assert_eq!(c.poll, 15);
         assert_eq!(c.attempt, 1);
         assert_eq!(c.hold_max, None);

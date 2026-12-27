@@ -175,7 +175,7 @@ dependencies = [
 [[package]]
 name = "cfrgf"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#3745bd3156b052caa04969d50ff3e08255835655"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#9b85e9e7fe80621eaf6770f017422cd415a7a2ef"
 dependencies = [
  "cfrgl",
  "cidf",
@@ -200,7 +200,7 @@ dependencies = [
 [[package]]
 name = "cfrgl"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#8630706a9e8ac0a408a0ca015e3c4c411f7739f9"
+source = "git+https://git.corbet.ch/corbet-forge/cidl?branch=main#57a3782c0fd191926b487369886e9d059c00bf66"
 dependencies = [
  "process-wrap",
  "serde_json",
@@ -224,7 +224,7 @@ dependencies = [
 [[package]]
 name = "cidf"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#3745bd3156b052caa04969d50ff3e08255835655"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#9b85e9e7fe80621eaf6770f017422cd415a7a2ef"
 dependencies = [
  "getrandom 0.4.4",
  "rustls",

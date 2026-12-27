@@ -110,7 +110,9 @@ pub struct CiConfig {
     /// reason, so [`wait_ci`] cancels no run and answers red only when every gating run has ended.
     pub wait_all: bool,
     pub workflows: Vec<String>,
-    pub ci_wait: Duration,
+    /// `QUEUE_RUNNER_LABELS`: the labels the fleet's runners serve. Empty: not known, and no job is given up for its
+    /// labels.
+    pub runner_labels: Vec<String>,
     pub poll: Duration,
     /// No wait goes on past this time, in seconds since the epoch.
     pub deadline: Option<i64>,
@@ -129,7 +131,7 @@ impl std::fmt::Debug for CiConfig {
         f.debug_struct("CiConfig")
             .field("wait_all", &self.wait_all)
             .field("workflows", &self.workflows)
-            .field("ci_wait", &self.ci_wait)
+            .field("runner_labels", &self.runner_labels)
             .field("poll", &self.poll)
             .field("token", &self.token)
             .field("snapshot", &self.snapshot.is_some())
@@ -146,7 +148,7 @@ impl CiConfig {
             snapshot: None,
             wait_all: false,
             deadline: None,
-            ci_wait: Duration::from_secs(3600),
+            runner_labels: Vec::new(),
             poll: Duration::from_secs(15),
         }
     }
@@ -539,36 +541,57 @@ pub fn stalled_red(
         })
 }
 
-/// Whether the queue may end none of these checks, whatever their age: an unfinished gating run has a running job,
-/// or jobs which cannot be read, or runs and lists no job yet. What is not known is not ended.
-pub fn holds(
-    runs: &[Run],
-    jobs_of: &dyn Fn(u64) -> Option<Vec<Job>>,
-    batch_ref: &str,
-    workflows: &[String],
-) -> bool {
-    judged_runs(runs, batch_ref, workflows)
-        .iter()
-        .any(|run| match jobs_of(run.id) {
-            Some(jobs) if jobs.is_empty() => run.status.as_str() == "running",
-            Some(jobs) => jobs.iter().any(|j| j.status.as_str() == "running"),
-            None => true,
-        })
+/// The first label a waiting job asks for which no runner serves; `None` where it does not wait, or `served` or the
+/// job's own labels are not known.
+fn unserved_label<'a>(job: &'a Job, served: &[String]) -> Option<&'a String> {
+    if job.status.as_str() != "waiting" || served.is_empty() {
+        return None;
+    }
+    job.runs_on.iter().find(|label| !served.contains(label))
 }
 
-/// Whether the forge still has something of these checks running or waiting: an unfinished gating run with a job
-/// that runs or waits, or whose jobs cannot be read or are not listed yet.
+/// Whether the queue may end none of these checks, whatever their age: an unfinished gating run has a running job, a
+/// waiting job some runner can take, or jobs which cannot be read or are not listed yet. What is not known is not
+/// ended.
 pub fn still_going(
     runs: &[Run],
     jobs_of: &dyn Fn(u64) -> Option<Vec<Job>>,
     batch_ref: &str,
     workflows: &[String],
+    served: &[String],
 ) -> bool {
     judged_runs(runs, batch_ref, workflows)
         .iter()
         .any(|run| match jobs_of(run.id) {
-            Some(jobs) => jobs.is_empty() || jobs.iter().any(|j| is_alive(&j.status)),
+            Some(jobs) if jobs.is_empty() => true,
+            Some(jobs) => jobs
+                .iter()
+                .any(|j| is_alive(&j.status) && unserved_label(j, served).is_none()),
             None => true,
+        })
+}
+
+/// Why nobody can take a waiting job of these checks, in the words the entry is sent back with; `None` where every
+/// waiting job can be taken, as far as is known.
+pub fn unserved(
+    runs: &[Run],
+    jobs_of: &dyn Fn(u64) -> Option<Vec<Job>>,
+    batch_ref: &str,
+    workflows: &[String],
+    served: &[String],
+) -> Option<String> {
+    judged_runs(runs, batch_ref, workflows)
+        .iter()
+        .filter_map(|run| jobs_of(run.id))
+        .flatten()
+        .find_map(|job| {
+            unserved_label(&job, served).map(|label| {
+                format!(
+                    "job {}: label {label} is not in QUEUE_RUNNER_LABELS of queue.yml ({}): a typing error in ci.yml, or a new label the list does not know yet",
+                    job.name,
+                    served.join(" ")
+                )
+            })
         })
 }
 
@@ -1353,7 +1376,7 @@ pub fn cancel_orphans(
     said
 }
 
-/// Poll the runs on `sha` until `cfg.deadline`, or past `cfg.ci_wait` until nothing of them runs: green, red (a finished failure, a failed job that ran, or
+/// Poll the runs on `sha` until `cfg.deadline`, or until nothing of them runs or can be taken: green, red (a finished failure, a failed job that ran, or
 /// a stall seen on two consecutive polls), or timeout. A failed job cancels the batch's remaining runs at once.
 /// `say` receives the [`cidn::Notice`]s, in order. An unreadable listing reads as `none`, as the shell's `verdict`
 /// falls back to `none` on a failed listing.
@@ -1368,19 +1391,26 @@ pub fn wait_ci(
     say: &mut dyn FnMut(cidn::Notice),
     say_line: &mut dyn FnMut(&str),
 ) -> WaitOutcome {
-    let start = clock.now();
     let mut stalled = 0u32;
     // Both for `wait_all` only: a red was seen, and on how many polls in a row every run had ended.
     let mut red = false;
     let mut ended = 0u32;
-    // Past `ci_wait`: the polls in a row on which nothing ran, and whether it was said that something still does.
+    // The polls in a row on which nothing of the checks could go on, and whether an unreadable listing was said.
     let mut quiet = 0u32;
-    let mut reported = false;
+    let mut unread = false;
+    // Every look at the forge is followed by a pause, whatever it answered.
+    let pause = cfg.poll.max(Duration::from_secs(1));
     let in_time = || cfg.deadline.is_none_or(|end| clock.epoch_secs() < end);
     while in_time() {
         let listed = runs_on(api, repo, sha);
         let readable = listed.is_some();
         let runs = listed.unwrap_or_default();
+        if !readable && !unread {
+            unread = true;
+            say_line(&format!(
+                "queue: the runs of {sha} cannot be read; nothing is ended"
+            ));
+        }
         let scoped: Vec<Run> = runs_of(&runs, batch_ref, &cfg.workflows)
             .into_iter()
             .cloned()
@@ -1411,12 +1441,18 @@ pub fn wait_ci(
             if ended >= 2 && (red || stalled_red(&scoped, &jobs_of, batch_ref, &cfg.workflows)) {
                 return WaitOutcome::Red;
             }
-            let held = !readable || holds(&scoped, &jobs_of, batch_ref, &cfg.workflows);
-            if given_up(&mut quiet, start, clock, cfg, held) {
+            let held = !readable
+                || still_going(
+                    &scoped,
+                    &jobs_of,
+                    batch_ref,
+                    &cfg.workflows,
+                    &cfg.runner_labels,
+                );
+            if given_up(&mut quiet, held) {
                 break;
             }
-            report(&mut reported, held, start, clock, cfg, sha, say_line);
-            clock.sleep(cfg.poll);
+            clock.sleep(pause);
             continue;
         }
         if st == CiVerdict::Running
@@ -1455,12 +1491,18 @@ pub fn wait_ci(
         } else {
             stalled = 0;
         }
-        let held = !readable || holds(&scoped, &jobs_of, batch_ref, &cfg.workflows);
-        if given_up(&mut quiet, start, clock, cfg, held) {
+        let held = !readable
+            || still_going(
+                &scoped,
+                &jobs_of,
+                batch_ref,
+                &cfg.workflows,
+                &cfg.runner_labels,
+            );
+        if given_up(&mut quiet, held) {
             break;
         }
-        report(&mut reported, held, start, clock, cfg, sha, say_line);
-        clock.sleep(cfg.poll);
+        clock.sleep(pause);
     }
     if red {
         WaitOutcome::Red
@@ -1469,50 +1511,15 @@ pub fn wait_ci(
     }
 }
 
-/// Whether the wait ends without a verdict: `ci_wait` is over and, on two polls in a row, nothing of the checks was
-/// `held` ([`holds`], or a listing which cannot be read).
-fn given_up(
-    quiet: &mut u32,
-    start: Instant,
-    clock: &dyn Clock,
-    cfg: &CiConfig,
-    held: bool,
-) -> bool {
-    if held || start.elapsed_via(clock) < cfg.ci_wait {
+/// Whether the wait ends without a verdict: on two polls in a row nothing of the checks was `held` ([`still_going`],
+/// or a listing which cannot be read).
+fn given_up(quiet: &mut u32, held: bool) -> bool {
+    if held {
         *quiet = 0;
         return false;
     }
     *quiet += 1;
     *quiet >= 2
-}
-
-/// Says once that the checks go on past `ci_wait`.
-fn report(
-    said: &mut bool,
-    held: bool,
-    start: Instant,
-    clock: &dyn Clock,
-    cfg: &CiConfig,
-    sha: &str,
-    say_line: &mut dyn FnMut(&str),
-) {
-    if !*said && held && start.elapsed_via(clock) >= cfg.ci_wait {
-        *said = true;
-        say_line(&format!(
-            "queue: the checks of {sha} have not ended after {} s: something of them runs, or cannot be read; nothing is ended",
-            cfg.ci_wait.as_secs()
-        ));
-    }
-}
-
-trait ElapsedVia {
-    fn elapsed_via(&self, clock: &dyn Clock) -> Duration;
-}
-
-impl ElapsedVia for Instant {
-    fn elapsed_via(&self, clock: &dyn Clock) -> Duration {
-        clock.now().duration_since(*self)
-    }
 }
 
 /// What [`settle_faults`] leaves behind: the refs stay queued (a runner fault), or the verdict to go on with.
@@ -1738,6 +1745,7 @@ mod tests {
             name: name.to_owned(),
             status: RunStatus::from_word(status),
             attempt: None,
+            runs_on: Vec::new(),
         }
     }
 

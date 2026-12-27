@@ -159,41 +159,41 @@ counts as not red. A read of the forge answered with a
 `5xx` is tried three times. An entry whose tip got no verdict for a reason outside it goes behind the others for the rest of
 the run, so that it does not hide them from a small batch. Before a run gives up it releases the lock and reads the
 queue again, as on an empty queue. Which entries these are is kept in memory only, but for those of a batch whose
-checks did not end after `QUEUE_CI_WAIT`: they are marked as `refs/queue-unended/<tip>/<number of such batches>`, and
+checks ended without a verdict: they are marked as `refs/queue-unended/<tip>/<number of such batches>`, and
 the later runs try them after all others too, those with the fewest first and each time in halves, until the one which
 hangs is alone. The mark is for the order only: it puts no entry out of the
 queue, because a wait can also run out while the runners are busy. A verdict removes it, and a new tip has none. While
 new entries keep a run busy to its end, marked ones wait. A run from which no entry left the queue is followed as after a give-up
 (`attempt + 1`), never by a fresh first attempt. A job which did not run is run
-again once; when it does not run then, or the forge refuses the re-run, or the checks have not ended after
-`QUEUE_CI_WAIT` and nothing of them runs, or they were stopped from outside twice, that is no verdict: several entries are halved, and one
+again once; when it does not run then, or the forge refuses the re-run, or nothing of the checks can go on and there is no verdict, or they were stopped from outside twice, that is no verdict: several entries are halved, and one
 alone stays queued, the round counting as failed.
 
-**The queue ends no running job, however old.** `QUEUE_CI_WAIT` gives up only checks of which no job runs: jobs
-which only wait, or no run at all. A running job, jobs which cannot be read and a listing which cannot be read are
-waited for; the run says so once. Whether a running job is stuck is the runner's business, and `cidq waiting` names
-the batch. When the run's own time (below) is up while something of the checks still runs or waits, the run ends and
-leaves the batch as it is: nothing is cancelled and nothing is marked, and a later run takes its result without
-checking it again. Such a later run is started by the next push, or by the batch's own workflow (`QUEUE_AFTER_RUN`
-below).
+**The queue ends nothing for its age.** A running job, a waiting job some runner can take, jobs which cannot be read
+and a listing which cannot be read are waited for. Whether a running job is stuck is the runner's business, a dead
+group of runners is the runners' alarm, and `cidq waiting` names the batch which stands. When the run's own time
+(below) is up while the checks go on, the run ends and leaves the batch as it is: nothing is cancelled and nothing is
+marked, and a later run takes its result without checking it again. Such a later run is started by the next push, or
+by the batch's own workflow (`QUEUE_AFTER_RUN` below).
 
-Checks of which no job started within `QUEUE_CI_WAIT` say that no runner took them, so nothing is halved: each try
-costs the whole wait. An entry can only be the reason when it changes a workflow file (in `.forgejo/workflows`,
-`.gitea/workflows` or `.github/workflows`, itself or through `QUEUE_GENERATED_CMD`). The entries which do not are
-tried first, as one batch. When that starts, each of the others is tried alone, once in a run, behind the rest of
-the queue. When it does not, the runners are taken for dead: the round fails, everything stays queued and the run
-waits for nothing more. Where all entries change a workflow file they are tried one by one, beginning at another one
-in each run, and two in a row which do not start end the run in the same way.
+**A job no runner can take** is known by its labels: `QUEUE_RUNNER_LABELS` in `queue.yml` names what the fleet serves.
+A job which waits and asks for a label missing from that list is given up, once nothing else of the batch can go on; a
+job which has started is never touched, whatever the list says. The reason names the job, the label and the list, so
+that a typing error in `ci.yml`, or a list which does not know a new label yet, is seen at once. Without the list, or
+where the forge does not say a job's labels, nothing is ever given up for them. Such checks are no verdict: where no
+job of the batch started, the entries which change no workflow file (in `.forgejo/workflows`, `.gitea/workflows` or
+`.github/workflows`, itself or through `QUEUE_GENERATED_CMD`) are tried first, as one batch, and then each of the
+others alone, once in a run, behind the rest of the queue; where some jobs started, the batch is halved.
 
 After its first batch a run starts another one only while its hold budget (`QUEUE_HOLD_MAX`) lasts, also between two
 halves. While no entry has left the queue in this run, it makes one more batch over the budget, so that what waits
-behind an entry without a verdict gets its turn; a batch which is made again counts as the same one. In any case
-the next batch has to fit, with its whole `QUEUE_CI_WAIT`, before the time limit of the queue's workflow
-(`timeout-minutes` of `queue.yml` on main, the least where jobs differ, else three hours, less a quarter and at most
-five minutes for the work around it), and no run waits past that: the forge would kill the run, and its lock
-would stay. What is not tried any more stays queued, and the run hands over. That time has to be enough for two
-`QUEUE_CI_WAIT`: with room for one, an entry which changes a workflow file and whose jobs no runner takes keeps those
-behind it waiting.
+behind an entry without a verdict gets its turn; a batch which is made again counts as the same one. No batch is made after the run's own time: the time limit of the queue's workflow (`timeout-minutes` of `queue.yml`
+on main, the least where jobs differ, else three hours, less a quarter and at most five minutes for the work around
+it). No run waits past it: the forge would kill the run, and its lock would stay. What is not tried any more stays
+queued, and the run hands over.
+
+A lander which exits 1 refused: the same refs on the same main could only be refused again, so no follow-up run is
+started, and the status of each waiting entry says so. A commit which lands because its tree was green before has no
+run of its own; its status `queue` names the commit which was checked.
 
 ## `cidq run`
 
@@ -240,19 +240,20 @@ string with arguments works. It finds the batch branch in `QUEUE_BATCH_REF`; `ci
 | `QUEUE_SIGNED_PATHS`, `QUEUE_GENERATED_CMD` | optional: passed into batch building (signed paths, and the generated-files check command); default empty |
 | `QUEUE_GENERATOR_LANE` | optional: the generator lane, see above; default empty. Whoever sets `QUEUE_GENERATED_CMD` sets this too, for `cidq run` and in the environment of `cidq qbatch`; without it a line at the start says that a failed generator rejects nobody |
 | `QUEUE_MAX_BATCH` | optional: the most refs in one batch; default `20` |
-| `QUEUE_CI_WAIT`, `QUEUE_POLL` | optional: seconds to wait for a batch's CI, and to poll between checks; defaults `3600` and `15` |
+| `QUEUE_POLL` | optional: seconds between two looks at the forge, at least 1; default `15` |
+| `QUEUE_RUNNER_LABELS` | optional: the runner labels the fleet serves, space-separated; a waiting job which asks for another is given up |
 | `QUEUE_RUN_ID` | optional on a forge run: this run's id (the lock and batch refs), set by the workflow to the forge's own run id, so it cannot repeat — required where the queue runs on the forge; `GITHUB_RUN_ID` is read when `QUEUE_RUN_ID` is unset. Without either (a local run) the id names this process and when it started, since a bare pid can be reused by another run |
 | `QUEUE_ATTEMPT` | optional: the attempt number the give-up path reads; default `1` |
 | `QUEUE_HOLD_MAX` | optional: the hold budget in seconds, looked at before every batch but the first (one more is made while no entry has left the queue in this run); unset, empty, `0` or negative is no budget |
 | `QUEUE_BATCH_MAX_AGE` | ignored: batch clean-up no longer looks at a commit's age; a batch is cleaned up once its queue run is known finished and every run on it has ended |
 | `QUEUE_DETACH` | optional: set to anything but `0`, a run starts a batch and ends; a later run takes its result, see below; default off |
-| `QUEUE_AFTER_RUN` | optional: the id of the run which started this one; it is waited for (at most `QUEUE_CI_WAIT`) before the queue is read |
+| `QUEUE_AFTER_RUN` | optional: the id of the run which started this one; it is waited for before the queue is read |
 | `QUEUE_GIT_NAME`, `QUEUE_GIT_EMAIL` | required: the identity of the queue's commits; there is no default, and a missing one is exit `2` |
 | `QUEUE_AUTOMATION_TRAILER` | optional: the trailer `batch` stamps on its merge commits; default from `cidq::batch` |
 
 ### Without a waiting run (`QUEUE_DETACH`)
 
-A run which waits for its batch's checks holds a runner for as long as they take. With `QUEUE_DETACH=1` it publishes the batch, starts the checks and ends. Nothing new is stored: the batch's record, its runs, `refs/verdicts` and `refs/tried` say what is left to do. The next run finds the batch whose record stands on the current main and whose entries all wait at the recorded tips. While its checks go on, that run ends at once; when they have ended, it lands the batch, or rejects or halves it, and starts the next one. A batch of which something runs is left alone however old it is. One older than `QUEUE_CI_WAIT` of which nothing runs is taken over and judged by what there is; one which has no run at all by then was never judged, and its entries are batched anew. A red batch is rejected or halved by the run which finds it, and the halves are started and left in the same way. Runs after a failure nobody can put on an entry, the halving of a batch whose waiting jobs were not taken, and everything on a red main wait as before. Set it for `cidq run` in `queue.yml` only.
+A run which waits for its batch's checks holds a runner for as long as they take. With `QUEUE_DETACH=1` it publishes the batch, starts the checks and ends. Nothing new is stored: the batch's record, its runs, `refs/verdicts` and `refs/tried` say what is left to do. The next run finds the batch whose record stands on the current main and whose entries all wait at the recorded tips. While its checks go on, that run ends at once; when they have ended, it lands the batch, or rejects or halves it, and starts the next one. A batch of which something runs or can still be taken is left alone however old it is. One of which nothing can go on is taken over and judged by what there is; one which has no run at all was never judged, and its entries are batched anew. A red batch is rejected or halved by the run which finds it, and the halves are started and left in the same way. Runs after a failure nobody can put on an entry, the halving of a batch without a verdict, and everything on a red main wait as before. Set it for `cidq run` in `queue.yml` only.
 
 Something has to start the queue when the checks end. A push to `queue/**` does, so a lost start is made up by the next entry. For the rest, a last job in the batch's workflow dispatches `queue.yml`:
 

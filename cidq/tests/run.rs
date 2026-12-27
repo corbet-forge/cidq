@@ -349,7 +349,13 @@ fn dispatched_json(id: u64, workflow: &str, status: &str, prettyref: &str, sha: 
 }
 
 fn job_json(id: u64, run_id: u64, name: &str, status: &str) -> Value {
-    json!({"id": id, "name": name, "status": status, "run_id": run_id})
+    // A waiting job asks for a label no runner serves; the tests' runners serve `linux`.
+    let label = if status == "waiting" {
+        "nobody"
+    } else {
+        "linux"
+    };
+    json!({"id": id, "name": name, "status": status, "run_id": run_id, "runs_on": [label]})
 }
 
 impl cidf::http::Http for ForgeHttp {
@@ -759,7 +765,7 @@ fn cfg_for(_f: &Fixture, lander: &str) -> Config {
         generated_cmd: String::new(),
         generator_lane: String::new(),
         max_batch: 20,
-        ci_wait: 4,
+        runner_labels: "linux".to_owned(),
         poll: 1,
         run_id: RUN_ID.to_owned(),
         attempt: 1,
@@ -870,7 +876,6 @@ fn config_needs_the_four_and_defaults_the_rest() {
     assert_eq!(c.ci_list(), vec!["ci.yml".to_owned()]);
     assert_eq!(c.max_batch, 20);
     assert_eq!(c.poll, 15);
-    assert_eq!(c.ci_wait, 3600);
     assert_eq!(c.attempt, 1);
     assert_eq!(c.hold_max, None);
     assert!(!c.run_id.is_empty(), "a local id by default");
@@ -2246,7 +2251,6 @@ fn a_batch_of_one_waits_for_the_run_which_still_goes() {
     let clock = FakeClock::new();
     let mut cfg = cfg_for(&f, &lander);
     cfg.ci_workflows = "fleet.yml gate.yml".to_owned();
-    cfg.ci_wait = 20;
     let (mut q, _) = queue_run(&f, script, &sink, &clock, cfg);
     assert!(drain_round(&mut q, &["a".to_owned()]));
     assert!(f.origin_ref("refs/heads/queue-rejected/a").is_some());
@@ -4908,7 +4912,7 @@ fn answer_by_entries(
         let id = 1000 + 10 * script.runs.len() as u64;
         let (run, job) = match said {
             "green" => ("success", None),
-            "waiting" => ("waiting", None),
+            "waiting" => ("waiting", Some("waiting")),
             "running" => ("running", Some("running")),
             // One job is over and the next is one no runner takes.
             "stuck" => ("running", Some("waiting")),
@@ -5233,7 +5237,7 @@ fn an_entry_whose_job_no_runner_takes_does_not_hold_up_the_good_ones() {
     let said = sink.statuses();
     let (_, state, text) = said.iter().rfind(|(sha, _, _)| *sha == tip).unwrap();
     assert!(
-        state == "failure" && text.contains("no job started"),
+        state == "failure" && text.contains("is not in QUEUE_RUNNER_LABELS"),
         "{text}"
     );
 }
@@ -5329,7 +5333,8 @@ fn the_budget_ends_the_halving_of_a_batch_which_never_ends() {
     let sink = TestSink::default();
     let clock = FakeClock::new();
     let mut cfg = cfg_for(&f, &f.lander("ok"));
-    cfg.hold_max = Some(2 * cfg.ci_wait as i64 - 1);
+    cfg.poll = 4;
+    cfg.hold_max = Some(7);
     let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
     answer_by_entries(&sink, &forge, |_| "stuck");
     let budget = q.cfg.hold_max;
@@ -5395,7 +5400,7 @@ fn giving_up_tells_every_entry_which_waits() {
     for tip in tips {
         let (_, state, text) = said.iter().rfind(|(sha, _, _)| *sha == tip).unwrap();
         assert!(
-            state == "failure" && text.contains("no job started"),
+            state == "failure" && text.contains("is not in QUEUE_RUNNER_LABELS"),
             "{text}"
         );
     }
@@ -6963,7 +6968,7 @@ fn a_run_which_moved_nothing_is_not_followed_by_its_like() {
 /// the entries wait, and the attempt counts.
 #[test]
 fn a_run_ends_before_the_time_limit_of_its_workflow() {
-    for (ci_wait, made) in [(20, 2)] {
+    for made in [2] {
         for (attempt, next) in [(1, vec!["2"]), (2, vec![])] {
             let f = Fixture::new();
             write(
@@ -6982,7 +6987,8 @@ fn a_run_ends_before_the_time_limit_of_its_workflow() {
             let clock = FakeClock::new();
             let began = clock.epoch_secs();
             let mut cfg = cfg_for(&f, &f.lander("ok"));
-            cfg.ci_wait = ci_wait;
+            // Each batch is given up at its second look: two of them are all the time of the run takes.
+            cfg.poll = 25;
             cfg.max_batch = 1;
             cfg.attempt = attempt;
             let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
@@ -7103,7 +7109,6 @@ fn runs_with_hanging(
     f: &Fixture,
     forge: &ScriptedForge,
     clock: &FakeClock,
-    waits: i64,
     ids: std::ops::Range<u32>,
     max_batch: usize,
     hangs: &'static [&'static str],
@@ -7113,7 +7118,6 @@ fn runs_with_hanging(
         let sink = TestSink::default();
         forge.with(|s| s.said = sink.lines.clone());
         let mut q = next_run(f, forge, &sink, clock, 5000 + id, max_batch);
-        q.cfg.ci_wait = if waits == 1 { 40 } else { 20 };
         q.cfg.attempt = 1 + id % 2;
         answer_by_entries(&sink, forge, |e| {
             if e.split(' ').any(|e| hangs.contains(&e)) {
@@ -7128,11 +7132,10 @@ fn runs_with_hanging(
     said
 }
 
-/// One entry whose checks never end stands before others: they land in later runs, also where a run has only time to
-/// wait once, and where the batch holds one entry.
+/// One entry whose job no runner takes stands before others: they land, also where the batch holds one entry.
 #[test]
 fn an_entry_whose_checks_never_end_does_not_hold_up_those_behind_it() {
-    for (waits, max_batch) in [(2, 20), (1, 20), (2, 1), (1, 1)] {
+    for max_batch in [20, 1] {
         let f = Fixture::new();
         one_minute(&f);
         for (at, name) in ["a", "b", "c", "d"].into_iter().enumerate() {
@@ -7141,18 +7144,18 @@ fn an_entry_whose_checks_never_end_does_not_hold_up_those_behind_it() {
         let clock = FakeClock::new();
         let sink = TestSink::default();
         let (_, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg_for(&f, "true"));
-        let said = runs_with_hanging(&f, &forge, &clock, waits, 0..4, max_batch, &["a"]);
+        let said = runs_with_hanging(&f, &forge, &clock, 0..4, max_batch, &["a"]);
         for name in ["b", "c", "d"] {
-            assert!(landed(&f, name), "{name}, {waits}, {max_batch}: {said:?}");
+            assert!(landed(&f, name), "{name}, {max_batch}: {said:?}");
         }
         assert!(queued(&f, "a"), "the wait ran out, which judges nobody");
         assert_eq!(unended_marks(&f).len(), 1, "{:?}", unended_marks(&f));
 
         // a new one goes before it, and when its own checks end it lands and the mark goes
         f.add_queue("new", "new.txt", 9);
-        let said = runs_with_hanging(&f, &forge, &clock, waits, 4..5, max_batch, &["a"]);
+        let said = runs_with_hanging(&f, &forge, &clock, 4..5, max_batch, &["a"]);
         assert_eq!(said[0][0], "new", "{said:?}");
-        let said = runs_with_hanging(&f, &forge, &clock, waits, 5..6, max_batch, &[]);
+        let said = runs_with_hanging(&f, &forge, &clock, 5..6, max_batch, &[]);
         assert!(landed(&f, "a"), "{said:?}");
         assert!(unended_marks(&f).is_empty(), "{:?}", unended_marks(&f));
     }
@@ -7170,8 +7173,8 @@ fn those_whose_checks_did_not_end_take_turns() {
     let sink = TestSink::default();
     let (_, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg_for(&f, "true"));
     let all = &["a", "b", "c"];
-    runs_with_hanging(&f, &forge, &clock, 1, 0..6, 1, all);
-    let said = runs_with_hanging(&f, &forge, &clock, 1, 6..9, 1, all);
+    runs_with_hanging(&f, &forge, &clock, 0..6, 1, all);
+    let said = runs_with_hanging(&f, &forge, &clock, 6..9, 1, all);
     let mut tried: Vec<String> = said.concat();
     tried.sort();
     tried.dedup();
@@ -7575,4 +7578,64 @@ fn a_detached_entry_alone_is_checked_anew_though_its_tree_was_red() {
     assert!(pending, "{said}");
     assert_eq!(dispatched, 1, "{said}");
     assert!(queued(&f, "a") && !rejected(&f, "a"), "{said}");
+}
+
+/// A lander which answers 1 refuses: no follow-up run, which could only be refused again, and the status says so.
+#[test]
+fn a_refusing_lander_gets_no_follow_up_run() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let clock = FakeClock::new();
+    let sink = TestSink::default();
+    let cfg = cfg_for(&f, &f.lander("1"));
+    let (mut q, forge) = queue_run(&f, Script::default(), &sink, &clock, cfg);
+    answer_by_entries(&sink, &forge, |_| "green");
+    assert_eq!(drain(&mut q, &f, None), 0, "{}", sink.joined());
+    assert!(queued(&f, "a"), "{}", sink.joined());
+    assert!(follow_ups(&forge).is_empty(), "{}", sink.joined());
+    let said = sink.statuses();
+    let (_, state, text) = said.iter().rfind(|(sha, _, _)| *sha == tip).unwrap();
+    assert!(
+        state == "failure" && text.contains("the lander refused the green batch"),
+        "{text}"
+    );
+}
+
+/// A commit which lands because its tree was green before has no run of its own: its status names the checked one.
+#[test]
+fn a_commit_landed_on_an_older_green_says_where_it_was_checked() {
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let tree = git_in(&f.work, &["rev-parse", &format!("{tip}^{{tree}}")]);
+    let checked = git_in(&f.work, &["commit-tree", &tree, "-m", "checked before"]);
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{checked}:refs/verdicts/{tree}"),
+        ],
+    );
+    let mut script = Script::default();
+    script.runs = vec![run_json(
+        7,
+        "ci.yml",
+        "success",
+        "queue-batch/0-1",
+        &checked,
+    )];
+    let clock = FakeClock::new();
+    let sink = TestSink::default();
+    let cfg = cfg_for(&f, &f.lander("ok"));
+    let (mut q, forge) = queue_run(&f, script, &sink, &clock, cfg);
+    drain(&mut q, &f, None);
+    assert!(landed(&f, "a"), "{}", sink.joined());
+    assert_eq!(forge.with(|s| s.dispatches.len()), 0, "{}", sink.joined());
+    let said = sink.statuses();
+    assert!(
+        said.iter()
+            .any(|(sha, state, text)| *sha == tip && state == "success" && text.contains(&checked)),
+        "{said:?}"
+    );
 }
