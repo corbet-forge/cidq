@@ -1316,6 +1316,25 @@ impl<'a> QueueRun<'a> {
             self.state.last_red.clone()
         };
         let tips = self.all_waiting(refs);
+        // Reads which the forge refused or could not serve are no fault of the entries: the run is red, nothing is
+        // said about them, and one follow-up run looks again.
+        if crate::reach::waits() && crate::reach::failed() > 0 {
+            self.say_line(&format!(
+                "queue: the forge did not serve what the queue asked ({red}): the entries stay queued"
+            ));
+            if self.cfg.attempt < 2 {
+                let attempt = (self.cfg.attempt + 1).to_string();
+                if !self.dispatch(
+                    "queue.yml",
+                    "main",
+                    vec![("attempt".to_owned(), attempt)],
+                    None,
+                ) {
+                    self.say_notice(&cidn::Notice::FollowUpDispatchFailed);
+                }
+            }
+            return false;
+        }
         // An entry which got no verdict is a fault of this run, also where a later round saw nothing but the
         // red main.
         let unjudged = tips.iter().any(|sha| self.unjudged(sha));
@@ -2061,13 +2080,32 @@ impl<'a> QueueRun<'a> {
         }
 
         // Before every other reading of the red: what a time limit or a stop from outside ended judged nothing.
-        match ci::unjudged_red_api(
+        let failed_before = crate::reach::failed();
+        let unjudged = ci::unjudged_red_api(
             &*self.api,
             &self.repo,
             &sha,
             &batch_ref,
             &self.cfg.ci_list(),
-        ) {
+        );
+        let logs = ci::red_transient_api(
+            &*self.api,
+            &self.repo,
+            &sha,
+            &batch_ref,
+            &self.cfg.ci_list(),
+        );
+        // The forge would not say: nothing is concluded from it, and the entries stay.
+        if crate::reach::failed() > failed_before {
+            self.say_line(&format!(
+                "queue: the forge does not say what failed: {} stays queued",
+                kept.join(" ")
+            ));
+            self.state.fault = true;
+            out.fault = true;
+            return out;
+        }
+        match unjudged {
             Some(ci::Unjudged::TimeLimit { minutes }) => {
                 out.fold(self.time_limited(&kept, minutes));
                 return out;
@@ -2090,13 +2128,6 @@ impl<'a> QueueRun<'a> {
             }
             None => {}
         }
-        let logs = ci::red_transient_api(
-            &*self.api,
-            &self.repo,
-            &sha,
-            &batch_ref,
-            &self.cfg.ci_list(),
-        );
         // Once per tree, also over a restart of the queue: never a red a log calls a verdict.
         let halving = self.state.halving && kept.len() > 1;
         if logs != ci::RedLogs::Judged && !halving && !self.retried_before(&tree) {
@@ -3537,7 +3568,7 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>) -> i32 {
     if let Some(line) = crate::notice::generator_without_lane(RUN_PREFIX, get) {
         eprintln!("{line}");
     }
-    crate::reach::wait_for_the_forge();
+    crate::reach::wait_for_the_forge(Some(&cfg.forge));
     run_with(cfg, Path::new("."), &SystemClock)
 }
 

@@ -8,8 +8,6 @@ use std::process::{Command, ExitStatus, Stdio};
 pub struct Git {
     dir: Option<PathBuf>,
     env: Vec<(String, String)>,
-    /// The pause between asks where an unreachable origin is waited for ([`crate::reach`]).
-    waits: Option<std::time::Duration>,
 }
 
 /// The exit code a shell would report for a status: the code, or 128 plus the signal.
@@ -26,12 +24,27 @@ pub(crate) const STALL_ENDS: [(&str, &str); 2] = [
     ("GIT_HTTP_LOW_SPEED_TIME", "60"),
 ];
 
-/// Whether git's words are those of a forge which answered and said no: waiting would not change them.
-fn refused(stderr: &str) -> bool {
+/// Whether git's words say that nothing of the forge was reached, or that it failed on its side. Every other failure
+/// is an answer (not found, not allowed) or a fault of this machine, and waiting would not change it.
+fn unreached(stderr: &str) -> bool {
     [
-        "Authentication failed",
-        "returned error: 40",
-        "could not read Username",
+        "Could not resolve",
+        "Failed to connect",
+        "Couldn't connect",
+        "Connection refused",
+        "Connection reset",
+        "Connection was reset",
+        "timed out",
+        "Operation too slow",
+        "No route to host",
+        "Network is unreachable",
+        "returned error: 5",
+        "Empty reply from server",
+        "SSL",
+        "TLS",
+        "RPC failed",
+        "early EOF",
+        "hung up unexpectedly",
     ]
     .iter()
     .any(|words| stderr.contains(words))
@@ -43,7 +56,6 @@ impl Git {
         Self {
             dir: None,
             env: Vec::new(),
-            waits: crate::reach::pause(),
         }
     }
 
@@ -52,7 +64,6 @@ impl Git {
         Self {
             dir: Some(dir.to_owned()),
             env: Vec::new(),
-            waits: crate::reach::pause(),
         }
     }
 
@@ -90,28 +101,37 @@ impl Git {
         c
     }
 
-    /// `ask` again for as long as it fails and `origin` does not answer either. Only what talks to `origin`.
-    fn patiently<T>(&self, args: &[&str], code: fn(&T) -> i32, mut ask: impl FnMut() -> T) -> T {
-        let mut answer = ask();
-        let Some(pause) = self.waits else {
-            return answer;
-        };
+    /// `ask` again while it fails and `origin` cannot be read for want of an answer ([`crate::reach::patiently`]).
+    /// Only what talks to `origin`; a failure which `origin` does not share is the command's own and is handed on.
+    fn patiently<T>(&self, args: &[&str], code: fn(&T) -> i32, ask: impl FnMut() -> T) -> T {
         let talks = args
             .iter()
             .any(|a| matches!(*a, "fetch" | "push" | "ls-remote"))
             && args.contains(&"origin");
-        let there = || {
-            self.command(&["ls-remote", "origin", "refs/heads/main"])
+        if !talks || !crate::reach::waits() {
+            let mut ask = ask;
+            return ask();
+        }
+        // Some(true): origin cannot be read for want of an answer; Some(false): it said no, or this machine cannot.
+        let origin = || {
+            let out = self
+                .command(&["ls-remote", "origin", "refs/heads/main"])
                 .env("LC_ALL", "C")
                 .stdout(Stdio::null())
-                .output()
-                .is_ok_and(|out| {
-                    out.status.success() || refused(&String::from_utf8_lossy(&out.stderr))
-                })
+                .output();
+            match out {
+                Ok(out) if out.status.success() => None,
+                Ok(out) => Some(unreached(&String::from_utf8_lossy(&out.stderr))),
+                Err(_) => Some(false),
+            }
         };
-        while talks && code(&answer) != 0 && !there() {
-            crate::reach::until(there, pause);
-            answer = ask();
+        let last = std::cell::Cell::new(None);
+        let answer = crate::reach::patiently(ask, |answer| {
+            last.set(if code(answer) == 0 { None } else { origin() });
+            last.get() == Some(true)
+        });
+        if last.get().is_some() {
+            crate::reach::note_failed();
         }
         answer
     }
@@ -189,44 +209,98 @@ mod tests {
 
     #[test]
     fn a_refusal_is_an_answer_and_a_lost_line_is_none() {
-        assert!(refused(
-            "fatal: Authentication failed for 'https://forge.invalid/o/r.git/'"
-        ));
-        assert!(refused(
-            "fatal: unable to access 'x': The requested URL returned error: 403"
-        ));
-        assert!(!refused(
-            "fatal: unable to access 'x': The requested URL returned error: 502"
-        ));
-        assert!(!refused(
-            "fatal: unable to access 'x': Failed to connect to h port 443"
-        ));
+        for said in [
+            "fatal: Authentication failed for 'https://forge.invalid/o/r.git/'",
+            "fatal: repository 'https://forge.invalid/o/r.git/' not found",
+            "fatal: unable to access 'x': The requested URL returned error: 403",
+            "fatal: 'origin' does not appear to be a git repository",
+            "fatal: not a git repository (or any of the parent directories): .git",
+        ] {
+            assert!(!unreached(said), "{said}");
+        }
+        for said in [
+            "fatal: unable to access 'x': The requested URL returned error: 502",
+            "fatal: unable to access 'x': Failed to connect to h port 443",
+            "fatal: unable to access 'x': Could not resolve host: h",
+        ] {
+            assert!(unreached(said), "{said}");
+        }
+    }
+
+    /// A clone of nothing whose `origin` is a helper: refused as long as the file `away` is there.
+    fn gated(dir: &Path) -> (Git, PathBuf) {
+        let init = |args: &[&str]| assert_eq!(Git::in_dir(dir).run_silent(args), 0);
+        init(&["init", "-q", "--bare", "origin.git"]);
+        init(&["init", "-q", "work"]);
+        let away = dir.join("away");
+        let gate = dir.join("gate.sh");
+        std::fs::write(
+            &gate,
+            format!(
+                "[ -e {} ] && {{ echo 'fatal: Connection refused' >&2; exit 1; }}\nexec \"$1\" \"$2\"\n",
+                away.display()
+            ),
+        )
+        .unwrap();
+        let git = Git::in_dir(&dir.join("work"));
+        assert_eq!(git.run(&["config", "protocol.ext.allow", "always"]), 0);
+        let url = format!(
+            "ext::sh {} %S {}",
+            gate.display(),
+            dir.join("origin.git").display()
+        );
+        assert_eq!(git.run(&["remote", "add", "origin", &url]), 0);
+        (git, away)
     }
 
     #[test]
-    fn git_waits_for_an_origin_which_is_not_there_and_goes_on() {
+    fn git_waits_while_nothing_answers_and_goes_on() {
         let dir = tempfile::tempdir().unwrap();
-        let (there, away) = (dir.path().join("origin.git"), dir.path().join("away.git"));
-        let init = |args: &[&str]| assert_eq!(Git::in_dir(dir.path()).run_silent(args), 0);
-        init(&["init", "-q", "--bare", "away.git"]);
-        init(&["init", "-q", "work"]);
-        let mut git = Git::in_dir(&dir.path().join("work"));
-        assert_eq!(
-            git.run(&["remote", "add", "origin", there.to_str().unwrap()]),
-            0
-        );
+        let (git, away) = gated(dir.path());
+        std::fs::write(&away, "").unwrap();
         assert_ne!(
             git.run_silent(&["fetch", "-q", "origin"]),
             0,
             "no waiting unless on"
         );
-        git.waits = Some(std::time::Duration::from_millis(20));
-        let back = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            std::fs::rename(away, there).unwrap();
+        let flag = away.clone();
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = asked.clone();
+        crate::reach::wait_for_the_forge_asking(std::time::Duration::ZERO, move || {
+            count.set(count.get() + 1);
+            if count.get() == 10 {
+                std::fs::remove_file(&flag).unwrap();
+            }
+            !flag.exists()
         });
         assert_eq!(git.run_silent(&["fetch", "-q", "origin"]), 0);
-        back.join().unwrap();
+        assert!(asked.get() >= 10);
+    }
+
+    #[test]
+    fn what_origin_answers_or_this_machine_lacks_ends_at_once() {
+        crate::reach::wait_for_the_forge_asking(std::time::Duration::ZERO, || {
+            panic!("the forge is not asked about")
+        });
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Git::in_dir(dir.path()).run_silent(&["init", "-q", "w"]), 0);
+        let git = Git::in_dir(&dir.path().join("w"));
+        // no origin at all
+        assert_ne!(git.run_silent(&["fetch", "-q", "origin"]), 0);
+        // a repository which is not there: an answer
+        let gate = dir.path().join("gone.sh");
+        std::fs::write(
+            &gate,
+            "echo \"fatal: repository 'x' not found\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        assert_eq!(git.run(&["config", "protocol.ext.allow", "always"]), 0);
+        let url = format!("ext::sh {} %S", gate.display());
+        assert_eq!(git.run(&["remote", "add", "origin", &url]), 0);
+        assert_ne!(git.run_silent(&["fetch", "-q", "origin"]), 0);
+        // no checkout, and no git to start
+        let nowhere = Git::in_dir(&dir.path().join("nowhere"));
+        assert_ne!(nowhere.run_silent(&["ls-remote", "origin"]), 0);
     }
 
     #[test]

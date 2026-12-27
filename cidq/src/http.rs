@@ -23,69 +23,58 @@ const READ_TRIES: u32 = 3;
 
 /// Repeats a GET or HEAD which got a `5xx`, no connection, a broken one or no answer in time, at most [`READ_TRIES`]
 /// times with `pause` between them. The last answer is handed on as it is. Nothing else is repeated: a write may have
-/// been applied, and a refused certificate stays refused.
+/// been applied, and a refused certificate stays refused. Where the run waits for the forge ([`crate::reach`]), a
+/// forge which does not answer is waited for, and a write which was never sent is sent then.
 pub struct RetryReads<H> {
     inner: H,
     pause: Duration,
-    /// Whether a forge which cannot be reached is waited for ([`crate::reach`]).
-    waits: bool,
 }
 
 impl<H: Http> RetryReads<H> {
     pub fn new(inner: H, pause: Duration) -> Self {
-        let waits = crate::reach::pause().is_some();
-        Self {
-            inner,
-            pause,
-            waits,
-        }
+        Self { inner, pause }
     }
 }
 
 impl<H: Http> Http for RetryReads<H> {
     fn send(&self, request: &Request) -> cidf::Result<Response> {
         let read = matches!(request.method, Method::Get | Method::Head);
-        let mut tries = 1;
-        loop {
-            let answer = self.inner.send(request);
-            if self.waits && unreachable(&answer, read) {
-                // the same request is the question: its first answer ends the wait
-                let mut back = None;
-                crate::reach::until(
-                    || {
-                        let again = self.inner.send(request);
-                        let gone = unreachable(&again, read);
-                        back = Some(again);
-                        !gone
-                    },
-                    self.pause,
+        let answer = if crate::reach::waits() {
+            crate::reach::patiently(|| self.inner.send(request), |a| unanswered(a, read))
+        } else {
+            let mut tries = 1;
+            loop {
+                let answer = self.inner.send(request);
+                let certificate = matches!(
+                    answer,
+                    Err(Error::Transport {
+                        kind: TransportKind::Certificate,
+                        ..
+                    })
                 );
-                return back.expect("the wait ends on an answer");
+                if !read || certificate || !unanswered(&answer, read) || tries == READ_TRIES {
+                    break answer;
+                }
+                std::thread::sleep(self.pause);
+                tries += 1;
             }
-            let lost = match &answer {
-                Ok(response) => response.status >= 500,
-                Err(Error::Transport { kind, .. }) => matches!(
-                    kind,
-                    TransportKind::Timeout | TransportKind::Connect | TransportKind::Reset
-                ),
-                Err(_) => false,
-            };
-            if !read || !lost || tries == READ_TRIES {
-                return answer;
-            }
-            std::thread::sleep(self.pause);
-            tries += 1;
+        };
+        let refused = matches!(&answer, Ok(r) if matches!(r.status, 401 | 403));
+        if read && (refused || unanswered(&answer, read)) {
+            crate::reach::note_failed();
         }
+        answer
     }
 }
 
-/// Whether nothing of the forge was reached. A write counts only where no connection was made, so nothing was sent.
-fn unreachable(answer: &cidf::Result<Response>, read: bool) -> bool {
+/// Whether this is no answer: nothing of the forge was reached, or it failed on its side. A write counts only where
+/// no connection was made, so nothing was sent.
+fn unanswered(answer: &cidf::Result<Response>, read: bool) -> bool {
     match answer {
-        Ok(response) => read && matches!(response.status, 502..=504),
+        Ok(response) => read && response.status >= 500,
         Err(Error::Transport { kind, .. }) => match kind {
             TransportKind::Connect => true,
-            TransportKind::Timeout | TransportKind::Reset => read,
+            TransportKind::Timeout | TransportKind::Reset | TransportKind::Certificate => read,
             _ => false,
         },
         Err(_) => false,
@@ -160,23 +149,38 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_read_goes_on_until_the_forge_answers() {
+    fn a_read_which_fails_while_the_forge_answers_is_asked_three_times_and_counted() {
+        crate::reach::wait_for_the_forge_asking(Duration::ZERO, || true);
+        let before = crate::reach::failed();
+        assert_eq!(ask(Method::Get, &[502; 9]), (502, 6));
+        assert_eq!(ask(Method::Get, &[404, 404]), (404, 1));
+        assert_eq!(crate::reach::failed(), before + 1);
+    }
+
+    #[test]
+    fn a_waiting_request_goes_on_until_the_forge_answers() {
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = asked.clone();
+        crate::reach::wait_for_the_forge_asking(Duration::ZERO, move || {
+            count.set(count.get() + 1);
+            count.get() > 10
+        });
         let mut http = RetryReads::new(
-            Broken(Mutex::new(20), TransportKind::Connect),
+            Broken(Mutex::new(2), TransportKind::Connect),
             Duration::ZERO,
         );
-        http.waits = true;
         for method in [Method::Get, Method::Post] {
-            *http.inner.0.lock().unwrap() = 20;
+            *http.inner.0.lock().unwrap() = 2;
+            asked.set(0);
             let request = Request::new(method, "https://forge.invalid/x");
             assert_eq!(http.send(&request).unwrap().status, 200);
         }
         // a write which may have arrived is not sent again
         http.inner.1 = TransportKind::Timeout;
-        *http.inner.0.lock().unwrap() = 20;
+        *http.inner.0.lock().unwrap() = 2;
         let request = Request::new(Method::Post, "https://forge.invalid/x");
         assert!(http.send(&request).is_err());
-        assert_eq!(*http.inner.0.lock().unwrap(), 19);
+        assert_eq!(*http.inner.0.lock().unwrap(), 1);
     }
 
     #[test]
@@ -188,7 +192,7 @@ mod tests {
         settings.ambient_proxy = false;
         let started = std::time::Instant::now();
         let answer = cidf::http::Client::with(settings).send(&Request::new(Method::Get, &url));
-        assert!(unreachable(&answer, true), "{answer:?}");
+        assert!(unanswered(&answer, true), "{answer:?}");
         assert!(started.elapsed() < Duration::from_secs(30));
     }
 

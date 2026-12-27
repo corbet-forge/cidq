@@ -1395,20 +1395,42 @@ fn land_remote_waits_for_a_forge_which_is_not_there_and_then_judges() {
     let unit = systemctl(&fx, "", 0);
     land_remote(&fx, &fx.b1, &unit, &[]);
     let checkout = fx.root.join("checkout");
-    let real = git_in(&checkout, &["remote", "get-url", "origin"]);
-    let gone = fx.root.join("gone.git");
-    git_in(
-        &checkout,
-        &["remote", "set-url", "origin", gone.to_str().unwrap()],
-    );
-    let back = std::thread::spawn(move || {
+    let away = fx.root.join("away");
+    let gate = fx.root.join("gate.sh");
+    std::fs::write(
+        &gate,
+        format!(
+            "[ -e {} ] && {{ echo 'fatal: Connection refused' >&2; exit 1; }}\nexec \"$1\" \"$2\"\n",
+            away.display()
+        ),
+    )
+    .unwrap();
+    let url = format!("ext::sh {} %S {}", gate.display(), fx.origin.display());
+    git_in(&checkout, &["config", "protocol.ext.allow", "always"]);
+    git_in(&checkout, &["remote", "set-url", "origin", &url]);
+    std::fs::write(&away, "").unwrap();
+    // the forge: nothing listens at first, then its version is answered
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(1));
-        std::os::unix::fs::symlink(real.trim(), gone).unwrap();
+        let forge = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        std::fs::remove_file(away).unwrap();
+        for stream in forge.incoming() {
+            use std::io::{Read, Write};
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
     });
-    let out = land_remote(&fx, &fx.b1, &unit, &[]);
-    back.join().unwrap();
+    let url = format!("http://127.0.0.1:{port}");
+    let out = land_remote(&fx, &fx.b1, &unit, &[("QUEUE_FORGE", &url)]);
     assert!(
-        out.stdout.contains("the forge cannot be reached")
+        out.stdout.contains("the forge does not answer")
             && out.stdout.contains("the forge answers again"),
         "{}",
         out.stdout

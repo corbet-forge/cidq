@@ -279,10 +279,13 @@ The step never fails: a failed job would make the batch red.
 
 ### A forge which cannot be reached
 
-`cidq run` and `cidq land-remote` wait for it, without a bound: they say so once, ask every few seconds and go on where
-they were. This holds for git with `origin`, for reads of the interface (no connection, none left, `502` to `504`) and
-for a write which was never sent. An exchange of the interface ends only when no byte moves for 60 seconds, however long it takes. A lander which failed while the forge was gone is asked again. Nothing is judged,
-rejected or given up for it, and the time waited counts against no deadline of the checks.
+`cidq run` and `cidq land-remote` wait for a forge which does not answer, without a bound: they say so once, ask
+`/api/v1/version` every few seconds and go on where they were. No answer is: no connection, a broken one, 60 seconds
+without a byte, a certificate which does not hold, a `5xx`. A request which gets none while the version is answered is
+asked three times in all. Every answer (not found, not allowed) and every fault of the machine ends at once. A run
+which ends so is red and leaves the entries queued. A write which was never sent is sent when the forge is back; one
+whose answer was lost is not sent again. A lander which failed while the forge was gone is asked again, and the time
+waited counts against no deadline of the checks.
 
 ### A silent connection
 

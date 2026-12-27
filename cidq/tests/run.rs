@@ -983,16 +983,29 @@ fn empty_queue_drains_to_empty() {
 /// lander. Nothing ends, and the entry lands.
 #[test]
 fn a_run_waits_out_a_forge_which_is_away_and_lands_the_entry() {
-    cidq::reach::wait_for_the_forge_every(Duration::from_millis(50));
     let f = Fixture::new();
     let tip = f.add_queue("a", "a.txt", 1);
-    let origin = f.origin.display();
+    // origin through a helper which refuses the connection while the file `away` is there
+    let away = f.root.join("away");
+    let gate = f.root.join("gate.sh");
+    write(
+        &gate,
+        &format!(
+            "[ -e {} ] && {{ echo 'fatal: Connection refused' >&2; exit 1; }}\nexec \"$1\" \"$2\"\n",
+            away.display()
+        ),
+    );
+    let url = format!("ext::sh {} %S {}", gate.display(), f.origin.display());
+    git_in(&f.work, &["config", "protocol.ext.allow", "always"]);
+    git_in(&f.work, &["remote", "set-url", "origin", &url]);
+    let flag = away.clone();
+    cidq::reach::wait_for_the_forge_asking(Duration::from_millis(50), move || !flag.exists());
     // at its first call it takes the forge away and fails, as a push does which finds no line
     let lander = f.root.join("flaky.sh");
     exec_file(
         &lander,
         &format!(
-            "#!/bin/sh\nif [ ! -e \"{root}/failed\" ]; then\n touch \"{root}/failed\"\n mv \"{origin}\" \"{origin}.away\"\n (sleep 1; mv \"{origin}.away\" \"{origin}\") >/dev/null 2>&1 &\n exit 1\nfi\nexec {ok} \"$1\"\n",
+            "#!/bin/sh\nif [ ! -e \"{root}/failed\" ]; then\n touch \"{root}/failed\" \"{root}/away\"\n (sleep 1; rm \"{root}/away\") >/dev/null 2>&1 &\n exit 1\nfi\nexec {ok} \"$1\"\n",
             root = f.root.display(),
             ok = f.lander("ok"),
         ),
@@ -1012,12 +1025,10 @@ fn a_run_waits_out_a_forge_which_is_away_and_lands_the_entry() {
         cfg_for(&f, lander.to_str().unwrap()),
     );
     let gitq = cidq::lock::Gitq::in_dir(&f.work, "");
-    let away = f.root.join("origin.away");
-    std::fs::rename(&f.origin, &away).unwrap();
-    let there = f.origin.clone();
+    std::fs::write(&away, "").unwrap();
     let back = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(1));
-        std::fs::rename(away, there).unwrap();
+        std::fs::remove_file(away).unwrap();
     });
     let code = cidq::lock::queue_drain(&mut q, &gitq, RUN_ID, None);
     back.join().unwrap();
@@ -1025,6 +1036,54 @@ fn a_run_waits_out_a_forge_which_is_away_and_lands_the_entry() {
     assert!(f.root.join("failed").exists());
     assert!(sink.joined().contains("LANDED"), "{}", sink.joined());
     assert!(f.origin_ref("refs/heads/queue/a").is_none());
+}
+
+/// The forge answers, and says 500 to the jobs of a red run, however often: nothing is concluded, the entry stays
+/// queued and the run is red.
+#[test]
+fn a_red_whose_jobs_the_forge_will_not_list_keeps_the_entry_queued() {
+    cidq::reach::wait_for_the_forge_asking(Duration::ZERO, || true);
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let mut script = two_reds(&tip, None);
+    script.jobs_unreadable = (1..100).collect();
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    script.said = sink.lines.clone();
+    let forge = ScriptedForge::new(script);
+    let http: Arc<dyn cidf::http::Http> = Arc::new(cidq::http::RetryReads::new(
+        ForgeHttp {
+            inner: forge.inner.clone(),
+        },
+        Duration::ZERO,
+    ));
+    let api = connect(
+        Forge::new(Kind::Forgejo, FakeForgejo::BASE).unwrap(),
+        http.clone(),
+        Some(Token::new("tok")),
+    );
+    let mut q = QueueRun::new(
+        &f.work,
+        cfg_for(&f, &lander),
+        api,
+        http,
+        RepoId::parse(REPO).unwrap(),
+        &sink,
+        &clock,
+    );
+    let gitq = cidq::lock::Gitq::in_dir(&f.work, "");
+    let code = cidq::lock::queue_drain(&mut q, &gitq, RUN_ID, None);
+    assert_ne!(code, 0, "{}", sink.joined());
+    assert!(queued(&f, "a"), "{}", sink.joined());
+    assert!(f.origin_ref("refs/heads/queue-rejected/a").is_none());
+    assert!(
+        sink.statuses()
+            .iter()
+            .all(|(_, state, _)| state == "pending"),
+        "{:?}",
+        sink.statuses()
+    );
 }
 
 #[test]
