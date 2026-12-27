@@ -2680,6 +2680,29 @@ fn a_job_the_desk_calls_lost_is_run_again_and_the_batch_is_not_red() {
 }
 
 #[test]
+fn a_run_with_a_blocked_job_has_not_ended_so_nothing_is_repeated_and_nothing_is_red() {
+    let mut blocked = desk_job(3, "blocked", "linux");
+    blocked["name"] = json!("publish");
+    let mut script = lost_script(
+        vec![desk_job(2, "failure", "linux"), blocked],
+        &[(2, &["lost"])],
+    );
+    script.runs[0]["status"] = json!("blocked");
+    let (outcome, reruns, said, _, _) = wait_with_desk(script);
+    assert_eq!(outcome, WaitOutcome::Timeout, "{said:?}");
+    assert!(reruns.is_empty());
+}
+
+#[test]
+fn a_repeat_the_forge_refuses_is_asked_three_times_and_then_the_job_is_red() {
+    let mut script = lost_script(vec![desk_job(2, "failure", "linux")], &[(2, &["lost"])]);
+    script.rerun_refused = true;
+    let (outcome, reruns, said, _, _) = wait_with_desk(script);
+    assert_eq!(outcome, WaitOutcome::Red, "{said:?}");
+    assert_eq!(reruns, vec![2, 2, 2]);
+}
+
+#[test]
 fn a_job_the_desk_does_not_call_lost_is_red_as_before() {
     let (outcome, reruns, _, slept, _) = wait_with_desk(lost_script(
         vec![

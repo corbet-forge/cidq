@@ -1548,6 +1548,9 @@ enum Hold {
 /// A run's lost jobs, each with the desk's word for why, and whether the run still works.
 type LostInRun = (u64, Vec<(Job, String)>, bool);
 
+/// A repeat the forge refuses is asked again on later polls, this often in all, before the job counts as red.
+const REPEAT_TRIES: u32 = 3;
+
 /// What one wait knows of the failed jobs it asked the desk about.
 #[derive(Default)]
 struct LostJobs {
@@ -1555,6 +1558,8 @@ struct LostJobs {
     repeated: BTreeSet<(u64, String)>,
     /// Since when the desk answers "unknown" for a job.
     unknown: BTreeMap<u64, i64>,
+    /// How often the forge has refused to run a job again.
+    refused: BTreeMap<u64, u32>,
     /// The lines said once.
     said: BTreeSet<String>,
 }
@@ -1605,9 +1610,13 @@ impl LostJobs {
                 }
                 continue;
             }
-            let working = jobs
-                .iter()
-                .any(|job| matches!(job.status.as_str(), "running" | "waiting"));
+            // `blocked` is a job still to come, and so is any status not known here
+            let working = jobs.iter().any(|job| {
+                !matches!(
+                    job.status.as_str(),
+                    "success" | "failure" | "cancelled" | "skipped"
+                )
+            });
             let mut of_run = Vec::new();
             for job in failed {
                 if self.repeated.contains(&(job.id, job.handle.clone())) {
@@ -1668,6 +1677,12 @@ impl LostJobs {
                 ));
                 repeat = true;
             } else {
+                let refused = self.refused.entry(job.id).or_insert(0);
+                *refused += 1;
+                if *refused < REPEAT_TRIES {
+                    unknown = true;
+                    continue;
+                }
                 self.say_once(
                     say_line,
                     format!(

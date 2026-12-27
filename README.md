@@ -284,7 +284,7 @@ A machine can give a job up, and the forge then shows it as failed. Where a runn
 batch with a failed job is taken for red, the desk is asked (`GET <url>/lost?repository=owner/name&job=<id>&handle=<h>`,
 no secret). A job it calls `lost` is run again with the job token once its run has ended, each time it is lost, with one
 line in the log; `cidq waiting` names jobs past their first attempt. The batch is red as before when a failed job is
-`not_lost`, the desk cannot be asked (the log says so), or it still answers `unknown` after two minutes.
+`not_lost`, the desk cannot be asked (the log says so), it still answers `unknown` after two minutes, or the forge refuses the repeat three times.
 
 A repeat deletes the run's artifacts and also runs the jobs which need the lost one. So no job of a run is repeated
 when any job in it asks for a label outside `QUEUE_REPEAT_LABELS`: keep the labels of release, registry and signing
