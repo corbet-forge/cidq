@@ -17,6 +17,7 @@ pub mod landcheck;
 pub mod lock;
 pub mod notice;
 pub mod qbatch;
+pub mod reach;
 pub mod run;
 pub mod verdict;
 pub mod workflow;

@@ -8,6 +8,8 @@ use std::process::{Command, ExitStatus, Stdio};
 pub struct Git {
     dir: Option<PathBuf>,
     env: Vec<(String, String)>,
+    /// The pause between asks where an unreachable origin is waited for ([`crate::reach`]).
+    waits: Option<std::time::Duration>,
 }
 
 /// The exit code a shell would report for a status: the code, or 128 plus the signal.
@@ -24,12 +26,24 @@ pub(crate) const STALL_ENDS: [(&str, &str); 2] = [
     ("GIT_HTTP_LOW_SPEED_TIME", "60"),
 ];
 
+/// Whether git's words are those of a forge which answered and said no: waiting would not change them.
+fn refused(stderr: &str) -> bool {
+    [
+        "Authentication failed",
+        "returned error: 40",
+        "could not read Username",
+    ]
+    .iter()
+    .any(|words| stderr.contains(words))
+}
+
 impl Git {
     /// Git in the current directory.
     pub fn here() -> Self {
         Self {
             dir: None,
             env: Vec::new(),
+            waits: crate::reach::waits().then_some(crate::reach::PAUSE),
         }
     }
 
@@ -38,6 +52,7 @@ impl Git {
         Self {
             dir: Some(dir.to_owned()),
             env: Vec::new(),
+            waits: crate::reach::waits().then_some(crate::reach::PAUSE),
         }
     }
 
@@ -75,39 +90,85 @@ impl Git {
         c
     }
 
+    /// `ask` again for as long as it fails and `origin` does not answer either. Only what talks to `origin`.
+    fn patiently<T>(&self, args: &[&str], code: fn(&T) -> i32, mut ask: impl FnMut() -> T) -> T {
+        let mut answer = ask();
+        let Some(pause) = self.waits else {
+            return answer;
+        };
+        let talks = args
+            .iter()
+            .any(|a| matches!(*a, "fetch" | "push" | "ls-remote"))
+            && args.contains(&"origin");
+        let there = || {
+            self.command(&["ls-remote", "origin", "refs/heads/main"])
+                .env("LC_ALL", "C")
+                .stdout(Stdio::null())
+                .output()
+                .is_ok_and(|out| {
+                    out.status.success() || refused(&String::from_utf8_lossy(&out.stderr))
+                })
+        };
+        while talks && code(&answer) != 0 && !there() {
+            crate::reach::until(there, pause);
+            answer = ask();
+        }
+        answer
+    }
+
     /// Run git with the caller's standard output and error; the shell's exit code of it (127 when git cannot start).
     pub fn run(&self, args: &[&str]) -> i32 {
-        self.command(args).status().map(code_of).unwrap_or(127)
+        self.patiently(
+            args,
+            |c| *c,
+            || self.command(args).status().map(code_of).unwrap_or(127),
+        )
     }
 
     /// Run git with its standard error thrown away (`2>/dev/null`).
     pub fn run_quiet(&self, args: &[&str]) -> i32 {
-        self.command(args)
-            .stderr(Stdio::null())
-            .status()
-            .map(code_of)
-            .unwrap_or(127)
+        self.patiently(
+            args,
+            |c| *c,
+            || {
+                self.command(args)
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(code_of)
+                    .unwrap_or(127)
+            },
+        )
     }
 
     /// Run git with both streams thrown away (`>/dev/null 2>&1`, as the shell's merges run).
     pub fn run_silent(&self, args: &[&str]) -> i32 {
-        self.command(args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(code_of)
-            .unwrap_or(127)
+        self.patiently(
+            args,
+            |c| *c,
+            || {
+                self.command(args)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(code_of)
+                    .unwrap_or(127)
+            },
+        )
     }
 
     /// Run git and capture its standard output; its error goes through. The exit code is the shell's.
     pub fn capture(&self, args: &[&str]) -> (i32, String) {
-        match self.command(args).stderr(Stdio::inherit()).output() {
-            Ok(out) => (
-                code_of(out.status),
-                String::from_utf8_lossy(&out.stdout).into_owned(),
-            ),
-            Err(_) => (127, String::new()),
-        }
+        self.patiently(
+            args,
+            |a: &(i32, String)| a.0,
+            || match self.command(args).stderr(Stdio::inherit()).output() {
+                Ok(out) => (
+                    code_of(out.status),
+                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                ),
+                Err(_) => (127, String::new()),
+            },
+        )
     }
 
     /// Whether `rev` names an object here; says nothing either way.
@@ -125,6 +186,48 @@ impl Git {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn a_refusal_is_an_answer_and_a_lost_line_is_none() {
+        assert!(refused(
+            "fatal: Authentication failed for 'https://forge.invalid/o/r.git/'"
+        ));
+        assert!(refused(
+            "fatal: unable to access 'x': The requested URL returned error: 403"
+        ));
+        assert!(!refused(
+            "fatal: unable to access 'x': The requested URL returned error: 502"
+        ));
+        assert!(!refused(
+            "fatal: unable to access 'x': Failed to connect to h port 443"
+        ));
+    }
+
+    #[test]
+    fn git_waits_for_an_origin_which_is_not_there_and_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (there, away) = (dir.path().join("origin.git"), dir.path().join("away.git"));
+        let init = |args: &[&str]| assert_eq!(Git::in_dir(dir.path()).run_silent(args), 0);
+        init(&["init", "-q", "--bare", "away.git"]);
+        init(&["init", "-q", "work"]);
+        let mut git = Git::in_dir(&dir.path().join("work"));
+        assert_eq!(
+            git.run(&["remote", "add", "origin", there.to_str().unwrap()]),
+            0
+        );
+        assert_ne!(
+            git.run_silent(&["fetch", "-q", "origin"]),
+            0,
+            "no waiting unless on"
+        );
+        git.waits = Some(std::time::Duration::from_millis(20));
+        let back = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            std::fs::rename(away, there).unwrap();
+        });
+        assert_eq!(git.run_silent(&["fetch", "-q", "origin"]), 0);
+        back.join().unwrap();
+    }
 
     #[test]
     fn git_ends_a_transfer_which_moves_no_byte() {

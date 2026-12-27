@@ -630,6 +630,7 @@ pub fn land_remote(sha: Option<&str>, get: &dyn Fn(&str) -> Option<String>) -> i
             return 1;
         }
     };
+    crate::reach::wait_for_the_forge();
     let rc = match Command::new(&remote.systemctl)
         .arg("start")
         .arg(remote.unit_of(sha))

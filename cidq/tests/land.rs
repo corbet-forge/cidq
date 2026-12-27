@@ -1390,23 +1390,30 @@ fn land_remote_prints_the_last_twenty_lines_of_the_units_log() {
 }
 
 #[test]
-fn land_remote_that_cannot_fetch_main_ends_with_gits_code() {
+fn land_remote_waits_for_a_forge_which_is_not_there_and_then_judges() {
     let fx = Fixture::new();
     let unit = systemctl(&fx, "", 0);
     land_remote(&fx, &fx.b1, &unit, &[]);
     let checkout = fx.root.join("checkout");
+    let real = git_in(&checkout, &["remote", "get-url", "origin"]);
+    let gone = fx.root.join("gone.git");
     git_in(
         &checkout,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            &format!("{}/gone.git", fx.root.display()),
-        ],
+        &["remote", "set-url", "origin", gone.to_str().unwrap()],
     );
+    let back = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::os::unix::fs::symlink(real.trim(), gone).unwrap();
+    });
     let out = land_remote(&fx, &fx.b1, &unit, &[]);
-    assert_eq!(out.code, Some(128));
-    assert_eq!(out.stdout, "");
+    back.join().unwrap();
+    assert!(
+        out.stdout.contains("the forge cannot be reached")
+            && out.stdout.contains("the forge answers again"),
+        "{}",
+        out.stdout
+    );
+    assert_ne!(out.code, Some(128));
 }
 
 #[test]

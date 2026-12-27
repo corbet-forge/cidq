@@ -1411,7 +1411,11 @@ pub fn wait_ci(
     let mut lost = LostJobs::default();
     // Every look at the forge is followed by a pause, whatever it answered.
     let pause = cfg.poll.max(Duration::from_secs(1));
-    let in_time = || cfg.deadline.is_none_or(|end| clock.epoch_secs() < end);
+    // time spent waiting for the forge is not time the checks had
+    let in_time = || {
+        cfg.deadline
+            .is_none_or(|end| clock.epoch_secs() < end + crate::reach::waited())
+    };
     while in_time() {
         let listed = runs_on(api, repo, sha);
         let readable = listed.is_some();

@@ -12,11 +12,18 @@ const READ_TRIES: u32 = 3;
 pub struct RetryReads<H> {
     inner: H,
     pause: Duration,
+    /// Whether a forge which cannot be reached is waited for ([`crate::reach`]).
+    waits: bool,
 }
 
 impl<H: Http> RetryReads<H> {
     pub fn new(inner: H, pause: Duration) -> Self {
-        Self { inner, pause }
+        let waits = crate::reach::waits();
+        Self {
+            inner,
+            pause,
+            waits,
+        }
     }
 }
 
@@ -26,6 +33,20 @@ impl<H: Http> Http for RetryReads<H> {
         let mut tries = 1;
         loop {
             let answer = self.inner.send(request);
+            if self.waits && unreachable(&answer, read) {
+                // the same request is the question: its first answer ends the wait
+                let mut back = None;
+                crate::reach::until(
+                    || {
+                        let again = self.inner.send(request);
+                        let gone = unreachable(&again, read);
+                        back = Some(again);
+                        !gone
+                    },
+                    self.pause,
+                );
+                return back.expect("the wait ends on an answer");
+            }
             let lost = match &answer {
                 Ok(response) => response.status >= 500,
                 Err(Error::Transport { kind, .. }) => matches!(
@@ -40,6 +61,19 @@ impl<H: Http> Http for RetryReads<H> {
             std::thread::sleep(self.pause);
             tries += 1;
         }
+    }
+}
+
+/// Whether nothing of the forge was reached. A write counts only where no connection was made, so nothing was sent.
+fn unreachable(answer: &cidf::Result<Response>, read: bool) -> bool {
+    match answer {
+        Ok(response) => read && matches!(response.status, 502..=504),
+        Err(Error::Transport { kind, .. }) => match kind {
+            TransportKind::Connect => true,
+            TransportKind::Timeout | TransportKind::Reset => read,
+            _ => false,
+        },
+        Err(_) => false,
     }
 }
 
@@ -108,6 +142,26 @@ mod tests {
         assert_eq!(send(Method::Get, 4, TransportKind::Reset), (false, 1));
         assert_eq!(send(Method::Post, 2, TransportKind::Connect), (false, 1));
         assert_eq!(send(Method::Get, 2, TransportKind::Certificate), (false, 1));
+    }
+
+    #[test]
+    fn a_waiting_read_goes_on_until_the_forge_answers() {
+        let mut http = RetryReads::new(
+            Broken(Mutex::new(20), TransportKind::Connect),
+            Duration::ZERO,
+        );
+        http.waits = true;
+        for method in [Method::Get, Method::Post] {
+            *http.inner.0.lock().unwrap() = 20;
+            let request = Request::new(method, "https://forge.invalid/x");
+            assert_eq!(http.send(&request).unwrap().status, 200);
+        }
+        // a write which may have arrived is not sent again
+        http.inner.1 = TransportKind::Timeout;
+        *http.inner.0.lock().unwrap() = 20;
+        let request = Request::new(Method::Post, "https://forge.invalid/x");
+        assert!(http.send(&request).is_err());
+        assert_eq!(*http.inner.0.lock().unwrap(), 19);
     }
 
     #[test]

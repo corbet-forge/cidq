@@ -1650,7 +1650,19 @@ impl<'a> QueueRun<'a> {
         let mut attempt = 1;
         loop {
             let lrc = land(&self.cfg.land_cmd, sha, batch_ref);
-            if lrc == 0 || lrc == 3 || attempt >= DISPATCH_TRIES {
+            if lrc == 0 || lrc == 3 {
+                return lrc;
+            }
+            // Was the forge there? This read waits for it; after a wait the lander's failure says nothing.
+            let waited = crate::reach::waited();
+            let _ = self
+                .git
+                .run_silent(&["ls-remote", "origin", "refs/heads/main"]);
+            if crate::reach::waited() > waited {
+                attempt = 1;
+                continue;
+            }
+            if attempt >= DISPATCH_TRIES {
                 return lrc;
             }
             self.say_line(&format!(
@@ -3525,6 +3537,7 @@ pub fn run(get: &dyn Fn(&str) -> Option<String>) -> i32 {
     if let Some(line) = crate::notice::generator_without_lane(RUN_PREFIX, get) {
         eprintln!("{line}");
     }
+    crate::reach::wait_for_the_forge();
     run_with(cfg, Path::new("."), &SystemClock)
 }
 
@@ -3637,7 +3650,9 @@ fn client_of(cfg: &Config) -> Result<ForgeClient, String> {
     let repo = RepoId::parse(&cfg.repo).map_err(|e| e.to_string())?;
     let client = Client::with(Settings {
         user_agent: concat!("cidq/", env!("CARGO_PKG_VERSION")).to_owned(),
-        timeout: Duration::from_secs(60),
+        // no bound on the whole of an exchange: only one in which no byte moves ends
+        timeout: Duration::MAX,
+        stall: Some(Duration::from_secs(60)),
         redirects: Redirects::None,
         ..Settings::default()
     });
