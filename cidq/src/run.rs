@@ -246,6 +246,7 @@ impl Config {
 
     pub fn batch_config(&self) -> BatchConfig {
         BatchConfig {
+            network_pause: BatchConfig::default().network_pause,
             signed_paths: self.signed_paths.clone(),
             generated_cmd: self.generated_cmd.clone(),
             generator_lane: self.generator_lane.clone(),

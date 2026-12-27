@@ -64,6 +64,7 @@ fn main() {
     };
     let sink = ProofSink::default();
     let cfg = BatchConfig {
+        network_pause: BatchConfig::default().network_pause,
         signed_paths: signed.to_owned(),
         generated_cmd: gen.to_owned(),
         generator_lane: std::env::var("QUEUE_GENERATOR_LANE").unwrap_or_default(),

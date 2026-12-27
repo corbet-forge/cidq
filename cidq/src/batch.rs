@@ -32,7 +32,42 @@ use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The runs of a generator which cannot reach the network, the first one included.
+const NETWORK_TRIES: u32 = 3;
+
+/// What a generator's error output says where the network, not the tree, stopped it (nix, curl, git).
+const NETWORK_ERRORS: [&str; 17] = [
+    "disabling binary cache",
+    "could not resolve host",
+    "couldn't resolve host",
+    "temporary failure in name resolution",
+    "failed to connect",
+    "couldn't connect",
+    "connection refused",
+    "connection timed out",
+    "connection reset",
+    "network is unreachable",
+    "timeout was reached",
+    "operation timed out",
+    "ssl connect error",
+    "http error 502",
+    "http error 503",
+    "http error 504",
+    "recv failure",
+];
+
+/// How a regeneration after the merges ended.
+enum Regen {
+    /// Nothing to add to the batch.
+    Unchanged,
+    Committed,
+    /// The generator failed on what the batch holds: its error output.
+    Failed(String),
+    /// The generator could not reach the network: the error output of its last run.
+    Unreached(String),
+}
 
 /// The default `Queue-Automation:` trailer of a regen-after-merge commit.
 pub const DEFAULT_AUTOMATION_TRAILER: &str = "cidq run regen_after_merge";
@@ -100,6 +135,9 @@ pub struct BatchConfig {
     pub max_batch: usize,
     /// The `Queue-Automation:` trailer of a regen-after-merge commit.
     pub automation_trailer: String,
+    /// The pause before a generator which could not reach the network is run again: the time nix itself keeps a
+    /// cache it could not reach out of use.
+    pub network_pause: Duration,
 }
 
 impl Default for BatchConfig {
@@ -116,6 +154,7 @@ impl BatchConfig {
             generator_lane: String::new(),
             max_batch,
             automation_trailer: DEFAULT_AUTOMATION_TRAILER.to_owned(),
+            network_pause: Duration::from_secs(60),
         }
     }
 
@@ -150,6 +189,8 @@ pub struct Batch<'a> {
     refused: Vec<String>,
     /// The entries the last [`Batch::build`] left out because they conflict with an entry before them.
     later: Vec<String>,
+    /// The error output of a generator the network stopped while a conflict was resolved.
+    unreached: Option<String>,
 }
 
 impl<'a> Batch<'a> {
@@ -164,6 +205,7 @@ impl<'a> Batch<'a> {
             unwritten: Vec::new(),
             refused: Vec::new(),
             later: Vec::new(),
+            unreached: None,
             stderr_sink: Box::new(|line| {
                 let _ = writeln!(std::io::stderr(), "{line}");
             }),
@@ -189,6 +231,7 @@ impl<'a> Batch<'a> {
             unwritten: Vec::new(),
             refused: Vec::new(),
             later: Vec::new(),
+            unreached: None,
             stderr_sink: Box::new(gone),
         }
     }
@@ -366,7 +409,7 @@ impl<'a> Batch<'a> {
 
     /// [`resolve_generated`] REF: complete a conflicted merge when the only conflicted paths are
     /// generated ones. `true` completed (one merge commit, regenerated); `false` not resolvable.
-    pub fn resolve_generated(&self, entry: &str) -> bool {
+    pub fn resolve_generated(&mut self, entry: &str) -> bool {
         if self.cfg.generated_cmd.trim().is_empty() {
             return false;
         }
@@ -384,9 +427,13 @@ impl<'a> Batch<'a> {
         if conflicted.is_empty() {
             return false;
         }
-        let Some(gen) = self.generated_list() else {
+        let list = format!("{} --list", self.cfg.generated_cmd);
+        let (code, out, errors) = self.run_generator(&list, true);
+        if code != 0 {
+            self.note_unreached(&errors);
             return false;
-        };
+        }
+        let gen = listed_paths(&out);
         for p in &conflicted {
             if !gen.iter().any(|g| g == p) {
                 return false;
@@ -400,7 +447,11 @@ impl<'a> Batch<'a> {
                 return false;
             }
         }
-        if run_shell(&self.git_dir(), &self.cfg.generated_cmd) != 0 {
+        let cmd = self.cfg.generated_cmd.clone();
+        let (code, _, errors) = self.run_generator(&cmd, false);
+        if code != 0 {
+            self.show_errors(&errors);
+            self.note_unreached(&errors);
             return false;
         }
         for p in &gen {
@@ -438,34 +489,50 @@ impl<'a> Batch<'a> {
     /// failed generator, a touched signed path or a refused commit leaves the batch as merged; it never fails the run. Returns `true` committed.
     ///
     /// One case changes `kept`: the generator fails and the batch is one entry of the generator lane. That entry is
-    /// rejected with the generator's error ([`cidn::Reason::Generator`]) and `kept` is left empty.
+    /// rejected with the generator's error ([`cidn::Reason::Generator`]) and `kept` is left empty. A generator
+    /// which cannot reach the network is run again, [`NETWORK_TRIES`] times in all.
     pub fn regen_after_merge(&mut self, kept: &mut Vec<String>) -> bool {
+        match self.regenerate(kept) {
+            Regen::Committed => true,
+            Regen::Unchanged => false,
+            Regen::Failed(_) => {
+                if !kept.is_empty() {
+                    self.say_notice(&cidn::Notice::RegenerationFailed);
+                }
+                false
+            }
+            Regen::Unreached(errors) => {
+                self.say_unreached(kept, &errors);
+                false
+            }
+        }
+    }
+
+    fn regenerate(&mut self, kept: &mut Vec<String>) -> Regen {
         if self.cfg.generated_cmd.trim().is_empty() {
-            return false;
+            return Regen::Unchanged;
         }
         if !self.needs_regen() {
-            return false;
+            return Regen::Unchanged;
         }
         let t0 = now_secs();
         let list = format!("{} --list", self.cfg.generated_cmd);
-        let (code, out, errors) = run_shell_errors(&self.git_dir(), &list, Stdio::piped());
+        let (code, out, errors) = self.run_generator(&list, true);
         let gen = listed_paths(&out);
         if code != 0 || gen.is_empty() {
-            self.regeneration_failed(kept, &errors);
-            return false;
+            return self.regeneration_failed(kept, errors);
         }
-        let (code, _, errors) =
-            run_shell_errors(&self.git_dir(), &self.cfg.generated_cmd, Stdio::null());
+        let cmd = self.cfg.generated_cmd.clone();
+        let (code, _, errors) = self.run_generator(&cmd, false);
         if code != 0 {
-            self.regeneration_failed(kept, &errors);
-            return false;
+            return self.regeneration_failed(kept, errors);
         }
         let changed = self.changed_paths(&gen);
         if changed.is_empty() {
             self.say_notice(&cidn::Notice::GeneratedFresh {
                 seconds: now_secs() - t0,
             });
-            return false;
+            return Regen::Unchanged;
         }
         let signed = self.cfg.signed_args();
         if !signed.is_empty()
@@ -476,7 +543,7 @@ impl<'a> Batch<'a> {
             self.reset_hard();
             self.clean_paths(&signed);
             self.say_notice(&cidn::Notice::RegenerationTouchedSigned);
-            return false;
+            return Regen::Unchanged;
         }
         let mut add_argv: Vec<&str> = vec!["add", "--"];
         let changed_refs: Vec<&str> = changed.iter().map(String::as_str).collect();
@@ -484,7 +551,7 @@ impl<'a> Batch<'a> {
         if self.git.run(&add_argv) != 0 {
             self.reset_hard();
             self.say_notice(&cidn::Notice::RegenerationCommitFailed);
-            return false;
+            return Regen::Unchanged;
         }
         let msg = format!(
             "queue: generated files regenerated after merging {}",
@@ -496,37 +563,82 @@ impl<'a> Batch<'a> {
         if self.git.run(&commit_argv) != 0 {
             self.reset_hard();
             self.say_notice(&cidn::Notice::RegenerationCommitFailed);
-            return false;
+            return Regen::Unchanged;
         }
         self.say_notice(&cidn::Notice::Regenerated {
             changed,
             seconds: now_secs() - t0,
         });
-        true
+        Regen::Committed
     }
 
     /// The generator of [`Batch::regen_after_merge`] failed: the checkout is put back and the end of its error
-    /// output is shown. An entry of the generator lane that is alone in its batch is rejected with the error. In
-    /// every other case the batch stays as merged: the failure may be another entry's, and the bisection of a red
-    /// batch brings that entry here alone.
-    fn regeneration_failed(&mut self, kept: &mut Vec<String>, errors: &str) {
+    /// output is shown. An entry of the generator lane that is alone in its batch is rejected with the error,
+    /// unless the network stopped the generator.
+    fn regeneration_failed(&mut self, kept: &mut Vec<String>, errors: String) -> Regen {
         self.reset_hard();
+        self.show_errors(&errors);
+        if unreached_network(&errors) {
+            return Regen::Unreached(errors);
+        }
+        if matches!(kept.as_slice(), [entry] if in_lane(entry, &self.cfg.generator_lane)) {
+            self.reject_for_generator(&kept[0], &errors);
+            kept.clear();
+        }
+        Regen::Failed(errors)
+    }
+
+    fn reject_for_generator(&mut self, entry: &str, errors: &str) {
+        let reason = cidn::Reason::Generator {
+            error: error_line(errors).to_owned(),
+        };
+        if !self.reject(entry, &reason) {
+            self.refuse(entry);
+        }
+    }
+
+    fn show_errors(&mut self, errors: &str) {
         let lines: Vec<&str> = errors.split_terminator('\n').collect();
         for line in &lines[lines.len().saturating_sub(ERROR_TAIL_LINES)..] {
             (self.stderr_sink)(line);
         }
-        match kept.as_slice() {
-            [entry] if in_lane(entry, &self.cfg.generator_lane) => {
-                let reason = cidn::Reason::Generator {
-                    error: error_line(errors).to_owned(),
-                };
-                if !self.reject(entry, &reason) {
-                    self.refuse(entry);
-                }
-                kept.clear();
+    }
+
+    /// Run the generator, again while the network stops it: the exit code, what it wrote to standard output (where
+    /// `keep_output` asks for it) and the error output, of the last run.
+    fn run_generator(&mut self, cmd: &str, keep_output: bool) -> (i32, String, String) {
+        let mut tried = 1;
+        loop {
+            let stdout = if keep_output {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            };
+            let ran = run_shell_errors(&self.git_dir(), cmd, stdout);
+            if ran.0 == 0 || tried == NETWORK_TRIES || !unreached_network(&ran.2) {
+                return ran;
             }
-            _ => self.say_notice(&cidn::Notice::RegenerationFailed),
+            tried += 1;
+            (self.stderr_sink)(&format!(
+                "queue: the generator could not reach the network, run {tried} of {NETWORK_TRIES} in {}s",
+                self.cfg.network_pause.as_secs()
+            ));
+            std::thread::sleep(self.cfg.network_pause);
         }
+    }
+
+    fn note_unreached(&mut self, errors: &str) {
+        if unreached_network(errors) {
+            self.unreached = Some(errors.to_owned());
+        }
+    }
+
+    fn say_unreached(&mut self, entries: &[String], errors: &str) {
+        (self.stderr_sink)(&format!(
+            "queue: nothing is checked, {} stays queued: the generator could not reach the network in {NETWORK_TRIES} runs ({})",
+            entries.join(" "),
+            error_line(errors)
+        ));
     }
 
     /// `nothing_to_land REF`: the ref adds nothing to main: said, statused success, and dropped.
@@ -653,6 +765,150 @@ impl<'a> Batch<'a> {
     pub fn build(&mut self, refs: &[String]) -> Vec<String> {
         self.refused.clear();
         self.later.clear();
+        let mut refs = refs.to_vec();
+        loop {
+            let before = self.untracked();
+            self.unreached = None;
+            let (mut kept, points) = self.merge_all(&refs, &before);
+            if let Some(errors) = self.unreached.take() {
+                self.say_unreached(&refs, &errors);
+                refs.iter().for_each(|entry| self.refuse(entry));
+                kept.clear();
+            }
+            if kept.is_empty() {
+                return kept;
+            }
+            let ended = self.regenerate(&mut kept);
+            if before.is_some() {
+                self.reset_hard();
+            }
+            self.remove_new(&before);
+            match ended {
+                Regen::Unchanged | Regen::Committed => return kept,
+                Regen::Unreached(errors) => {
+                    self.say_unreached(&kept, &errors);
+                    kept.iter().for_each(|entry| self.refuse(entry));
+                    return Vec::new();
+                }
+                // rejected already: alone, and of the generator lane
+                Regen::Failed(_) if kept.is_empty() => return kept,
+                Regen::Failed(errors) => match self.find_cause(&kept, &points, &before) {
+                    Ok(Some(cause)) => {
+                        refs = kept;
+                        refs.retain(|entry| *entry != cause);
+                    }
+                    Ok(None) => {
+                        self.say_notice(&cidn::Notice::RegenerationFailed);
+                        return kept;
+                    }
+                    Err(unreached) => {
+                        self.show_errors(&errors);
+                        self.say_unreached(&kept, &unreached);
+                        kept.iter().for_each(|entry| self.refuse(entry));
+                        return Vec::new();
+                    }
+                },
+            }
+        }
+    }
+
+    /// The generator failed on the batch: find the entry it fails on by running it alone, on main and on the
+    /// batch as it stood after each entry (`points`). The entry the generator also fails on alone on main is
+    /// rejected; one it fails on only behind the others is left for a later batch. Either is handed back, to be
+    /// left out. `None`: the generator fails on main too, or nothing could be told, and the batch stays as merged.
+    /// The error is the output of a run the network stopped.
+    fn find_cause(
+        &mut self,
+        kept: &[String],
+        points: &[String],
+        before: &Option<HashSet<String>>,
+    ) -> Result<Option<String>, String> {
+        let (code, head) = self.git.capture(&["rev-parse", "HEAD"]);
+        if code != 0 || points.len() != kept.len() {
+            return Ok(None);
+        }
+        let cause = self.probe_for_cause(kept, points, before);
+        if !matches!(cause, Ok(Some(_))) {
+            let _ = self
+                .git
+                .run(&["checkout", "-q", "-B", "batch", head.trim()]);
+        }
+        cause
+    }
+
+    fn probe_for_cause(
+        &mut self,
+        kept: &[String],
+        points: &[String],
+        before: &Option<HashSet<String>>,
+    ) -> Result<Option<String>, String> {
+        if self.probe("origin/main", before)?.is_some() {
+            return Ok(None);
+        }
+        // the first point the generator fails on: it passes before `low` and fails at `high`
+        let (mut low, mut high) = (0, points.len() - 1);
+        let Some(mut errors) = self.probe(&points[high], before)? else {
+            return Ok(None);
+        };
+        while low < high {
+            let middle = low + (high - low) / 2;
+            match self.probe(&points[middle], before)? {
+                Some(failed) => (high, errors) = (middle, failed),
+                None => low = middle + 1,
+            }
+        }
+        let cause = kept[high].clone();
+        if high > 0 {
+            let target = format!("origin/queue/{cause}");
+            let alone = self.git.run(&["checkout", "-q", "--detach", "origin/main"]) == 0
+                && self.git.run_silent(&["merge", "-q", "--no-edit", &target]) == 0;
+            let failed = match alone {
+                true => self.probe("HEAD", before)?,
+                false => {
+                    let _ = self.git.run_quiet(&["merge", "--abort"]);
+                    None
+                }
+            };
+            let Some(failed) = failed else {
+                (self.stderr_sink)(&format!(
+                    "queue: the generator fails on queue/{cause} only behind the entries before it; it waits for a later batch"
+                ));
+                self.later.push(cause.clone());
+                return Ok(Some(cause));
+            };
+            errors = failed;
+        }
+        self.show_errors(&errors);
+        self.reject_for_generator(&cause, &errors);
+        Ok(Some(cause))
+    }
+
+    /// Run the generator on `commit`: `None` it succeeds, else its error output. The checkout is put back.
+    fn probe(
+        &mut self,
+        commit: &str,
+        before: &Option<HashSet<String>>,
+    ) -> Result<Option<String>, String> {
+        if self.git.run(&["checkout", "-q", "--detach", commit]) != 0 {
+            return Err(format!("error: cannot check out {commit}"));
+        }
+        let cmd = self.cfg.generated_cmd.clone();
+        let (code, _, errors) = self.run_generator(&cmd, false);
+        self.reset_hard();
+        self.remove_new(before);
+        match code {
+            0 => Ok(None),
+            _ if unreached_network(&errors) => Err(errors),
+            _ => Ok(Some(errors)),
+        }
+    }
+
+    /// Merge `refs` onto main on the branch `batch`: the kept ones, and the commit the branch was at after each.
+    fn merge_all(
+        &mut self,
+        refs: &[String],
+        before: &Option<HashSet<String>>,
+    ) -> (Vec<String>, Vec<String>) {
         // else this batch would stand on the last one
         if self
             .git
@@ -663,10 +919,10 @@ impl<'a> Batch<'a> {
                 "queue: the checkout cannot be put on main; {} stays queued",
                 refs.join(" ")
             ));
-            self.refused = refs.to_vec();
-            return Vec::new();
+            refs.iter().for_each(|entry| self.refuse(entry));
+            return (Vec::new(), Vec::new());
         }
-        let before = self.untracked();
+        let mut points: Vec<String> = Vec::with_capacity(refs.len());
         let mut ordered: Vec<String> = Vec::with_capacity(refs.len());
         for r in refs {
             if self.touches_signed(r) {
@@ -680,6 +936,10 @@ impl<'a> Batch<'a> {
         }
         let mut kept: Vec<String> = Vec::new();
         for r in &ordered {
+            // where the branch stands after the entry kept last
+            if kept.len() > points.len() {
+                points.push(self.head());
+            }
             let target = format!("origin/queue/{r}");
             if self
                 .git
@@ -735,7 +995,11 @@ impl<'a> Batch<'a> {
             }
             let _ = self.git.run_quiet(&["merge", "--abort"]);
             self.reset_hard();
-            self.remove_new(&before);
+            self.remove_new(before);
+            // a generator the network stopped says nothing about the entry
+            if self.unreached.is_some() {
+                break;
+            }
             // Git says 1 for a conflict, and for a fast-forward it could not write. What has no commit in common with
             // main never merges either.
             let conflict = match code {
@@ -752,14 +1016,14 @@ impl<'a> Batch<'a> {
                 self.not_merged(r, code);
             }
         }
-        if !kept.is_empty() {
-            self.regen_after_merge(&mut kept);
-            if before.is_some() {
-                self.reset_hard();
-            }
-            self.remove_new(&before);
+        if kept.len() > points.len() {
+            points.push(self.head());
         }
-        kept
+        (kept, points)
+    }
+
+    fn head(&self) -> String {
+        self.git.capture(&["rev-parse", "HEAD"]).1.trim().to_owned()
     }
 
     /// Git could not do the merge (a full disk, a file it may not write), which says nothing about the entry.
@@ -872,15 +1136,6 @@ impl<'a> Batch<'a> {
         false
     }
 
-    fn generated_list(&self) -> Option<Vec<String>> {
-        let cmd = format!("{} --list", self.cfg.generated_cmd);
-        let (code, out) = run_shell_capture(&self.git_dir(), &cmd);
-        if code != 0 {
-            return None;
-        }
-        Some(listed_paths(&out))
-    }
-
     fn changed_paths(&self, gen: &[String]) -> Vec<String> {
         let mut argv: Vec<&str> = vec!["status", "--porcelain", "--untracked-files=all", "--"];
         argv.extend(gen.iter().map(String::as_str));
@@ -989,21 +1244,6 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Run an opaque shell command in `dir` (the generator), as the shell's `eval "$cmd" >/dev/null` in
-/// `resolve_generated`: its output is discarded, its error goes through, its exit code is read.
-fn run_shell(dir: &Option<PathBuf>, cmd: &str) -> i32 {
-    let mut c = Command::new("sh");
-    c.args(["-c", cmd]);
-    if let Some(d) = dir {
-        c.current_dir(d);
-    }
-    c.stdout(Stdio::null());
-    match c.status() {
-        Ok(s) => crate::gitproc::code_of(s),
-        Err(_) => 127,
-    }
-}
-
 /// One run of the generator in `regen_after_merge`: its exit code, what it wrote to `stdout` (when that is a
 /// pipe) and its error output. The error goes to a file, as the shell's `2>"$err"`, so a process the generator
 /// leaves behind cannot hold the run open. Without a temporary file the run happens all the same, unheard.
@@ -1035,6 +1275,12 @@ fn run_shell_errors(dir: &Option<PathBuf>, cmd: &str, stdout: Stdio) -> (i32, St
     (code, out, String::from_utf8_lossy(&errors).into_owned())
 }
 
+/// Whether a generator's error output says that the network stopped it.
+fn unreached_network(errors: &str) -> bool {
+    let errors = errors.to_ascii_lowercase();
+    NETWORK_ERRORS.iter().any(|words| errors.contains(words))
+}
+
 /// The paths `--list` printed, one per line.
 fn listed_paths(out: &str) -> Vec<String> {
     out.lines()
@@ -1058,22 +1304,6 @@ fn error_line(errors: &str) -> &str {
         .find(named)
         .or_else(|| lines().find(|l| !l.is_empty()))
         .unwrap_or("no output")
-}
-
-fn run_shell_capture(dir: &Option<std::path::PathBuf>, cmd: &str) -> (i32, String) {
-    let mut c = Command::new("sh");
-    c.args(["-c", cmd]);
-    if let Some(d) = dir {
-        c.current_dir(d);
-    }
-    c.stderr(std::process::Stdio::null());
-    match c.output() {
-        Ok(out) => (
-            crate::gitproc::code_of(out.status),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-        ),
-        Err(_) => (127, String::new()),
-    }
 }
 
 #[cfg(test)]

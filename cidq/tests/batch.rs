@@ -532,7 +532,7 @@ fn generated_only_conflict_is_completed_and_regenerated() {
     git_in(&f.work, &["merge", "-q", "--no-edit", "a"]);
     assert!(!git_ok(&f.work, &["merge", "-q", "--no-edit", "c"]));
     let sink = TestSink::default();
-    let b = f.batch(&sink, gen_cfg(&gen));
+    let mut b = f.batch(&sink, gen_cfg(&gen));
     assert!(b.resolve_generated("c"));
     let gen_txt = fs::read_to_string(f.work.join("gen.txt")).unwrap();
     let src_txt = fs::read_to_string(f.work.join("src.txt")).unwrap();
@@ -577,7 +577,7 @@ fn hand_file_conflict_is_not_resolvable() {
     git_in(&f.work, &["merge", "-q", "--no-edit", "d"]);
     assert!(!git_ok(&f.work, &["merge", "-q", "--no-edit", "e"]));
     let sink = TestSink::default();
-    let b = f.batch(&sink, gen_cfg(&gen));
+    let mut b = f.batch(&sink, gen_cfg(&gen));
     assert!(!b.resolve_generated("e"));
     git_in(&f.work, &["merge", "--abort"]);
 }
@@ -588,7 +588,7 @@ fn no_generator_configured_is_not_resolvable() {
     let (f, _gen) = generated_fixture();
     git_in(&f.work, &["checkout", "-q", "-B", "batch", "a"]);
     let sink = TestSink::default();
-    let b = f.batch(&sink, BatchConfig::new("", "", 20));
+    let mut b = f.batch(&sink, BatchConfig::new("", "", 20));
     assert!(!b.resolve_generated("c"));
 }
 
@@ -1660,4 +1660,109 @@ fn a_ref_which_repeats_an_earlier_one_of_the_batch_is_kept() {
     let mut b = f.batch(&sink, signed_cfg());
     let kept = b.build(&["plain1".to_owned(), "again".to_owned()]);
     assert_eq!(names(&kept), "plain1 again", "{}", sink.joined());
+}
+
+// ---- a generator the network stops, and one which one entry breaks ----
+
+/// A generator which counts its runs in `runs` and then does `body`. `--list` names count.txt.
+fn counted_generator(f: &Fixture, body: &str) -> (BatchConfig, PathBuf) {
+    let script = f.root.join("counted");
+    let runs = f.root.join("runs");
+    exec_file(
+        &script,
+        &format!(
+            "#!/bin/sh\n[ \"${{1:-}}\" = --list ] && {{ echo count.txt; exit 0; }}\nrun=$(($(cat '{0}' 2>/dev/null || echo 0) + 1)); echo $run > '{0}'\n{body}\n",
+            runs.display()
+        ),
+    );
+    let cfg = BatchConfig {
+        network_pause: std::time::Duration::ZERO,
+        ..BatchConfig::new("", script.to_str().unwrap(), 20)
+    };
+    (cfg, runs)
+}
+
+const TIMED_OUT: &str = "echo 'warning: disabling binary cache for 60 seconds' >&2; echo 'error: unable to download: Timeout was reached' >&2";
+
+fn entries(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+#[test]
+fn a_generator_the_network_stops_once_is_run_again() {
+    let f = queued_fixture(&[("x", "one/x"), ("y", "one/y")]);
+    let body = format!("[ $run -gt 1 ] || {{ {TIMED_OUT}; exit 1; }}\necho fresh > count.txt");
+    let (cfg, runs) = counted_generator(&f, &body);
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, cfg);
+    let kept = b.build(&entries(&["one/x", "one/y"]));
+    assert_eq!(kept.len(), 2, "{}", sink.joined());
+    assert_eq!(fs::read_to_string(runs).unwrap().trim(), "2");
+    let count = git_in(&f.work, &["show", "HEAD:count.txt"]);
+    assert_eq!(count, "fresh", "{}", sink.joined());
+}
+
+#[test]
+fn a_generator_the_network_keeps_stopping_leaves_every_entry_queued() {
+    let f = queued_fixture(&[("x", "one/x"), ("y", "one/y")]);
+    let (cfg, runs) = counted_generator(&f, &format!("{TIMED_OUT}; exit 1"));
+    let sink = TestSink::default();
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let mut b = f.batch_gone(&sink, cfg, said.clone());
+    let kept = b.build(&entries(&["one/x", "one/y"]));
+    assert!(kept.is_empty(), "{}", sink.joined());
+    assert_eq!(b.build_refused().len(), 2);
+    assert_eq!(fs::read_to_string(runs).unwrap().trim(), "3");
+    for name in ["one/x", "one/y"] {
+        let queued = f.origin_ref(&format!("refs/heads/queue/{name}"));
+        assert!(queued.is_some(), "{name}");
+    }
+    let said = said.lock().unwrap().join("\n");
+    assert!(said.contains("nothing is checked"), "{said}");
+}
+
+#[test]
+fn the_entry_the_generator_fails_on_is_found_without_a_check() {
+    let f = queued_fixture(&[("x", "one/x"), ("y", "one/y")]);
+    // fails wherever the file of the branch x is there
+    let body =
+        "[ ! -e x.rule ] || { echo 'error: x breaks it' >&2; exit 1; }\necho fresh > count.txt";
+    let (cfg, _) = counted_generator(&f, body);
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, cfg);
+    let kept = b.build(&entries(&["one/x", "one/y"]));
+    assert_eq!(kept, entries(&["one/y"]), "{}", sink.joined());
+    assert!(
+        f.origin_ref("refs/heads/queue/one/x").is_none(),
+        "{}",
+        sink.joined()
+    );
+    assert!(f.origin_ref("refs/heads/queue-rejected/one/x").is_some());
+}
+
+#[test]
+fn a_generator_which_fails_on_main_too_rejects_nobody() {
+    let f = queued_fixture(&[("x", "one/x"), ("y", "one/y")]);
+    let (cfg, _) = counted_generator(&f, "echo 'error: broken' >&2; exit 1");
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, cfg);
+    let kept = b.build(&entries(&["one/x", "one/y"]));
+    assert_eq!(kept.len(), 2, "{}", sink.joined());
+    assert!(f.origin_ref("refs/heads/queue/one/x").is_some());
+}
+
+#[test]
+fn a_conflict_the_generator_cannot_resolve_for_the_network_rejects_nobody() {
+    let f = queued_fixture(&[("x", "one/x")]);
+    write(&f.work.join("count.txt"), "9\n");
+    f.commit_all("main counts");
+    git_in(&f.work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    f.fetch();
+    let (cfg, _) = counted_generator(&f, &format!("{TIMED_OUT}; exit 1"));
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, cfg);
+    let kept = b.build(&entries(&["one/x"]));
+    assert!(kept.is_empty(), "{}", sink.joined());
+    assert_eq!(b.build_refused().len(), 1);
+    assert!(f.origin_ref("refs/heads/queue/one/x").is_some());
 }
