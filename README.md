@@ -583,6 +583,24 @@ manual closing request is a `PATCH` of `/api/v1/repos/<repo>/branch_protections/
 `{"push_whitelist_usernames": <previous list>}` and the same token. SIGKILL cannot be caught: if the program
 is killed that way, main stays open and the same manual request closes it.
 
+## What the queue does, and the test which shows it
+
+The files are under `cidq/tests/`. Where several tests cover one ability, one or two are named.
+
+| Ability | Code | Test |
+|---|---|---|
+| generated files: a conflict only on them is completed, a stale one regenerated | `batch.rs` | `batch.rs`: `generated_only_conflict_is_completed_and_regenerated`, `regen_after_clean_merge_regenerates_a_stale_generated_file` |
+| a failing generator leaves the batch; alone, its entry is rejected | `batch.rs` | `batch.rs`: `failing_generator_leaves_the_batch_as_it_was`, `a_lone_entry_of_the_generator_lane_is_rejected_with_the_generators_error` |
+| signed paths are taken by fast-forward only | `batch.rs` | `batch.rs`: `signed_alone_is_a_fast_forward_and_is_kept`, `stale_signed_ref_after_main_moved_is_rejected_never_merged` |
+| an entry main already holds is dropped, one which repeats an earlier entry stays | `batch.rs` | `batch.rs`: `main_holds_ref_and_nothing_to_land`, `a_ref_which_repeats_an_earlier_one_of_the_batch_is_kept` |
+| a rejection is one atomic push; a topic rejected twice keeps the second commit | `batch.rs` | `batch.rs`: `reject_is_one_atomic_push_and_leaves_no_ref_without_a_name`, `a_topic_rejected_twice_keeps_the_second_commit` |
+| one run at a time, stale locks, refs which arrive meanwhile, hand-over | `lock.rs` | `lock.rs`: `two_readers_both_seeing_no_lock_only_one_wins`, `a_ref_pushed_during_a_batch_lands_in_the_same_run` |
+| a landing only for a green batch, by fast-forward | `land.rs` | `land.rs`: `only_the_runs_of_the_batch_refs_of_that_commit_count`, `a_batch_that_is_not_a_fast_forward_of_main_is_refused_with_code_three` |
+| red at once on a failed job, stuck runs, orphaned runs, jobs which did not run | `ci.rs` | `ci.rs`: `case_2_a_failed_job_is_red_at_once_and_cancels_only_the_batch_run`, `case_13d_settle_faults_reruns_once_and_the_batch_goes_green` |
+| a batch of one says every reason it is red | `ci.rs` | `run.rs`: `a_batch_of_one_waits_for_the_run_which_still_goes` |
+| one repeat of a red nobody can read; a red main rejects nobody | `run.rs` | `run.rs`: `a_red_with_an_unreadable_log_is_run_again_once_and_then_leaves_without_a_verdict`, `a_red_main_rejects_nobody_and_tells_everybody` |
+| the forge token is on no command line of git | `gitproc.rs` | `land.rs`: `the_forge_token_is_never_on_a_command_line_of_git` |
+
 ## Differences from the shell scripts this replaces
 
 The proof shows every other line, request and exit code equal. These differ on purpose, each with a scenario in the proof (those of `cidq run`, which the proof does not reach, with a test in `cidq/tests`):
