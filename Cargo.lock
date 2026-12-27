@@ -175,7 +175,7 @@ dependencies = [
 [[package]]
 name = "cfrgf"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#9b85e9e7fe80621eaf6770f017422cd415a7a2ef"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#93823e38184d078d58e12b49717c637cbc179b47"
 dependencies = [
  "cfrgl",
  "cidf",
@@ -224,7 +224,7 @@ dependencies = [
 [[package]]
 name = "cidf"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#9b85e9e7fe80621eaf6770f017422cd415a7a2ef"
+source = "git+https://git.corbet.ch/corbet-forge/cidf?branch=main#93823e38184d078d58e12b49717c637cbc179b47"
 dependencies = [
  "getrandom 0.4.4",
  "rustls",
