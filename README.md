@@ -389,6 +389,12 @@ must not arrive: a cluster that verifies signatures would stop. A run takes the 
 `renovate/data-hold-**`) by number and, for each, makes one new commit on the current main whose tree is main with the
 proposal's changes. It does so only when
 
+- the account of `[bot]` `login` opened the proposal, and every commit it brings is unsigned, no merge, with `[bot]` `email`
+  as author and committer;
+- no app it touches shows on main one of these signs: a volume claim or a StatefulSet; storage outside its pod (`hostPath`,
+  `nfs`, `csi`); a secret other than a certificate's (`*-tls`), so a database behind a password or a key to a forge; a
+  service account, a Role or a binding; a CRD or a webhook; a privileged or host-namespace pod; manifests from outside its
+  folder other than the repository's `components/`, which are read with the app. These are read from the app, not from a list of names;
 - main's head is signed by a key of `ADOPT_TRUSTED_KEYS` and holds every status of `main_contexts`;
 - the proposal's head holds every status of `proposal_contexts` and nothing else but `ignored_contexts` is short of green;
 - every changed file is an existing `.yaml`/`.yml` below `root`, no key, secret or generated file, and every changed line
@@ -425,6 +431,7 @@ from `PATH`.
 
 ```toml
 root = "apps/"
+bot = { login = "update-bot", email = "update-bot@example.invalid" }
 proposal_contexts = ["check / lint (pull_request)", "check / render (pull_request)"]
 ignored_contexts = ["check / signatures (pull_request)"]
 main_contexts = ["check / lint (push)", "check / render (push)", "check / signatures (push)"]

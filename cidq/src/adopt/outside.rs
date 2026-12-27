@@ -10,6 +10,8 @@ pub struct Proposal {
     pub title: String,
     pub branch: String,
     pub head: String,
+    /// The login of the account that opened it.
+    pub author: String,
 }
 
 /// A Flux Kustomization.
@@ -71,6 +73,7 @@ impl Forge for ForgeApi {
                         title: p.title,
                         branch: p.head.branch,
                         head: p.head.sha,
+                        author: p.author,
                     }),
             );
             match found.next {

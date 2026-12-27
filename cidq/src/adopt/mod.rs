@@ -2,7 +2,8 @@
 //!
 //! The bot's commits are unsigned, so merging one would stop every cluster that verifies signatures. This program makes ONE
 //! new commit on the current main, signed with the key it is handed, whose tree is main with the proposal's changes, after
-//! it has checked itself that nothing but image lines changes ([`check`]), that the digests are the registry's, that the
+//! it has checked itself that the bot made the proposal and every commit of it, that nothing but image lines changes
+//! ([`check`]), that no app it touches is one for a person ([`state`]), that the digests are the registry's, that the
 //! proposal and main are green, that the backups of the apps it touches are good, and that Flux has the apps ready. Then
 //! it watches Flux apply it. A red answer stops it for good until a person removes the stop file; it never takes a commit
 //! back.
@@ -11,11 +12,12 @@
 pub mod check;
 pub mod outside;
 pub mod rules;
+pub mod state;
 
 use crate::gitproc::Git;
 use check::{app_of, Change};
 use outside::{Forge, Kustomization, Proposal, World};
-use rules::{Backup, Job, Rules};
+use rules::{Backup, Bot, Job, Rules};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -92,6 +94,37 @@ fn green(
         Some((c, s)) => Err(format!("{c} is {s}")),
         None => Ok(()),
     }
+}
+
+/// Every commit the proposal brings is one the bot made: unsigned (people and agents sign theirs), with its address as
+/// author and committer, and no merge. An address can be claimed by anybody, so this finds a commit somebody added in good
+/// faith; against a forger stand the forge's account that opened the proposal and the limits on its content.
+pub fn own_commits(git: &Git, bot: &Bot, main: &str, head: &str) -> Result<(), String> {
+    let (rc, list) = git.capture(&["rev-list", &format!("{main}..{head}")]);
+    if rc != 0 {
+        return Err("cannot list the commits of the branch".into());
+    }
+    for sha in list.lines() {
+        let (rc, object) = git.capture(&["cat-file", "commit", sha]);
+        if rc != 0 {
+            return Err(format!("{sha}: cannot be read"));
+        }
+        let header: Vec<&str> = object.lines().take_while(|l| !l.is_empty()).collect();
+        let by_bot = |role: &str| {
+            header.iter().any(|l| {
+                l.strip_prefix(role)
+                    .is_some_and(|rest| rest.contains(&format!("<{}>", bot.email)))
+            })
+        };
+        let parents = header.iter().filter(|l| l.starts_with("parent ")).count();
+        let signed = header.iter().any(|l| l.starts_with("gpgsig"));
+        if parents != 1 || signed || !by_bot("author ") || !by_bot("committer ") {
+            return Err(format!(
+                "{sha} on the branch is not the update bot's commit"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The last time `job` was due: today's time, or yesterday's if that is still to come.
@@ -372,6 +405,9 @@ impl Run<'_> {
     /// Every check of one proposal; `Err` is why it stays a proposal.
     fn judge(&self, p: &Proposal, main: &str) -> Result<(Change, Vec<Kustomization>), String> {
         let rules = &self.settings.rules;
+        if p.author != rules.bot.login {
+            return Err(format!("opened by {}, not by the update bot", p.author));
+        }
         green(
             &self.forge.statuses(&p.head)?,
             &rules.proposal_contexts,
@@ -389,6 +425,7 @@ impl Run<'_> {
         if tip.trim() != p.head {
             return Err("the branch moved".into());
         }
+        own_commits(&self.git, &rules.bot, main, &p.head)?;
         let change = check::check(&self.git, rules, main, &p.head)?;
         backups(rules, &change)?;
         for (_, _, image) in &change.moved {

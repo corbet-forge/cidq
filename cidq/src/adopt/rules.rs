@@ -31,8 +31,17 @@ pub struct Major {
     pub tag: String,
 }
 
+/// The update bot: the account of the forge that opens its proposals and the address its commits carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bot {
+    pub login: String,
+    pub email: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Rules {
+    /// Only its own proposals are adopted.
+    pub bot: Bot,
     /// Only files below this directory of the repository may change (with a trailing `/`).
     pub root: String,
     /// Statuses the head of a proposal must hold as `success`.
@@ -52,7 +61,8 @@ impl Rules {
     /// Parse the file; every key is required except `major`, and an unknown key is an error.
     pub fn parse(text: &str) -> Result<Self, String> {
         let table: toml::Table = text.parse().map_err(|e| format!("rules: {e}"))?;
-        const KEYS: [&str; 7] = [
+        const KEYS: [&str; 8] = [
+            "bot",
             "root",
             "proposal_contexts",
             "ignored_contexts",
@@ -75,6 +85,19 @@ impl Rules {
             .filter(|r| r.ends_with('/') && r.len() > 1)
             .ok_or("rules: root must be a directory ending in /")?
             .to_owned();
+        let bot = |k: &str| {
+            table
+                .get("bot")
+                .and_then(|b| b.get(k))
+                .and_then(toml::Value::as_str)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| format!("rules: bot needs {k}"))
+        };
+        let bot = Bot {
+            login: bot("login")?,
+            email: bot("email")?,
+        };
         let mut jobs = BTreeMap::new();
         let clock = Regex::new(r"^([01][0-9]|2[0-3]):[0-5][0-9]$").expect("a fixed expression");
         for (name, job) in table
@@ -150,6 +173,7 @@ impl Rules {
             );
         }
         Ok(Self {
+            bot,
             root,
             proposal_contexts,
             ignored_contexts: strings(table.get("ignored_contexts"), "ignored_contexts")?,

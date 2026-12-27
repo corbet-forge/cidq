@@ -1,6 +1,7 @@
 //! The strict look at what a proposal would put on main: the difference between main and the merged tree, which is exactly
 //! what gets committed.
 use super::rules::{step, Image, Rules};
+use super::state;
 use crate::gitproc::Git;
 use regex::Regex;
 use std::collections::BTreeSet;
@@ -186,6 +187,9 @@ pub fn check(git: &Git, rules: &Rules, main: &str, head: &str) -> Result<Change,
             return Err(format!("{path}: a generated file"));
         }
         let app = app_of(&rules.root, path).unwrap_or_default().to_owned();
+        if let Some(why) = state::held(git, main, &format!("{}{app}", rules.root))? {
+            return Err(format!("{path}: it waits for a person: {why}"));
+        }
         for (a, b) in image_lines(path, &old, &new)? {
             // A version a person took back stays out however often its tag is built again; with the tag unchanged it is
             // one build of it that was taken back.

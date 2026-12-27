@@ -181,7 +181,7 @@ fn case_with(extra: &str, change: impl Fn(&Path)) -> Case {
         .as_secs();
     std::fs::write(&stamp, format!("{at}\n")).unwrap();
     let rules = Rules::parse(&format!(
-        "root = \"apps/\"\nproposal_contexts = [\"check / lint (pull_request)\", \"check / render (pull_request)\"]\nignored_contexts = [\"check / signatures (pull_request)\"]\nmain_contexts = [\"check / lint (push)\", \"check / render (push)\"]\n[backup.a-files]\nstamp = \"{}\"\ndue = \"00:00\"\nzone = \"UTC\"\n[apps]\na = [\"a-files\"]\n",
+        "root = \"apps/\"\nproposal_contexts = [\"check / lint (pull_request)\", \"check / render (pull_request)\"]\nignored_contexts = [\"check / signatures (pull_request)\"]\nmain_contexts = [\"check / lint (push)\", \"check / render (push)\"]\n[backup.a-files]\nstamp = \"{}\"\ndue = \"00:00\"\nzone = \"UTC\"\n[apps]\na = [\"a-files\"]\n[bot]\nlogin = \"bot\"\nemail = \"t@example.invalid\"\n",
         stamp.display()
     ))
     .unwrap();
@@ -194,6 +194,7 @@ fn case_with(extra: &str, change: impl Fn(&Path)) -> Case {
             title: "deps: update a".into(),
             branch: "renovate/x".into(),
             head: head.clone(),
+            author: "bot".into(),
         }]),
         statuses: RefCell::new(HashMap::from([(
             head,
@@ -642,7 +643,7 @@ fn flux_answers_are_read() {
 
 #[test]
 fn the_rules_refuse_what_they_do_not_know() {
-    let base = "root = \"m/\"\nproposal_contexts = [\"l\"]\nignored_contexts = []\nmain_contexts = [\"l\"]\n[backup.j]\nstamp = \"s\"\ndue = \"02:00\"\nzone = \"UTC\"\n[apps]\na = [\"j\"]\nb = { none = \"stateless\" }\n";
+    let base = "root = \"m/\"\nproposal_contexts = [\"l\"]\nignored_contexts = []\nmain_contexts = [\"l\"]\n[backup.j]\nstamp = \"s\"\ndue = \"02:00\"\nzone = \"UTC\"\n[apps]\na = [\"j\"]\nb = { none = \"stateless\" }\n[bot]\nlogin = \"l\"\nemail = \"e\"\n";
     assert!(Rules::parse(base).is_ok());
     for (from, to) in [
         ("due = \"02:00\"", "due = \"2 o'clock\""),
@@ -943,4 +944,147 @@ fn a_version_taken_back_stays_out_when_its_tag_is_built_again() {
     );
     c.fake.proposals.borrow_mut()[0].head = git(&c.work, &["rev-parse", "HEAD"]);
     assert!(why(&c).contains("was taken back"), "{}", why(&c));
+}
+
+/// A further manifest of app `a` on main, signed like the rest of main.
+fn main_gets(c: &mut Case, path: &str, text: &str) {
+    git(&c.work, &["checkout", "-q", "main"]);
+    git(&c.work, &["config", "commit.gpgsign", "true"]);
+    write(&c.work, path, text);
+    git(&c.work, &["add", "-A"]);
+    git(&c.work, &["commit", "-qm", "more"]);
+    git(&c.work, &["push", "-q", c.origin.to_str().unwrap(), "main"]);
+    c.fake.first_main = main_of(c);
+}
+
+fn held_by(manifest: &str, what: &str) {
+    let mut c = case(bump("1.3.0"));
+    main_gets(&mut c, "apps/a/more.yaml", manifest);
+    let why = why(&c);
+    assert!(why.contains("it waits for a person"), "{what}: {why}");
+    refused(&c, what);
+}
+
+#[test]
+fn the_forge_and_what_writes_to_it_wait_for_a_person() {
+    held_by("kind: Deployment\nspec:\n  volumes:\n    - name: d\n      hostPath: { path: /srv/forgejo/data }\n", "forgejo");
+    held_by("env:\n  - name: T\n    valueFrom: { secretKeyRef: { name: forge-bridge-renovate, key: t } }\n", "a forge token");
+}
+
+#[test]
+fn databases_and_stores_wait_for_a_person() {
+    held_by("kind: StatefulSet\n", "MariaDB, mongo");
+    held_by(
+        "volumes:\n  - persistentVolumeClaim:\n      claimName: valkey\n",
+        "valkey, tuwunel",
+    );
+    held_by("kind: PersistentVolumeClaim\n", "a claim");
+    held_by(
+        "envFrom:\n  - secretRef:\n      name: planka-env\n",
+        "a database behind a password",
+    );
+    held_by("kind: ExternalSecret\n", "mail and its stores");
+    held_by(
+        "volumes:\n  - name: c\n    secret:\n      secretName: stalwart\n",
+        "a mounted credential",
+    );
+    held_by("volumes:\n  - name: c\n    projected:\n      sources:\n        - secret:\n            name: overleaf-env\n", "a projected credential");
+}
+
+#[test]
+fn backup_and_storage_programs_wait_for_a_person() {
+    held_by(
+        "volumes:\n  - name: s\n    csi: { driver: csi.juicefs.com }\n",
+        "a mounted store",
+    );
+    held_by("volumes:\n  - nfs:\n      server: s\n", "nfs");
+    held_by("secretName: \"app-backup-push\"\n", "a backup program");
+}
+
+#[test]
+fn what_reaches_the_node_or_the_kernel_waits_for_a_person() {
+    held_by(
+        "kind: DaemonSet\nspec:\n  hostPID: true\n",
+        "host processes",
+    );
+    held_by("securityContext: { privileged: true }\n", "privileged");
+}
+
+#[test]
+fn operators_and_crds_wait_for_a_person() {
+    held_by("kind: ClusterRoleBinding\n", "an operator");
+    held_by("spec:\n  serviceAccountName: reloader\n", "an account");
+    held_by("kind: CustomResourceDefinition\n", "a CRD");
+    held_by("kind: ValidatingWebhookConfiguration\n", "a webhook");
+    held_by(
+        "resources:\n  - ../shared/x.yaml\n",
+        "manifests from elsewhere",
+    );
+    // the repository's shared parts are judged with the app
+    let mut c = case(bump("1.3.0"));
+    main_gets(
+        &mut c,
+        "components/x/c.yaml",
+        "kind: Component\n---\nkind: StatefulSet\n",
+    );
+    main_gets(
+        &mut c,
+        "apps/a/k.yaml",
+        "components:\n  - ../../components/x\n",
+    );
+    assert_eq!(run(&c), Outcome::Done);
+    assert_ne!(main_of(&c), c.fake.first_main, "{}", why(&c));
+    let mut c = case(bump("1.3.0"));
+    main_gets(&mut c, "components/x/c.yaml", "kind: ClusterRole\n");
+    main_gets(
+        &mut c,
+        "apps/a/k.yaml",
+        "components:\n  - ../../components/x\n",
+    );
+    refused(&c, "a shared part with rights");
+}
+
+#[test]
+fn an_app_that_holds_nothing_still_goes_through() {
+    let mut c = case(bump("1.3.0"));
+    main_gets(&mut c, "apps/a/tls.yaml", "# a persistentVolumeClaim: none\nkind: Certificate\nspec:\n  secretName: a-tls\n  volumes:\n    - name: t\n      secret: { secretName: a-tls }\n  annotations:\n    secret.reloader.stakater.com/reload: a-tls\n  securityContext: { privileged: false }\n");
+    assert_eq!(run(&c), Outcome::Done);
+    assert_ne!(main_of(&c), c.fake.first_main, "{}", why(&c));
+}
+
+#[test]
+fn only_the_bots_own_proposal_and_commits_are_adopted() {
+    let c = case(bump("1.3.0"));
+    c.fake.proposals.borrow_mut()[0].author = "someone".into();
+    refused(&c, "a foreign author");
+    let add = |args: &[&str], what: &str| {
+        let c = case(bump("1.3.0"));
+        git(&c.work, &["config", "commit.gpgsign", "false"]);
+        git(&c.work, args);
+        git(
+            &c.work,
+            &["push", "-q", c.origin.to_str().unwrap(), "renovate/x"],
+        );
+        let head = git(&c.work, &["rev-parse", "HEAD"]);
+        let first = c.fake.proposals.borrow()[0].head.clone();
+        let statuses = c.fake.statuses.borrow()[&first].clone();
+        c.fake.statuses.borrow_mut().insert(head.clone(), statuses);
+        c.fake.proposals.borrow_mut()[0].head = head;
+        refused(&c, what);
+    };
+    add(
+        &[
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "mine",
+            "--author",
+            "x <x@example.invalid>",
+        ],
+        "another author",
+    );
+    add(
+        &["commit", "--allow-empty", "-S", "-qm", "signed"],
+        "a signed commit",
+    );
 }
