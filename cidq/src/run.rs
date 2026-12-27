@@ -3501,6 +3501,8 @@ pub fn land(land_cmd: &str, sha: &str, batch_ref: &str) -> i32 {
     match Command::new("sh")
         .args(["-c", &format!("{land_cmd} \"$1\""), "--", sha])
         .env("QUEUE_BATCH_REF", batch_ref)
+        // the lander's own git, too
+        .envs(crate::gitproc::STALL_ENDS)
         .status()
     {
         Ok(s) => crate::gitproc::code_of(s),
@@ -3665,6 +3667,12 @@ mod tests {
     }
 
     /// The client of a run asks again when the forge fails a read on its side.
+    #[test]
+    fn the_landers_git_ends_a_stalled_transfer_too() {
+        let asked = r#"sh -c 'test "$GIT_HTTP_LOW_SPEED_TIME" = 60'"#;
+        assert_eq!(land(asked, "sha", "batch"), 0);
+    }
+
     #[test]
     fn the_client_of_a_run_repeats_a_failed_read() {
         use std::io::{BufRead, BufReader, Write};

@@ -204,7 +204,7 @@ fn ssh_command(env: &LandEnv, work: &Path) -> String {
         ),
     };
     format!(
-        "ssh -i {} -o IdentitiesOnly=yes -o BatchMode=yes {hostkeys}",
+        "ssh -i {} -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 {hostkeys}",
         env.key_file
     )
 }
@@ -830,12 +830,12 @@ mod tests {
         let work = Path::new("/scratch/tmp.work");
         assert_eq!(
             ssh_command(&land_env(None), work),
-            "ssh -i /keys/deploy -o IdentitiesOnly=yes -o BatchMode=yes \
+            "ssh -i /keys/deploy -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
              -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/scratch/tmp.work/known_hosts"
         );
         assert_eq!(
             ssh_command(&land_env(Some("/etc/pinned_hosts")), work),
-            "ssh -i /keys/deploy -o IdentitiesOnly=yes -o BatchMode=yes \
+            "ssh -i /keys/deploy -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
              -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/pinned_hosts"
         );
     }

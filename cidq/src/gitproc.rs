@@ -18,6 +18,12 @@ pub fn code_of(status: ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
+/// What git reads so that a transfer over http which moves no byte for 60 seconds ends; a slow one which moves goes on.
+pub(crate) const STALL_ENDS: [(&str, &str); 2] = [
+    ("GIT_HTTP_LOW_SPEED_LIMIT", "1"),
+    ("GIT_HTTP_LOW_SPEED_TIME", "60"),
+];
+
 impl Git {
     /// Git in the current directory.
     pub fn here() -> Self {
@@ -59,6 +65,7 @@ impl Git {
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new("git");
         c.args(args);
+        c.envs(STALL_ENDS);
         if let Some(d) = &self.dir {
             c.current_dir(d);
         }
@@ -118,6 +125,24 @@ impl Git {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn git_ends_a_transfer_which_moves_no_byte() {
+        // a forge which takes the connection and never answers
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/r.git", silent.local_addr().unwrap());
+        let git = Git::here();
+        let set = |name: &str| {
+            git.command(&["version"])
+                .get_envs()
+                .any(|(k, v)| k == name && v.is_some())
+        };
+        assert!(set("GIT_HTTP_LOW_SPEED_LIMIT") && set("GIT_HTTP_LOW_SPEED_TIME"));
+        let started = std::time::Instant::now();
+        let quick = git.env("GIT_HTTP_LOW_SPEED_TIME", "1").env("no_proxy", "*");
+        assert_ne!(quick.run_silent(&["ls-remote", &url]), 0);
+        assert!(started.elapsed().as_secs() < 30);
+    }
     use std::os::unix::process::ExitStatusExt;
 
     #[test]

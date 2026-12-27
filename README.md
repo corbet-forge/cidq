@@ -277,6 +277,12 @@ The step never fails: a failed job would make the batch red.
 
 `queue.yml` then declares the input `after` under `workflow_dispatch` and hands it on as `QUEUE_AFTER_RUN: ${{ inputs.after }}`.
 
+### A silent connection
+
+A transfer of git over http which moves no byte for 60 seconds ends, and one over ssh whose far side answers nothing for
+as long. A slow transfer which moves goes on. A read of the forge's interface which the network loses is asked twice
+more. None of this makes a batch red: nothing was judged.
+
 ### Lost jobs (`QUEUE_DESK_URL`)
 
 A machine can give a job up, and the forge then shows it as failed. Where a runner desk knows of it, set
