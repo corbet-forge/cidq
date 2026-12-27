@@ -2183,3 +2183,71 @@ fn only_runs_of_an_event_which_counts_make_a_commit_or_its_tree_green() {
         }
     }
 }
+
+/// A `git` in front of the real one which records every command line, and the `PATH` which finds it first.
+fn recorded_git(fx: &Fixture) -> (String, PathBuf) {
+    let path = std::env::var_os("PATH").unwrap();
+    let real = std::env::split_paths(&path)
+        .map(|d| d.join("git"))
+        .find(|p| p.is_file())
+        .unwrap();
+    let dir = fx.root.join("recorded");
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("command_lines");
+    exec_file(
+        &dir.join("git"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexec {} \"$@\"\n",
+            log.display(),
+            real.display()
+        ),
+    );
+    let first = format!("{}:{}", dir.display(), path.to_str().unwrap());
+    (first, log)
+}
+
+/// Every process of a shared runner can read a command line: the forge token goes to git in its environment only.
+#[test]
+fn the_forge_token_is_never_on_a_command_line_of_git() {
+    const SECRET: &str = "s3cret-of-the-job";
+    let fx = Fixture::new();
+    let (path, log) = recorded_git(&fx);
+    let unit = systemctl(&fx, &set_main(&fx, &fx.b1), 0);
+    let out = land_remote(
+        &fx,
+        &fx.b1,
+        &unit,
+        &[("PATH", &path), ("QUEUE_TOKEN", SECRET)],
+    );
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+
+    // the queue itself, on an empty queue: the lock is taken, the queue read, the lock released
+    let forge = start(&fx, &[]);
+    let run = Command::new(env!("CARGO_BIN_EXE_cidq"))
+        .arg("run")
+        .current_dir(fx.root.join("checkout"))
+        .env_clear()
+        .env("PATH", &path)
+        .env("TMPDIR", fx.root.join("tmp"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("LC_ALL", "C")
+        .env("QUEUE_FORGE", forge.url())
+        .env("QUEUE_REPO", REPO)
+        .env("QUEUE_TOKEN", SECRET)
+        .env("QUEUE_RUN_ID", "7")
+        .env("QUEUE_GIT_NAME", "t")
+        .env("QUEUE_GIT_EMAIL", "t@invalid")
+        .env("QUEUE_LAND_CMD", "false")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let lines = std::fs::read_to_string(&log).unwrap();
+    for needed in ["fetch -q origin main", "refs/meta/queue-lock"] {
+        assert!(lines.contains(needed), "{needed} missing in {lines}");
+    }
+    assert!(!lines.contains(SECRET), "{lines}");
+}

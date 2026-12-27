@@ -652,11 +652,8 @@ pub fn land_remote(sha: Option<&str>, get: &dyn Fn(&str) -> Option<String>) -> i
         return 1;
     };
     // No configuration of the machine or of the caller's environment reaches this fetch, only the header.
-    let git = Git::here()
-        .env("GIT_CONFIG_COUNT", "0")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null");
-    let header = format!("http.extraHeader=Authorization: token {token}");
-    let fetched = git.run(&["-c", &header, "fetch", "-q", "origin", "main"]);
+    let git = Git::here().with_token(&token);
+    let fetched = git.run(&["fetch", "-q", "origin", "main"]);
     if fetched != 0 {
         return fetched;
     }

@@ -40,6 +40,22 @@ impl Git {
         self
     }
 
+    /// Git which sends `token` to the forge and reads no configuration of the machine (the runner's routes a plain fetch
+    /// to a local copy which lags). The header goes in git's environment, never on its command line: every process of the
+    /// machine can read a command line. An empty token sends no header (a local remote needs none).
+    pub fn with_token(self, token: &str) -> Self {
+        let git = self.env("GIT_CONFIG_SYSTEM", "/dev/null");
+        if token.is_empty() {
+            return git.env("GIT_CONFIG_COUNT", "0");
+        }
+        git.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+            .env(
+                "GIT_CONFIG_VALUE_0",
+                &format!("Authorization: token {token}"),
+            )
+    }
+
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new("git");
         c.args(args);

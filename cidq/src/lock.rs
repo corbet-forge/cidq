@@ -157,64 +157,40 @@ pub fn hold_max(get: &dyn Fn(&str) -> Option<String>) -> Option<i64> {
         .filter(|v| *v > 0)
 }
 
-/// `gitq` of the shell: git with no machine configuration (`GIT_CONFIG_COUNT=0`, `GIT_CONFIG_SYSTEM=/dev/null`, so
-/// a plain fetch is not routed to a lagging local copy) and the forge credential as
-/// `-c http.extraHeader=Authorization: token <token>`. The token is never logged; with an empty token no header is
-/// sent (a local remote needs none).
+/// Git with the forge credential and no configuration of the machine ([`Git::with_token`]). The token is never logged.
 #[derive(Debug, Clone)]
 pub struct Gitq {
     git: Git,
-    header: Option<String>,
-}
-
-fn gitq_base(git: Git) -> Git {
-    git.env("GIT_CONFIG_COUNT", "0")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
 }
 
 impl Gitq {
     /// Git in the current directory.
     pub fn here(token: &str) -> Self {
-        Self::from(gitq_base(Git::here()), token)
+        Self {
+            git: Git::here().with_token(token),
+        }
     }
 
     /// Git in `dir`.
     pub fn in_dir(dir: &Path, token: &str) -> Self {
-        Self::from(gitq_base(Git::in_dir(dir)), token)
-    }
-
-    fn from(git: Git, token: &str) -> Self {
         Self {
-            git,
-            header: (!token.is_empty())
-                .then(|| format!("http.extraHeader=Authorization: token {token}")),
-        }
-    }
-
-    fn args<'a>(&'a self, args: &'a [&'a str]) -> Vec<&'a str> {
-        match &self.header {
-            Some(header) => {
-                let mut all = vec!["-c", header.as_str()];
-                all.extend_from_slice(args);
-                all
-            }
-            None => args.to_vec(),
+            git: Git::in_dir(dir).with_token(token),
         }
     }
 
     /// Run git with the caller's standard output and error; the shell's exit code of it.
     fn run(&self, args: &[&str]) -> i32 {
-        self.git.run(&self.args(args))
+        self.git.run(args)
     }
 
     /// Run git with its standard error thrown away (`2>/dev/null`).
     fn run_quiet(&self, args: &[&str]) -> i32 {
-        self.git.run_quiet(&self.args(args))
+        self.git.run_quiet(args)
     }
 
     /// Run git and capture its standard output; its error goes through. The exit code is the shell's.
     fn capture(&self, args: &[&str]) -> (i32, String) {
-        self.git.capture(&self.args(args))
+        self.git.capture(args)
     }
 
     fn push_delete(&self, run_id: &str) {

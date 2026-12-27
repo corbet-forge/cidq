@@ -157,7 +157,7 @@ impl<'a> Batch<'a> {
     /// header, never logged), notices to `sink`.
     pub fn in_dir(dir: &Path, token: &str, sink: &'a dyn cidn::Sink, cfg: BatchConfig) -> Self {
         Self {
-            git: gitq(Git::in_dir(dir), token),
+            git: Git::in_dir(dir).with_token(token),
             dir: Some(dir.to_owned()),
             sink,
             cfg,
@@ -182,7 +182,7 @@ impl<'a> Batch<'a> {
         F: FnMut(&str) + 'a,
     {
         Self {
-            git: gitq(Git::in_dir(dir), token),
+            git: Git::in_dir(dir).with_token(token),
             dir: Some(dir.to_owned()),
             sink,
             cfg,
@@ -982,25 +982,6 @@ pub(crate) fn checked_with_tree(
 
 /// `gitq` of the shell: no machine configuration (`GIT_CONFIG_COUNT=0`, `GIT_CONFIG_SYSTEM=/dev/null`,
 /// so a plain fetch is not routed to a lagging local copy) and the forge credential as
-/// `-c http.extraHeader=Authorization: token <token>`. The token is never logged; with an empty token no
-/// header is sent (a local remote needs none). The header is carried as the environment form
-/// `GIT_CONFIG_COUNT=1` / `GIT_CONFIG_KEY_0` / `GIT_CONFIG_VALUE_0`, which git applies exactly as `-c`
-/// (the shell's global config is still read either way; only the system file is nulled).
-fn gitq(git: Git, token: &str) -> Git {
-    if token.is_empty() {
-        git.env("GIT_CONFIG_COUNT", "0")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-    } else {
-        git.env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
-            .env(
-                "GIT_CONFIG_VALUE_0",
-                &format!("Authorization: token {token}"),
-            )
-    }
-}
-
 fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
