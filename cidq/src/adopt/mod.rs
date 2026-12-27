@@ -25,7 +25,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub rules: Rules,
-    /// The directory that holds `off`, `stopped`, `applying` and the scratch clone.
+    /// The directory that holds `off`, `stopped`, `applying`, `lock` and the scratch clone.
     pub state: PathBuf,
     /// The push and fetch address of the repository.
     pub url: String,
@@ -201,12 +201,16 @@ fn backups(rules: &Rules, change: &Change) -> Result<(), String> {
     Ok(())
 }
 
+fn is_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// The commit a revision of Flux names (`green@sha1:<40 hex>`).
 fn commit_of(revision: &str) -> Option<&str> {
     revision
         .rsplit_once("sha1:")
         .map(|(_, sha)| sha)
-        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .filter(|s| is_sha(s))
 }
 
 /// The Kustomization that applies `file`: the one with the longest path holding it.
@@ -243,8 +247,7 @@ fn ready_owners(all: &[Kustomization], files: &[String]) -> Result<Vec<Kustomiza
     Ok(owners)
 }
 
-/// The commit message: the proposal's title, then what moved, app by app with both references, so that one app can be
-/// taken back alone.
+/// The commit message: the proposal's title, then what moved with both references.
 fn message(p: &Proposal, change: &Change) -> String {
     let mut text = format!("{}\n", p.title);
     let mut last = "";
@@ -262,6 +265,18 @@ fn message(p: &Proposal, change: &Change) -> String {
     text
 }
 
+/// Why a proposal was not adopted: either it stays a proposal, or the run could not look.
+enum Hold {
+    Refused(String),
+    Fault(String),
+}
+
+enum Land {
+    Pushed(String),
+    Moved,
+    Off,
+}
+
 struct Run<'a> {
     settings: &'a Settings,
     world: &'a dyn World,
@@ -272,6 +287,12 @@ struct Run<'a> {
 impl Run<'_> {
     fn file(&self, name: &str) -> PathBuf {
         self.settings.state.join(name)
+    }
+
+    fn switched_off(&self) -> Result<bool, String> {
+        self.file("off")
+            .try_exists()
+            .map_err(|e| format!("cannot check the off file: {e}"))
     }
 
     fn metrics(&self, stopped: bool) {
@@ -351,13 +372,7 @@ impl Run<'_> {
                     waiting.push(id.as_str());
                 }
             }
-            if waiting.is_empty() {
-                say(&format!("{sha} is applied and rolled out"));
-                return std::fs::remove_file(self.file("applying")).map_err(|e| {
-                    eprintln!("adopt: cannot remove the applying file: {e}");
-                    Outcome::Fault
-                });
-            }
+            // Check main's statuses before clearing `applying` so a red check wins over a ready rollout.
             for commit in [sha, main.as_str()] {
                 let statuses = self.forge.statuses(commit).map_err(|e| {
                     eprintln!("adopt: {e}");
@@ -372,6 +387,13 @@ impl Run<'_> {
                     )));
                 }
             }
+            if waiting.is_empty() {
+                say(&format!("{sha} is applied and rolled out"));
+                return std::fs::remove_file(self.file("applying")).map_err(|e| {
+                    eprintln!("adopt: cannot remove the applying file: {e}");
+                    Outcome::Fault
+                });
+            }
             say(&format!("{sha}: waiting for {}", waiting.join(", ")));
             self.world.pause();
         }
@@ -379,12 +401,33 @@ impl Run<'_> {
 
     /// The adoption a former run left unfinished, if its commit reached main.
     fn resume(&self) -> Result<(), Outcome> {
-        let Ok(text) = std::fs::read_to_string(self.file("applying")) else {
-            return Ok(());
-        };
+        let path = self.file("applying");
+        match path.symlink_metadata() {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => {
+                eprintln!("adopt: the applying file is not a regular file");
+                return Err(Outcome::Fault);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                eprintln!("adopt: cannot read the applying file: {e}");
+                return Err(Outcome::Fault);
+            }
+        }
+        let text = std::fs::read_to_string(&path).map_err(|e| {
+            eprintln!("adopt: cannot read the applying file: {e}");
+            Outcome::Fault
+        })?;
         let mut lines = text.lines();
         let sha = lines.next().unwrap_or_default().to_owned();
         let owners: Vec<String> = lines.map(str::to_owned).collect();
+        if !is_sha(&sha)
+            || owners.is_empty()
+            || owners.iter().any(|o| o.trim().is_empty() || o.trim() != o)
+        {
+            eprintln!("adopt: the applying file is damaged");
+            return Err(Outcome::Fault);
+        }
         self.main().map_err(|e| {
             eprintln!("adopt: {e}");
             Outcome::Fault
@@ -396,59 +439,66 @@ impl Run<'_> {
                 != 0
         {
             // the push never happened
-            let _ = std::fs::remove_file(self.file("applying"));
-            return Ok(());
+            return std::fs::remove_file(&path).map_err(|e| {
+                eprintln!("adopt: cannot remove the applying file: {e}");
+                Outcome::Fault
+            });
         }
         self.watch(&sha, &owners)
     }
 
-    /// Every check of one proposal; `Err` is why it stays a proposal.
-    fn judge(&self, p: &Proposal, main: &str) -> Result<(Change, Vec<Kustomization>), String> {
+    /// Every check of one proposal.
+    fn judge(&self, p: &Proposal, main: &str) -> Result<(Change, Vec<Kustomization>), Hold> {
         let rules = &self.settings.rules;
         if p.author != rules.bot.login {
-            return Err(format!("opened by {}, not by the update bot", p.author));
+            return Err(Hold::Refused(format!(
+                "opened by {}, not by the update bot",
+                p.author
+            )));
         }
-        green(
-            &self.forge.statuses(&p.head)?,
-            &rules.proposal_contexts,
-            &rules.ignored_contexts,
-        )?;
+        let statuses = self.forge.statuses(&p.head).map_err(Hold::Fault)?;
+        green(&statuses, &rules.proposal_contexts, &rules.ignored_contexts)
+            .map_err(Hold::Refused)?;
         let spec = format!("+refs/heads/{}:refs/remotes/proposal", p.branch);
         if self
             .git
             .run(&["fetch", "-q", "--no-tags", &self.settings.url, &spec])
             != 0
         {
-            return Err("cannot fetch the branch".into());
+            return Err(Hold::Refused("cannot fetch the branch".into()));
         }
         let (_, tip) = self.git.capture(&["rev-parse", "refs/remotes/proposal"]);
         if tip.trim() != p.head {
-            return Err("the branch moved".into());
+            return Err(Hold::Refused("the branch moved".into()));
         }
-        own_commits(&self.git, &rules.bot, main, &p.head)?;
-        let change = check::check(&self.git, rules, main, &p.head)?;
-        backups(rules, &change)?;
+        own_commits(&self.git, &rules.bot, main, &p.head).map_err(Hold::Refused)?;
+        let change = check::check(&self.git, rules, main, &p.head).map_err(Hold::Refused)?;
+        backups(rules, &change).map_err(Hold::Refused)?;
         for (_, _, image) in &change.moved {
-            let found = self.world.digest(&image.name, &image.tag)?;
+            let found = self
+                .world
+                .digest(&image.name, &image.tag)
+                .map_err(Hold::Refused)?;
             if found != image.digest {
-                return Err(format!(
+                return Err(Hold::Refused(format!(
                     "{}:{} is {found} at the registry, the proposal says {}",
                     image.name, image.tag, image.digest
-                ));
+                )));
             }
         }
-        let owners = ready_owners(&self.world.kustomizations()?, &change.files)?;
+        let all = self.world.kustomizations().map_err(Hold::Fault)?;
+        let owners = ready_owners(&all, &change.files).map_err(Hold::Refused)?;
         Ok((change, owners))
     }
 
-    /// Commit, push and remember what to watch. `Ok(None)`: main moved first.
+    /// Commit, push and remember what to watch.
     fn land(
         &self,
         p: &Proposal,
         main: &str,
         change: &Change,
         owners: &[Kustomization],
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Land, String> {
         let message = message(p, change);
         let gpg = format!("gpg.program={}", self.settings.gpg);
         let key = format!("-S{}", self.settings.signing_key);
@@ -469,11 +519,18 @@ impl Run<'_> {
         if rc != 0 || sha.is_empty() {
             return Err("cannot make a signed commit".into());
         }
+        if self.switched_off()? {
+            return Ok(Land::Off);
+        }
         let mut applying = format!("{sha}\n");
         for k in owners {
             applying.push_str(&format!("{}\n", k.id));
         }
-        std::fs::write(self.file("applying"), applying).map_err(|e| e.to_string())?;
+        let path = self.file("applying");
+        let part = path.with_extension("part");
+        std::fs::write(&part, applying)
+            .and_then(|()| std::fs::rename(&part, &path))
+            .map_err(|e| e.to_string())?;
         let lease = format!("--force-with-lease=refs/heads/main:{main}");
         let target = format!("{sha}:refs/heads/main");
         if self
@@ -481,18 +538,27 @@ impl Run<'_> {
             .run(&["push", "-q", &lease, &self.settings.url, &target])
             != 0
         {
-            let _ = std::fs::remove_file(self.file("applying"));
-            if self.main()? != main {
-                return Ok(None);
+            // Keep `applying` until a freshly fetched main settles whether our commit landed.
+            let now = self.main()?;
+            if self
+                .git
+                .run_silent(&["merge-base", "--is-ancestor", &sha, "refs/heads/main"])
+                != 0
+            {
+                std::fs::remove_file(&path)
+                    .map_err(|e| format!("cannot remove the applying file: {e}"))?;
+                if now != main {
+                    return Ok(Land::Moved);
+                }
+                return Err("the push was refused".into());
             }
-            return Err("the push was refused".into());
         }
         say(&format!(
             "#{} is on main as {sha}: {}",
             p.number,
             change.files.join(" ")
         ));
-        Ok(Some(sha))
+        Ok(Land::Pushed(sha))
     }
 
     fn run(&self) -> Outcome {
@@ -500,9 +566,13 @@ impl Run<'_> {
             eprintln!("adopt: {e}");
             Outcome::Fault
         };
-        if self.file("off").exists() {
-            say("switched off (the off file)");
-            return Outcome::Done;
+        match self.switched_off() {
+            Ok(true) => {
+                say("switched off (the off file)");
+                return Outcome::Done;
+            }
+            Ok(false) => {}
+            Err(e) => return fault(e),
         }
         if let Ok(why) = std::fs::read_to_string(self.file("stopped")) {
             eprintln!("adopt: still stopped: {}", why.trim());
@@ -515,6 +585,14 @@ impl Run<'_> {
         }
         let mut done: Vec<u64> = Vec::new();
         loop {
+            match self.switched_off() {
+                Ok(true) => {
+                    say("switched off (the off file)");
+                    return Outcome::Done;
+                }
+                Ok(false) => {}
+                Err(e) => return fault(e),
+            }
             let main = match self.main() {
                 Ok(m) => m,
                 Err(e) => return fault(e),
@@ -567,10 +645,11 @@ impl Run<'_> {
                 }
                 let (change, owners) = match self.judge(p, &main) {
                     Ok(found) => found,
-                    Err(why) => {
+                    Err(Hold::Refused(why)) => {
                         say(&format!("#{} stays a proposal: {why}", p.number));
                         continue;
                     }
+                    Err(Hold::Fault(e)) => return fault(e),
                 };
                 // Named is the step to a tag, not what comes after it under the same tag.
                 let named = |old: &rules::Image, new: &rules::Image| {
@@ -594,7 +673,7 @@ impl Run<'_> {
                 }
                 let ids: Vec<String> = owners.iter().map(|k| k.id.clone()).collect();
                 match self.land(p, &main, &change, &owners) {
-                    Ok(Some(sha)) => {
+                    Ok(Land::Pushed(sha)) => {
                         for file in &change.cronjobs {
                             say(&format!(
                                 "{file}: a CronJob; its first run is still to come"
@@ -606,9 +685,13 @@ impl Run<'_> {
                             return outcome;
                         }
                     }
-                    Ok(None) => {
+                    Ok(Land::Moved) => {
                         say("main moved during the push, looking again");
                         moved = true;
+                    }
+                    Ok(Land::Off) => {
+                        say("switched off (the off file)");
+                        return Outcome::Done;
                     }
                     Err(e) => return fault(e),
                 }
@@ -623,6 +706,32 @@ impl Run<'_> {
 
 /// One run.
 pub fn adopt(settings: &Settings, forge: &dyn Forge, world: &dyn World) -> Outcome {
+    // One lock for the whole run so concurrent runs never share the scratch repo or state files.
+    let lock = match std::fs::create_dir_all(&settings.state).and_then(|()| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(settings.state.join("lock"))
+    }) {
+        Ok(file) => file,
+        Err(e) => {
+            eprintln!("adopt: cannot open the lock file: {e}");
+            return Outcome::Fault;
+        }
+    };
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            say("another run is active");
+            return Outcome::Done;
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            eprintln!("adopt: cannot lock the state directory: {e}");
+            return Outcome::Fault;
+        }
+    }
     let scratch = settings.state.join("repo");
     if !scratch.join("HEAD").exists()
         && Git::here().run(&["init", "-q", "--bare", &scratch.to_string_lossy()]) != 0
@@ -637,13 +746,16 @@ pub fn adopt(settings: &Settings, forge: &dyn Forge, world: &dyn World) -> Outco
     if !settings.ssh.is_empty() {
         git = git.env("GIT_SSH_COMMAND", &settings.ssh);
     }
-    Run {
+    let outcome = Run {
         settings,
         world,
         forge,
         git,
     }
-    .run()
+    .run();
+    let _ = lock.unlock();
+    drop(lock);
+    outcome
 }
 
 /// The environment of `cidq adopt`.

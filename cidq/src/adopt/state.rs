@@ -41,32 +41,70 @@ fn sign(key: &str, value: &str) -> Option<&'static str> {
     })
 }
 
-/// Why one manifest holds its app. `shared`: a part many apps take; its patches for StatefulSets are no StatefulSet.
-fn manifest(text: &str, shared: bool) -> Option<&'static str> {
+fn documents(text: &str) -> Vec<Vec<&str>> {
+    let mut docs = vec![Vec::new()];
+    for line in text.lines() {
+        if line.trim_end() == "---" {
+            docs.push(Vec::new());
+        } else {
+            docs.last_mut().expect("non-empty").push(line);
+        }
+    }
+    docs
+}
+
+/// Why one manifest holds its app.
+fn manifest(text: &str) -> Option<&'static str> {
     // `key: value` at the start of a line or inside a `{ }` mapping; a quoted key or value is the same one.
     let pair = Regex::new(
         r#"(?:^\s*(?:-\s+)*|[{,]\s*)["']?([A-Za-z]+)["']?[ \t]*:(?:[ \t]+["']?([^,{}\[\]\s"']*)|$|(?:[ \t]*[{\[]))"#,
     )
     .expect("a fixed expression");
-    let lines: Vec<&str> = text
-        .lines()
-        .filter(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty())
-        .map(|l| l.split(" #").next().unwrap_or(l))
-        .collect();
-    for (n, line) in lines.iter().enumerate() {
-        for c in pair.captures_iter(line) {
-            let (key, value) = (&c[1], c.get(2).map_or("", |v| v.as_str()));
-            if shared && key == "kind" && value == "StatefulSet" {
-                continue;
+    for doc in documents(text) {
+        let lines: Vec<&str> = doc
+            .into_iter()
+            .filter(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty())
+            .map(|l| l.split(" #").next().unwrap_or(l))
+            .collect();
+        let kustomize = !lines
+            .iter()
+            .filter(|l| !l.starts_with([' ', '\t']))
+            .any(|l| {
+                pair.captures_iter(l).any(|c| {
+                    &c[1] == "kind"
+                        && !matches!(
+                            c.get(2).map_or("", |v| v.as_str()),
+                            "Kustomization" | "Component"
+                        )
+                })
+            });
+        let mut in_patches = false;
+        for (n, line) in lines.iter().enumerate() {
+            if !line.starts_with([' ', '\t']) {
+                in_patches = pair.captures(line).is_some_and(|c| {
+                    matches!(
+                        &c[1],
+                        "patches" | "patchesJson6902" | "patchesStrategicMerge"
+                    )
+                });
             }
-            if let Some(why) = sign(key, value) {
-                return Some(why);
-            }
-            // A volume from a secret names it here or on the next line.
-            if key == "secret" {
-                let named = |l: &str| l.contains("secretName") || l.trim_end().ends_with("-tls");
-                if !named(line) && !lines.get(n + 1).is_some_and(|l| named(l)) {
-                    return Some("holds a credential");
+            for c in pair.captures_iter(line) {
+                let (key, value) = (&c[1], c.get(2).map_or("", |v| v.as_str()));
+                // A kustomize patch targeting StatefulSet does not create one; a real StatefulSet is caught in its own
+                // manifest.
+                if kustomize && in_patches && key == "kind" && value == "StatefulSet" {
+                    continue;
+                }
+                if let Some(why) = sign(key, value) {
+                    return Some(why);
+                }
+                // A volume from a secret names it here or on the next line.
+                if key == "secret" {
+                    let named =
+                        |l: &str| l.contains("secretName") || l.trim_end().ends_with("-tls");
+                    if !named(line) && !lines.get(n + 1).is_some_and(|l| named(l)) {
+                        return Some("holds a credential");
+                    }
                 }
             }
         }
@@ -127,7 +165,7 @@ pub fn held(git: &Git, tree: &str, directory: &str) -> Result<Option<String>, St
             if rc != 0 {
                 return Err(format!("{path}: cannot be read"));
             }
-            if let Some(why) = manifest(&text, folder.starts_with(SHARED)) {
+            if let Some(why) = manifest(&text) {
                 return Ok(Some(format!("{path}: the app {why}")));
             }
             let base = path.rsplit_once('/').map_or("", |(dir, _)| dir);

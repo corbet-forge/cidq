@@ -397,9 +397,9 @@ proposal's changes. It does so only when
   folder other than the repository's `components/`, which are read with the app. These are read from the app, not from a list of names;
 - main's head is signed by a key of `ADOPT_TRUSTED_KEYS` and holds every status of `main_contexts`;
 - the proposal's head holds every status of `proposal_contexts` and nothing else but `ignored_contexts` is short of green;
-- every changed file is an existing `.yaml`/`.yml` below `root`, no key, secret or generated file, and every changed line
-  is an `image:` line that differs only in the reference, in any number of files; the commit message lists what moved,
-  app by app;
+- every changed file is an existing `.yaml`/`.yml` below `root` in one app only (several apps in one proposal are
+  refused), no key, secret or generated file, and every changed line is an `image:` line that differs only in the
+  reference, in any number of files of that app; the commit message lists what moved;
 - each step is the same image with a newer tag, or the same tag rebuilt (another digest); the same kind of tag; no new
   major, where every number in a suffix is a version of its own (`pg16` to `pg17` is one), unless a `[[major]]` names
   image and tag. A `renovate/data-hold-**` proposal goes only when every step in it is named so;

@@ -720,7 +720,7 @@ fn files_that_may_not_change_are_refused_by_name_or_content() {
 }
 
 #[test]
-fn several_files_of_several_apps_land_as_one_commit_that_lists_them_app_by_app() {
+fn several_apps_in_one_proposal_are_refused() {
     let mut c = case(|w| {
         write(w, "apps/a/deployment.yaml", &manifest("1.3.0", NEW));
         write(w, "apps/b/deployment.yaml", &manifest("1.3.0", NEW));
@@ -729,13 +729,21 @@ fn several_files_of_several_apps_land_as_one_commit_that_lists_them_app_by_app()
         .rules
         .apps
         .insert("b".into(), Backup::None("stateless".into()));
-    // both apps are applied by the one Kustomization of the fake, b needs its own
     c.fake.apps = vec!["a", "b"];
+    assert!(why(&c).contains("more than one app"), "{}", why(&c));
+    refused(&c, "several apps");
+
+    // Several files of one app still land together as one commit.
+    let c = case(|w| {
+        write(w, "apps/a/deployment.yaml", &manifest("1.3.0", NEW));
+        write(w, "apps/a/two.yaml", &manifest("2.1.0", NEW));
+    });
     assert_eq!(run(&c), Outcome::Done);
     let message = git(&c.origin, &["log", "-1", "--format=%B", "main"]);
-    let step = format!("  docker.io/o/a: 1.2.0@{OLD} -> 1.3.0@{NEW}");
+    let first = format!("  docker.io/o/a: 1.2.0@{OLD} -> 1.3.0@{NEW}");
+    let second = format!("  docker.io/o/a: 2.0.0@{OLD} -> 2.1.0@{NEW}");
     assert!(
-        message.contains(&format!("a:\n{step}\n\nb:\n{step}\n")),
+        message.contains(&format!("a:\n{first}\n{second}\n")),
         "{message}"
     );
 }
@@ -1022,6 +1030,53 @@ fn operators_and_crds_wait_for_a_person() {
     );
     // the repository's shared parts are judged with the app
     let mut c = case(bump("1.3.0"));
+    main_gets(&mut c, "components/x/c.yaml", "kind: ClusterRole\n");
+    main_gets(
+        &mut c,
+        "apps/a/k.yaml",
+        "components:\n  - ../../components/x\n",
+    );
+    refused(&c, "a shared part with rights");
+}
+
+#[test]
+fn a_real_statefulset_is_held_and_a_patch_naming_one_is_not() {
+    let patch = "kind: Component\npatches:\n  - target:\n      kind: StatefulSet\n    patch: |\n      - op: add\n        path: /spec/template/spec/priorityClassName\n        value: low\n";
+    // A component patch targeting StatefulSet on an app without one goes through.
+    let mut c = case(bump("1.3.0"));
+    main_gets(&mut c, "components/x/c.yaml", patch);
+    main_gets(
+        &mut c,
+        "apps/a/k.yaml",
+        "components:\n  - ../../components/x\n",
+    );
+    assert_eq!(run(&c), Outcome::Done);
+    assert_ne!(main_of(&c), c.fake.first_main, "{}", why(&c));
+
+    // A kustomize patch in the app's own folder targeting StatefulSet on an app without one goes through.
+    let mut c = case(bump("1.3.0"));
+    main_gets(
+        &mut c,
+        "apps/a/kustomization.yaml",
+        &patch.replace("kind: Component", "kind: Kustomization"),
+    );
+    assert_eq!(run(&c), Outcome::Done);
+    assert_ne!(main_of(&c), c.fake.first_main, "{}", why(&c));
+
+    // An app whose own manifests contain a real StatefulSet is held even alongside the patch.
+    let mut c = case(bump("1.3.0"));
+    main_gets(&mut c, "components/x/c.yaml", patch);
+    main_gets(
+        &mut c,
+        "apps/a/k.yaml",
+        "components:\n  - ../../components/x\n",
+    );
+    main_gets(&mut c, "apps/a/sts.yaml", "kind: StatefulSet\n");
+    assert!(why(&c).contains("it waits for a person"), "{}", why(&c));
+    refused(&c, "own real StatefulSet");
+
+    // A real StatefulSet document inside a shared component is also held.
+    let mut c = case(bump("1.3.0"));
     main_gets(
         &mut c,
         "components/x/c.yaml",
@@ -1032,16 +1087,8 @@ fn operators_and_crds_wait_for_a_person() {
         "apps/a/k.yaml",
         "components:\n  - ../../components/x\n",
     );
-    assert_eq!(run(&c), Outcome::Done);
-    assert_ne!(main_of(&c), c.fake.first_main, "{}", why(&c));
-    let mut c = case(bump("1.3.0"));
-    main_gets(&mut c, "components/x/c.yaml", "kind: ClusterRole\n");
-    main_gets(
-        &mut c,
-        "apps/a/k.yaml",
-        "components:\n  - ../../components/x\n",
-    );
-    refused(&c, "a shared part with rights");
+    assert!(why(&c).contains("it waits for a person"), "{}", why(&c));
+    refused(&c, "real StatefulSet in component");
 }
 
 #[test]
@@ -1087,4 +1134,309 @@ fn only_the_bots_own_proposal_and_commits_are_adopted() {
         &["commit", "--allow-empty", "-S", "-qm", "signed"],
         "a signed commit",
     );
+}
+
+#[test]
+fn a_lost_push_reply_keeps_applying_until_main_settles_it() {
+    // 1. Push lands on origin, reply is lost, freshly fetched main sees it and finishes watching.
+    let mut c = case(bump("1.3.0"));
+    let ssh = c._dir.path().join("ssh-drop-reply");
+    common::exec_file(
+        &ssh,
+        "#!/bin/sh\nfor cmd in \"$@\"; do :; done\ncase \"$cmd\" in\n  git-receive-pack*) sh -c \"$cmd\"; exit 1 ;;\n  *) exec sh -c \"$cmd\" ;;\nesac\n",
+    );
+    c.settings.url = format!("ssh://fake{}", c.origin.display());
+    c.settings.ssh = ssh.to_string_lossy().into_owned();
+    c.fake.stale.set(1);
+    assert_eq!(run(&c), Outcome::Done);
+    assert_ne!(main_of(&c), c.fake.first_main);
+    assert_eq!(c.fake.waited.get(), 1);
+    assert!(!c.settings.state.join("applying").exists());
+
+    // 2. Push lands, reply is lost, and the follow-up fetch also fails: `applying` stays for the next run to finish.
+    let mut c = case(bump("1.3.0"));
+    let drop_fetch = c._dir.path().join("drop-fetch");
+    let ssh = c._dir.path().join("ssh-outage");
+    common::exec_file(
+        &ssh,
+        &format!(
+            "#!/bin/sh\nfor cmd in \"$@\"; do :; done\ncase \"$cmd\" in\n  git-receive-pack*) sh -c \"$cmd\"; : > \"{flag}\"; exit 1 ;;\n  *) [ -e \"{flag}\" ] && exit 1; exec sh -c \"$cmd\" ;;\nesac\n",
+            flag = drop_fetch.display()
+        ),
+    );
+    c.settings.url = format!("ssh://fake{}", c.origin.display());
+    c.settings.ssh = ssh.to_string_lossy().into_owned();
+    c.fake.after.set(Some(false));
+    assert_eq!(run(&c), Outcome::Fault);
+    assert_ne!(main_of(&c), c.fake.first_main);
+    assert!(c.settings.state.join("applying").exists());
+    std::fs::remove_file(&drop_fetch).unwrap();
+    assert_eq!(run(&c), Outcome::Stopped);
+    assert!(c.settings.state.join("stopped").exists());
+
+    // 3. Push is genuinely refused (never lands): `applying` is cleaned up once main confirms it.
+    let mut c = case(bump("1.3.0"));
+    let ssh = c._dir.path().join("ssh-refuse");
+    common::exec_file(
+        &ssh,
+        "#!/bin/sh\nfor cmd in \"$@\"; do :; done\ncase \"$cmd\" in\n  git-receive-pack*) exit 1 ;;\n  *) exec sh -c \"$cmd\" ;;\nesac\n",
+    );
+    c.settings.url = format!("ssh://fake{}", c.origin.display());
+    c.settings.ssh = ssh.to_string_lossy().into_owned();
+    assert_eq!(run(&c), Outcome::Fault);
+    assert_eq!(main_of(&c), c.fake.first_main);
+    assert!(!c.settings.state.join("applying").exists());
+}
+
+#[test]
+fn a_red_check_on_main_wins_over_a_ready_rollout_in_the_same_poll() {
+    let mut c = case(bump("1.3.0"));
+    // Rollout is ready immediately on the same poll where main's check is red.
+    c.fake.after.set(Some(true));
+    let first = c.fake.first_main.clone();
+    c.fake.statuses.borrow_mut().insert(
+        first,
+        vec![("check / lint (push)".into(), "success".into())],
+    );
+    c.settings.rules.main_contexts = vec!["check / lint (push)".into()];
+    struct RedNew(Fake);
+    impl Forge for RedNew {
+        fn proposals(&self) -> Result<Vec<Proposal>, String> {
+            self.0.proposals()
+        }
+        fn statuses(&self, sha: &str) -> Result<Vec<(String, String)>, String> {
+            if self.0.statuses.borrow().contains_key(sha) {
+                return self.0.statuses(sha);
+            }
+            Ok(vec![("check / lint (push)".into(), "failure".into())])
+        }
+    }
+    assert_eq!(
+        adopt(&c.settings, &RedNew(c.fake.clone()), &c.fake),
+        Outcome::Stopped
+    );
+    assert!(c.settings.state.join("stopped").exists());
+    assert!(c.settings.state.join("applying").exists());
+}
+
+#[test]
+fn an_unreadable_or_damaged_applying_file_faults_the_run() {
+    use std::os::unix::fs::PermissionsExt;
+    for (what, bytes) in [
+        ("empty", b"".as_slice()),
+        ("bad sha", b"not-a-sha\nns/a\n".as_slice()),
+        ("invalid utf-8", b"\xff\xfe\n".as_slice()),
+    ] {
+        let c = case(bump("1.3.0"));
+        let path = c.settings.state.join("applying");
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(run(&c), Outcome::Fault, "{what}");
+        assert_eq!(main_of(&c), c.fake.first_main, "{what}");
+        assert!(path.exists(), "{what}: applying was removed");
+    }
+
+    // Valid SHA without any owner lines is damaged too.
+    let c = case(bump("1.3.0"));
+    let path = c.settings.state.join("applying");
+    std::fs::write(&path, format!("{}\n", c.fake.first_main)).unwrap();
+    assert_eq!(run(&c), Outcome::Fault, "missing owners");
+    assert_eq!(main_of(&c), c.fake.first_main);
+    assert!(path.exists());
+
+    // Unreadable file (permission denied).
+    let c = case(bump("1.3.0"));
+    let path = c.settings.state.join("applying");
+    std::fs::write(&path, format!("{}\nns/a\n", c.fake.first_main)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let outcome = run(&c);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(outcome, Outcome::Fault, "unreadable");
+    assert_eq!(main_of(&c), c.fake.first_main);
+    assert!(path.exists());
+
+    // A directory in place of `applying`.
+    let c = case(bump("1.3.0"));
+    let path = c.settings.state.join("applying");
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(run(&c), Outcome::Fault, "directory");
+    assert_eq!(main_of(&c), c.fake.first_main);
+}
+
+#[test]
+fn a_second_run_while_one_holds_the_lock_exits_zero_at_once() {
+    // 1. A second run invoked while the first run is inside `watch` exits Done without calling the forge.
+    let c = case(bump("1.3.0"));
+    c.fake.stale.set(1);
+    struct CountingForge {
+        calls: Cell<u32>,
+    }
+    impl Forge for CountingForge {
+        fn proposals(&self) -> Result<Vec<Proposal>, String> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(Vec::new())
+        }
+        fn statuses(&self, _: &str) -> Result<Vec<(String, String)>, String> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(Vec::new())
+        }
+    }
+    struct Concurrent<'a> {
+        inner: &'a Fake,
+        settings: &'a Settings,
+        second_outcome: Cell<Option<Outcome>>,
+        second_calls: Cell<u32>,
+    }
+    impl World for Concurrent<'_> {
+        fn digest(&self, name: &str, tag: &str) -> Result<String, String> {
+            self.inner.digest(name, tag)
+        }
+        fn kustomizations(&self) -> Result<Vec<Kustomization>, String> {
+            self.inner.kustomizations()
+        }
+        fn pause(&self) {
+            let probe = CountingForge {
+                calls: Cell::new(0),
+            };
+            self.second_outcome
+                .set(Some(adopt(self.settings, &probe, self.inner)));
+            self.second_calls.set(probe.calls.get());
+            self.inner.pause();
+        }
+    }
+    let world = Concurrent {
+        inner: &c.fake,
+        settings: &c.settings,
+        second_outcome: Cell::new(None),
+        second_calls: Cell::new(99),
+    };
+    assert_eq!(adopt(&c.settings, &c.fake, &world), Outcome::Done);
+    assert_eq!(world.second_outcome.get(), Some(Outcome::Done));
+    assert_eq!(world.second_calls.get(), 0);
+    assert_ne!(main_of(&c), c.fake.first_main);
+
+    // 2. While an external holder keeps the lock, `adopt` exits Done without moving main; once released it proceeds.
+    let c = case(bump("1.3.0"));
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(c.settings.state.join("lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(run(&c), Outcome::Done);
+    assert_eq!(main_of(&c), c.fake.first_main);
+    lock.unlock().unwrap();
+    drop(lock);
+    assert_eq!(run(&c), Outcome::Done);
+    assert_ne!(main_of(&c), c.fake.first_main);
+}
+
+#[test]
+fn an_off_file_created_during_a_rollout_stops_before_the_next_push() {
+    let c = case(bump("1.3.0"));
+    // Add a second green proposal for the same app's other manifest.
+    git(&c.work, &["checkout", "-qb", "renovate/y", "main"]);
+    git(&c.work, &["config", "commit.gpgsign", "false"]);
+    write(&c.work, "apps/a/two.yaml", &manifest("2.1.0", NEW));
+    git(&c.work, &["add", "-A"]);
+    git(&c.work, &["commit", "-qm", "deps: update two"]);
+    git(
+        &c.work,
+        &["push", "-q", c.origin.to_str().unwrap(), "renovate/y"],
+    );
+    let head2 = git(&c.work, &["rev-parse", "HEAD"]);
+    c.fake.proposals.borrow_mut().push(Proposal {
+        number: 8,
+        title: "deps: update two".into(),
+        branch: "renovate/y".into(),
+        head: head2.clone(),
+        author: "bot".into(),
+    });
+    let first_head = c.fake.proposals.borrow()[0].head.clone();
+    let green = c.fake.statuses.borrow()[&first_head].clone();
+    c.fake.statuses.borrow_mut().insert(head2, green);
+    c.fake.stale.set(1);
+
+    struct OffOnPause<'a> {
+        inner: &'a Fake,
+        off: PathBuf,
+    }
+    impl World for OffOnPause<'_> {
+        fn digest(&self, name: &str, tag: &str) -> Result<String, String> {
+            self.inner.digest(name, tag)
+        }
+        fn kustomizations(&self) -> Result<Vec<Kustomization>, String> {
+            self.inner.kustomizations()
+        }
+        fn pause(&self) {
+            std::fs::write(&self.off, "").unwrap();
+            self.inner.pause();
+        }
+    }
+    let world = OffOnPause {
+        inner: &c.fake,
+        off: c.settings.state.join("off"),
+    };
+    assert_eq!(adopt(&c.settings, &c.fake, &world), Outcome::Done);
+    assert_eq!(
+        git(&c.origin, &["show", "main:apps/a/deployment.yaml"]),
+        manifest("1.3.0", NEW).trim_end()
+    );
+    assert_eq!(
+        git(&c.origin, &["show", "main:apps/a/two.yaml"]),
+        manifest("2.0.0", OLD).trim_end()
+    );
+
+    // Also when `off` appears right before the very first push (during `judge`).
+    let c = case(bump("1.3.0"));
+    struct OffOnKustomizations<'a> {
+        inner: &'a Fake,
+        off: PathBuf,
+    }
+    impl World for OffOnKustomizations<'_> {
+        fn digest(&self, name: &str, tag: &str) -> Result<String, String> {
+            self.inner.digest(name, tag)
+        }
+        fn kustomizations(&self) -> Result<Vec<Kustomization>, String> {
+            std::fs::write(&self.off, "").unwrap();
+            self.inner.kustomizations()
+        }
+        fn pause(&self) {
+            self.inner.pause();
+        }
+    }
+    let world = OffOnKustomizations {
+        inner: &c.fake,
+        off: c.settings.state.join("off"),
+    };
+    assert_eq!(adopt(&c.settings, &c.fake, &world), Outcome::Done);
+    assert_eq!(main_of(&c), c.fake.first_main);
+}
+
+#[test]
+fn an_outage_reading_a_proposals_status_faults_the_run() {
+    let c = case(bump("1.3.0"));
+    let head = c.fake.proposals.borrow()[0].head.clone();
+    struct Outage {
+        inner: Fake,
+        fail_sha: String,
+    }
+    impl Forge for Outage {
+        fn proposals(&self) -> Result<Vec<Proposal>, String> {
+            self.inner.proposals()
+        }
+        fn statuses(&self, sha: &str) -> Result<Vec<(String, String)>, String> {
+            if sha == self.fail_sha {
+                return Err("reading the statuses: 503".into());
+            }
+            self.inner.statuses(sha)
+        }
+    }
+    let forge = Outage {
+        inner: c.fake.clone(),
+        fail_sha: head,
+    };
+    assert_eq!(adopt(&c.settings, &forge, &c.fake), Outcome::Fault);
+    assert_eq!(main_of(&c), c.fake.first_main);
 }

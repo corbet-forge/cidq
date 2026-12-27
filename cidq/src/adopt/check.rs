@@ -161,6 +161,7 @@ pub fn check(git: &Git, rules: &Rules, main: &str, head: &str) -> Result<Change,
     }
     let mut fields = raw.split('\0');
     let mut files = Vec::new();
+    let mut touched: Option<String> = None;
     // Every step is kept: two files may arrive at one image from different ones.
     let mut moved = BTreeSet::new();
     let mut cronjobs = Vec::new();
@@ -187,6 +188,15 @@ pub fn check(git: &Git, rules: &Rules, main: &str, head: &str) -> Result<Change,
             return Err(format!("{path}: a generated file"));
         }
         let app = app_of(&rules.root, path).unwrap_or_default().to_owned();
+        if let Some(first) = &touched {
+            if first != &app {
+                return Err(format!(
+                    "{path}: changes more than one app ({first} and {app})"
+                ));
+            }
+        } else {
+            touched = Some(app.clone());
+        }
         if let Some(why) = state::held(git, main, &format!("{}{app}", rules.root))? {
             return Err(format!("{path}: it waits for a person: {why}"));
         }
