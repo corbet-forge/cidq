@@ -331,6 +331,21 @@ pub fn transient_log(log: &str) -> bool {
     (transient_regex().is_match(log) || fetch_failed(log)) && !red_check_regex().is_match(log)
 }
 
+/// Whether the srv gate got no answer: it says so itself (`not answered, try again`), its dry run gave none, or `ccid`
+/// ended the job as stuck while it waited for it. The check is then named as red, but nothing was judged, and an answer
+/// which did not come is never a refusal (2026-12-27: a good commit was refused for a dry run ended on a loaded host).
+pub fn unanswered_log(log: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"(?m)^(\d{4}-\d{2}-\d{2}T[0-9:.]+Z )?(::error::)?srv[- ]gate:.*(not answered, try again|gave no dry run of the switch)",
+        )
+        .expect("the unanswered pattern is a literal")
+    });
+    let stuck = log.contains("Check ended as stuck") && log.contains("srv-gate: [");
+    re.is_match(log) || stuck
+}
+
 /// `ccid`'s words for a command its time limit ended: a check's, or the fetch before the checks.
 fn time_limit_line(line: &str) -> bool {
     line.contains("time limit") && line.contains("did not end")
@@ -815,7 +830,8 @@ pub fn reasons(
 /// What the logs of a red batch's failed jobs say about the red.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedLogs {
-    /// Every failed job died on a dropped forge connection: nothing of the commit was judged.
+    /// Every failed job died on a dropped forge connection, or got no answer ([`unanswered_log`]): nothing of the
+    /// commit was judged.
     Dropped,
     /// A failed job's log could not be read, twice, and no other log shows a failure of its own: nothing read
     /// says that the commit was judged.
@@ -862,7 +878,7 @@ pub fn red_transient(
             n += 1;
             match log_of(job.id).or_else(|| log_of(job.id)) {
                 None => unreadable = true,
-                Some(log) if transient_log(&log) => {}
+                Some(log) if transient_log(&log) || unanswered_log(&log) => {}
                 Some(log) if judged_log(&log) => return RedLogs::Judged,
                 Some(_) => unreadable = true,
             }
@@ -2065,6 +2081,25 @@ mod tests {
         }
         assert!(!transient_log("error: attribute missing"));
         assert!(!transient_log("RPC failed; curl 22 everything is fine"));
+    }
+
+    #[test]
+    fn a_srv_gate_without_an_answer_judged_nothing() {
+        let red = "2026-12-27T01:00:01.0Z ccid: check srv-gate failed: the command bash failed: exit status: 1";
+        for said in [
+            "::error::srv gate: UNKNOWN, the dry run of srv's switch could not run: the dry run gave no answer (status 124): not answered, try again",
+            "2026-12-27T01:00:00.0Z ::error::srv gate: UNKNOWN, srv-switch-gate@ is on srv but gave no dry run of the switch",
+            "2026-12-27T01:00:00.0Z srv-gate: [75s] dry run of srv's switch\n2026-12-27T01:15:00.0Z ccid: check srv-gate failed: Check ended as stuck: nothing moved for 900 s",
+        ] {
+            assert!(unanswered_log(&format!("{said}\n{red}")), "{said}");
+        }
+        for judged in [
+            "srv gate: REFUSED: this switch would fail or disrupt srv",
+            "ccid: check rust failed: Check ended as stuck: nothing moved for 900 s",
+            "test output: \"srv gate: not answered, try again\" was expected",
+        ] {
+            assert!(!unanswered_log(&format!("{judged}\n{red}")), "{judged}");
+        }
     }
 
     #[test]

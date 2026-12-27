@@ -2325,7 +2325,7 @@ impl<'a> QueueRun<'a> {
         }
         // Lost connections twice over judged nothing: nobody is rejected for them.
         if logs == ci::RedLogs::Dropped {
-            out.fold(self.dropped(&kept, "connections were lost"));
+            out.fold(self.dropped(&kept, "no answer came: a lost connection or a silent gate"));
             return out;
         }
         // A log which cannot be read, also at the second try, says nothing about the sources, main red or not.
