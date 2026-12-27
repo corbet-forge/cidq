@@ -66,6 +66,15 @@ impl StubForge {
                 {
                     refs_resp.clone()
                 } else if method == "GET"
+                    && target == "/api/v1/repos/org/repo/git/refs/heads/queue-rejected/"
+                    && commits.contains_key("aside")
+                {
+                    (
+                        200,
+                        r#"[{"ref":"refs/heads/queue-rejected/cin/y","object":{"sha":"aside"}}]"#
+                            .to_owned(),
+                    )
+                } else if method == "GET"
                     && target == "/api/v1/repos/org/repo/git/refs/queue-batches/"
                     && commits.contains_key("rec")
                 {
@@ -289,6 +298,28 @@ fn young_ref_exits_zero_and_prints_table_line() {
         "600 queue/cin/x\nqueue-wait: ok (oldest 600s, limit 7200s)\n"
     );
     assert_eq!(err, "");
+}
+
+#[test]
+fn a_rejected_ref_is_listed_with_its_age_and_counts_against_no_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let tok = write_token(&dir, "secret");
+    let now = NOW.to_string();
+    let mut commits = HashMap::new();
+    commits.insert("aside".to_owned(), commit_date(NOW - 90_000, "committer"));
+    let forge = StubForge::start("secret", (200, "[]".to_owned()), commits);
+
+    let (code, out, _) = invoke(&[
+        ("QUEUE_FORGE", &forge.addr),
+        ("QUEUE_REPO", "org/repo"),
+        ("QUEUE_READ_TOKEN_FILE", &tok),
+        ("QUEUE_NOW", &now),
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        out,
+        "queue-wait: rejected 90000 queue-rejected/cin/y\nqueue-wait: ok (oldest 0s, limit 7200s)\n"
+    );
 }
 
 #[test]

@@ -281,11 +281,18 @@ The step never fails: a failed job would make the batch red.
 
 `cidq run` and `cidq land-remote` wait for a forge which does not answer, without a bound: they say so once, ask
 `/api/v1/version` every few seconds and go on where they were. No answer is: no connection, a broken one, 60 seconds
-without a byte, a certificate which does not hold, a `5xx`. A request which gets none while the version is answered is
-asked three times in all. Every answer (not found, not allowed) and every fault of the machine ends at once. A run
+without a byte, a `5xx`. A request which gets none while the version is answered is
+asked three times in all. Every answer (not found, not allowed, a certificate which does not hold) and every fault of the machine ends at once. A run
 which ends so is red and leaves the entries queued. A write which was never sent is sent when the forge is back; one
 whose answer was lost is not sent again. A lander which failed while the forge was gone is asked again, and the time
 waited counts against no deadline of the checks.
+
+### What the queue removes
+
+While it holds the lock, a run removes a `queue-rejected/<entry>` whose work is kept elsewhere: the commit is on main or
+on another branch, or main or the entry handed in again has every one of its changes. One whose work is nowhere else
+stays, however old, and `cidq waiting` lists it with its age. A `queue-batch/*` of a finished queue run goes too, also
+without a record, unless a run on it still goes or it is all that tells of a red.
 
 ### A silent connection
 

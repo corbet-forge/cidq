@@ -139,6 +139,26 @@ pub fn run(
     for (age, name) in &rows {
         let _ = writeln!(stdout, "{age} {name}");
     }
+    // Set aside and kept: work which is nowhere else yet. Listed with its age, and counted against no limit.
+    match client.rejected_refs() {
+        Ok(rejected) => {
+            for (ref_name, sha) in rejected {
+                let Ok((t, _)) = client.commit(&sha) else {
+                    let _ = writeln!(
+                        stderr,
+                        "queue-wait: the commit of {ref_name} cannot be read"
+                    );
+                    continue;
+                };
+                let age = now.saturating_sub(t).max(0);
+                let short = ref_name.strip_prefix("refs/heads/").unwrap_or(&ref_name);
+                let _ = writeln!(stdout, "queue-wait: rejected {age} {short}");
+            }
+        }
+        Err(()) => {
+            let _ = writeln!(stderr, "queue-wait: the rejected refs cannot be listed");
+        }
+    }
     if oldest > limit {
         let _ = writeln!(
             stderr,
@@ -194,6 +214,15 @@ impl Client {
         let (status, body) = self.get("git/refs/heads/queue/")?;
         match status {
             200 => parse_waiting_refs(&body).ok_or(()),
+            404 => Ok(Vec::new()),
+            _ => Err(()),
+        }
+    }
+
+    fn rejected_refs(&self) -> Result<Vec<(String, String)>, ()> {
+        let (status, body) = self.get("git/refs/heads/queue-rejected/")?;
+        match status {
+            200 => parse_refs(&body, "refs/heads/queue-rejected/").ok_or(()),
             404 => Ok(Vec::new()),
             _ => Err(()),
         }

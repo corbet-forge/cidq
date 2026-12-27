@@ -1077,13 +1077,39 @@ fn a_red_whose_jobs_the_forge_will_not_list_keeps_the_entry_queued() {
     assert_ne!(code, 0, "{}", sink.joined());
     assert!(queued(&f, "a"), "{}", sink.joined());
     assert!(f.origin_ref("refs/heads/queue-rejected/a").is_none());
+    let said = sink.statuses();
     assert!(
-        sink.statuses()
-            .iter()
-            .all(|(_, state, _)| state == "pending"),
-        "{:?}",
-        sink.statuses()
+        said.iter().all(|(_, state, _)| state == "pending"),
+        "{said:?}"
     );
+    let last = said.iter().rfind(|(sha, _, _)| *sha == tip).unwrap();
+    assert!(last.2.starts_with("still queued"), "{said:?}");
+}
+
+/// A rejected ref goes when its work is on main, the same commit or the same change; one which is nowhere else stays.
+#[test]
+fn a_rejected_ref_goes_once_its_work_is_kept_elsewhere_and_not_before() {
+    let f = Fixture::new();
+    let landed = f.add_queue("landed", "l.txt", 1);
+    let copied = f.add_queue("copied", "c.txt", 1);
+    let lost = f.add_queue("lost", "x.txt", 1);
+    for (name, tip) in [("landed", &landed), ("copied", &copied), ("lost", &lost)] {
+        let to = format!("{tip}:refs/heads/queue-rejected/{name}");
+        let gone = format!(":refs/heads/queue/{name}");
+        git_in(&f.work, &["push", "-q", "origin", &to, &gone]);
+    }
+    // main takes the first commit as it is and the second one's change under another commit
+    git_in(&f.work, &["checkout", "-q", "main"]);
+    git_in(&f.work, &["merge", "-q", "--ff-only", &landed]);
+    git_in(&f.work, &["cherry-pick", &copied]);
+    git_in(&f.work, &["push", "-q", "origin", "main"]);
+    let (clock, sink) = (FakeClock::new(), TestSink::default());
+    let (mut q, _forge) = queue_run(&f, Script::default(), &sink, &clock, cfg_for(&f, "true"));
+    cleanup_all(&mut q);
+    let there = |name: &str| f.origin_ref(&format!("refs/heads/queue-rejected/{name}"));
+    assert!(there("landed").is_none(), "{}", sink.joined());
+    assert!(there("copied").is_none(), "{}", sink.joined());
+    assert_eq!(there("lost"), Some(lost), "{}", sink.joined());
 }
 
 #[test]
@@ -3518,21 +3544,9 @@ fn a_head_without_a_record_stays_with_the_delete_command() {
     let (mut q, _forge) = queue_run(&f, script, &sink, &clock, cfg_for(&f, &lander));
     cleanup_all(&mut q);
     assert!(
-        f.origin_ref("refs/heads/queue-batch/100-1").is_some(),
-        "the head stays: {:?}",
-        f.origin_refs()
-    );
-    assert_eq!(
-        sink.lines(),
-        vec![
-            "queue: the batch ref queue-batch/100-1 stays: the queue has no record of it, so it is not ours to clean"
-                .to_owned(),
-            format!(
-                "queue: if you have proven yourself that no run of queue-batch/100-1 matters any more, delete it by its lease: \
-                 git push origin --force-with-lease=refs/heads/queue-batch/100-1:{tip} :refs/heads/queue-batch/100-1"
-            ),
-        ],
-        "the leased delete for the operator is said exactly"
+        f.origin_ref("refs/heads/queue-batch/100-1").is_none(),
+        "{}",
+        sink.joined()
     );
 }
 

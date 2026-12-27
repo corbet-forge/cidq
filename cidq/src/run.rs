@@ -1026,6 +1026,95 @@ impl<'a> QueueRun<'a> {
         }
     }
 
+    /// A branch of a finished queue run which left no record: it goes when no run on it goes and it is not all that
+    /// tells of a red. What cannot be read keeps it.
+    fn delete_recordless(&self, batch_ref: &str, head: Option<&str>) {
+        let Some(head) = head else {
+            return;
+        };
+        let idle = ci::runs_on(&*self.api, &self.repo, head).is_some_and(|runs| {
+            !runs
+                .iter()
+                .any(|r| r.git_ref == batch_ref && !ci::is_finished(&r.status))
+        });
+        if !idle || !self.no_green_behind(head) {
+            self.say_batch_stays(
+                batch_ref,
+                "the queue has no record of it, and a run on it goes or what it tells cannot be read",
+                Some(head),
+            );
+            return;
+        }
+        self.say_line(&format!("queue: cleaning up the batch refs of {batch_ref}"));
+        if !self.delete_refs(&[(format!("refs/heads/{batch_ref}"), head)]) {
+            self.say_line(&format!(
+                "queue: the leased delete of {batch_ref} failed, so the batch stays"
+            ));
+        }
+    }
+
+    /// A rejected entry's ref goes once its work is kept somewhere else; else it stays, however old.
+    fn cleanup_rejected(&self) {
+        if self.batch.fetch() != 0 {
+            return;
+        }
+        let (code, out) = self.git.capture(&[
+            "for-each-ref",
+            "--format=%(objectname) %(refname:strip=4)",
+            "refs/remotes/origin/queue-rejected/",
+        ]);
+        if code != 0 {
+            return;
+        }
+        for (sha, name) in out.lines().filter_map(|line| line.split_once(' ')) {
+            if !self.kept_elsewhere(name, sha) {
+                continue;
+            }
+            let refname = format!("refs/heads/queue-rejected/{name}");
+            if self.delete_refs(&[(refname, sha)]) {
+                self.say_line(&format!(
+                    "queue: queue-rejected/{name} is removed: its work is on main or on another branch"
+                ));
+            }
+        }
+    }
+
+    /// Whether another branch holds `sha` (not one which goes by itself), or main or the entry handed in again holds
+    /// every one of its changes. A branch with a merge in it is only held by the commit itself.
+    fn kept_elsewhere(&self, name: &str, sha: &str) -> bool {
+        let (code, holders) = self.git.capture(&[
+            "for-each-ref",
+            "--contains",
+            sha,
+            "--format=%(refname:strip=3)",
+            "refs/remotes/origin/",
+        ]);
+        if code != 0 {
+            return false;
+        }
+        let holds = |branch: &str| {
+            branch != "HEAD"
+                && !branch.starts_with("queue-rejected/")
+                && !branch.starts_with("queue-batch/")
+        };
+        if holders.lines().any(holds) {
+            return true;
+        }
+        let since_main = format!("{MAIN_HERE}..{sha}");
+        let (code, merges) = self
+            .git
+            .capture(&["rev-list", "--merges", "--count", &since_main]);
+        if code != 0 || merges.trim() != "0" {
+            return false;
+        }
+        let again = format!("refs/remotes/origin/queue/{name}");
+        [MAIN_HERE, again.as_str()].iter().any(|upstream| {
+            // `git cherry`: `-` for a change the upstream has, `+` for one it lacks
+            let (code, out) = self.git.capture(&["cherry", upstream, sha, MAIN_HERE]);
+            code == 0 && !out.trim().is_empty() && out.lines().all(|l| l.starts_with('-'))
+        })
+    }
+
     /// Clean up the batches left behind, for every batch name found in
     /// heads or records. Only while this run holds the queue lock: the
     /// caller is the holder loop. One `ls-remote` reads heads and records
@@ -1097,11 +1186,7 @@ impl<'a> QueueRun<'a> {
         // of the three readers of a snapshot (clean-up, post-red
         // cancel, the wait's closure) can act on another branch's.
         let Some(record_commit) = record_commit else {
-            self.say_batch_stays(
-                batch_ref,
-                "the queue has no record of it, so it is not ours to clean",
-                head.as_deref(),
-            );
+            self.delete_recordless(batch_ref, head.as_deref());
             return;
         };
         let supplied;
@@ -1322,6 +1407,20 @@ impl<'a> QueueRun<'a> {
             self.say_line(&format!(
                 "queue: the forge did not serve what the queue asked ({red}): the entries stay queued"
             ));
+            // not "in batch": no batch holds them now
+            let status = cidn::Status {
+                state: cidf::StatusState::Pending,
+                description: format!(
+                    "still queued: the forge did not serve what the queue asked (run {})",
+                    self.cfg.run_id
+                ),
+                target_url: None,
+            };
+            for sha in &tips {
+                if self.sink.set_status(sha, &status).is_err() {
+                    self.say_line(&format!("queue: could not set the status of {sha}"));
+                }
+            }
             if self.cfg.attempt < 2 {
                 let attempt = (self.cfg.attempt + 1).to_string();
                 if !self.dispatch(
@@ -3399,6 +3498,7 @@ impl LockRun for QueueRun<'_> {
 
     fn cleanup(&mut self) {
         self.cleanup_batches();
+        self.cleanup_rejected();
     }
 
     fn process(&mut self, refs: &[String]) -> bool {
