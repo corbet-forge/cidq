@@ -2,7 +2,8 @@
 //! goes on where it was. An answer is never an outage. A request which gets none while the forge answers its version
 //! is that request's own fault and is asked [`TRIES`] times in all. Off unless the program turns it on
 //! ([`wait_for_the_forge`]: `cidq run` and `cidq land-remote`).
-use cidf::http::{Client, Http, Method, Request};
+use cidf::http::{Client, Http, Method, Request, Response};
+use cidf::{Error, TransportKind};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -32,10 +33,18 @@ pub fn wait_for_the_forge(url: Option<&str>) {
     let version = format!("{}/api/v1/version", url.trim_end_matches('/'));
     let client = Client::with(crate::http::transport(crate::http::SILENT));
     wait_for_the_forge_asking(PAUSE, move || {
-        client
-            .send(&Request::new(Method::Get, &version))
-            .is_ok_and(|answer| answer.status < 500)
+        answered(&client.send(&Request::new(Method::Get, &version)))
     });
+}
+
+/// Whether the forge is there: any answer below `500`, and also a certificate which does not hold, since waiting does
+/// not change it.
+fn answered(answer: &cidf::Result<Response>) -> bool {
+    match answer {
+        Ok(response) => response.status < 500,
+        Err(Error::Transport { kind, .. }) => *kind == TransportKind::Certificate,
+        Err(_) => false,
+    }
 }
 
 /// [`wait_for_the_forge`] with the pause and the question given.
@@ -135,6 +144,19 @@ mod tests {
         assert_eq!(asks(u32::MAX), TRIES);
         assert_eq!(asks(1), 2);
         assert_eq!(asks(0), 1);
+    }
+
+    #[test]
+    fn a_certificate_which_does_not_hold_is_an_answer() {
+        let failed = |kind| {
+            answered(&Err(Error::Transport {
+                kind,
+                detail: String::new(),
+            }))
+        };
+        assert!(failed(TransportKind::Certificate));
+        assert!(!failed(TransportKind::Reset));
+        assert!(!failed(TransportKind::Timeout));
     }
 
     #[test]

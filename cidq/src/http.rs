@@ -45,21 +45,25 @@ impl<H: Http> Http for RetryReads<H> {
             let mut tries = 1;
             loop {
                 let answer = self.inner.send(request);
-                let certificate = matches!(
-                    answer,
-                    Err(Error::Transport {
-                        kind: TransportKind::Certificate,
-                        ..
-                    })
-                );
-                if !read || certificate || !unanswered(&answer, read) || tries == READ_TRIES {
+                if !read || !unanswered(&answer, read) || tries == READ_TRIES {
                     break answer;
                 }
                 std::thread::sleep(self.pause);
                 tries += 1;
             }
         };
-        let refused = matches!(&answer, Ok(r) if matches!(r.status, 401 | 403));
+        let refused = match &answer {
+            Ok(response) => matches!(response.status, 401 | 403),
+            // loud, since a run which ends on it says nothing else about why
+            Err(Error::Transport {
+                kind: TransportKind::Certificate,
+                detail,
+            }) => {
+                println!("queue: the certificate of the forge does not hold: {detail}");
+                true
+            }
+            Err(_) => false,
+        };
         if read && (refused || unanswered(&answer, read)) {
             crate::reach::note_failed();
         }
@@ -74,7 +78,7 @@ fn unanswered(answer: &cidf::Result<Response>, read: bool) -> bool {
         Ok(response) => read && response.status >= 500,
         Err(Error::Transport { kind, .. }) => match kind {
             TransportKind::Connect => true,
-            TransportKind::Timeout | TransportKind::Reset | TransportKind::Certificate => read,
+            TransportKind::Timeout | TransportKind::Reset => read,
             _ => false,
         },
         Err(_) => false,

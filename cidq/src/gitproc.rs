@@ -27,6 +27,10 @@ pub(crate) const STALL_ENDS: [(&str, &str); 2] = [
 /// Whether git's words say that nothing of the forge was reached, or that it failed on its side. Every other failure
 /// is an answer (not found, not allowed) or a fault of this machine, and waiting would not change it.
 fn unreached(stderr: &str) -> bool {
+    // "SSL certificate problem", "server certificate verification failed": waiting does not change a certificate
+    if stderr.contains("certificate") {
+        return false;
+    }
     [
         "Could not resolve",
         "Failed to connect",
@@ -40,8 +44,11 @@ fn unreached(stderr: &str) -> bool {
         "Network is unreachable",
         "returned error: 5",
         "Empty reply from server",
-        "SSL",
-        "TLS",
+        "SSL_ERROR_SYSCALL",
+        "SSL connection timeout",
+        "gnutls_handshake() failed",
+        "TLS connection was non-properly terminated",
+        "unexpected eof while reading",
         "RPC failed",
         "early EOF",
         "hung up unexpectedly",
@@ -215,6 +222,8 @@ mod tests {
             "fatal: unable to access 'x': The requested URL returned error: 403",
             "fatal: 'origin' does not appear to be a git repository",
             "fatal: not a git repository (or any of the parent directories): .git",
+            "fatal: unable to access 'x': SSL certificate problem: certificate has expired",
+            "fatal: unable to access 'x': SSL: no alternative certificate subject name matches target host name",
         ] {
             assert!(!unreached(said), "{said}");
         }
@@ -222,6 +231,8 @@ mod tests {
             "fatal: unable to access 'x': The requested URL returned error: 502",
             "fatal: unable to access 'x': Failed to connect to h port 443",
             "fatal: unable to access 'x': Could not resolve host: h",
+            "fatal: unable to access 'x': TLS connection was non-properly terminated.",
+            "fatal: unable to access 'x': OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to h:443",
         ] {
             assert!(unreached(said), "{said}");
         }
