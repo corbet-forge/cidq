@@ -281,7 +281,7 @@ The step never fails: a failed job would make the batch red.
 
 `cidq run` and `cidq land-remote` wait for it, without a bound: they say so once, ask every few seconds and go on where
 they were. This holds for git with `origin`, for reads of the interface (no connection, none left, `502` to `504`) and
-for a write which was never sent. A lander which failed while the forge was gone is asked again. Nothing is judged,
+for a write which was never sent. An exchange of the interface ends only when no byte moves for 60 seconds, however long it takes. A lander which failed while the forge was gone is asked again. Nothing is judged,
 rejected or given up for it, and the time waited counts against no deadline of the checks.
 
 ### A silent connection

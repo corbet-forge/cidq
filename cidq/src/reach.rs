@@ -1,22 +1,32 @@
 //! A forge which cannot be reached is waited for, without a bound: the run says so once, asks again until an answer
 //! comes, and goes on where it was. Off unless the program turns it on ([`wait_for_the_forge`]: `cidq run` and
 //! `cidq land-remote`).
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The pause between two asks.
 pub(crate) const PAUSE: Duration = Duration::from_secs(5);
 
-static WAITS: AtomicBool = AtomicBool::new(false);
 static WAITED: AtomicI64 = AtomicI64::new(0);
 
-/// From here on, what this program reads and writes at the forge waits for it.
-pub fn wait_for_the_forge() {
-    WAITS.store(true, Ordering::Relaxed);
+thread_local! {
+    static WAITS: Cell<Option<Duration>> = const { Cell::new(None) };
 }
 
-pub(crate) fn waits() -> bool {
-    WAITS.load(Ordering::Relaxed)
+/// From here on, what this thread reads and writes at the forge waits for it.
+pub fn wait_for_the_forge() {
+    wait_for_the_forge_every(PAUSE);
+}
+
+/// [`wait_for_the_forge`] with another pause between two asks.
+pub fn wait_for_the_forge_every(pause: Duration) {
+    WAITS.set(Some(pause));
+}
+
+/// The pause between two asks, where the forge is waited for.
+pub(crate) fn pause() -> Option<Duration> {
+    WAITS.get()
 }
 
 /// The seconds spent waiting so far: no deadline of the run counts them.

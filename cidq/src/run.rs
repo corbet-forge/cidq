@@ -17,7 +17,7 @@ use crate::gitproc::Git;
 use crate::lock::{Gitq, Holder, Run as LockRun};
 use crate::verdict;
 use cidf::connect;
-use cidf::http::{Client, Redirects, Settings};
+use cidf::http::{Client, Settings};
 use cidf::{Api, Forge, Kind, NewDispatch, RepoId, RunStatus, Token};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
@@ -3648,14 +3648,7 @@ type ForgeClient = (Box<dyn Api>, Arc<dyn cidf::http::Http>, RepoId);
 fn client_of(cfg: &Config) -> Result<ForgeClient, String> {
     let forge = Forge::new(Kind::Forgejo, &cfg.forge).map_err(|e| e.to_string())?;
     let repo = RepoId::parse(&cfg.repo).map_err(|e| e.to_string())?;
-    let client = Client::with(Settings {
-        user_agent: concat!("cidq/", env!("CARGO_PKG_VERSION")).to_owned(),
-        // no bound on the whole of an exchange: only one in which no byte moves ends
-        timeout: Duration::MAX,
-        stall: Some(Duration::from_secs(60)),
-        redirects: Redirects::None,
-        ..Settings::default()
-    });
+    let client = Client::with(crate::http::transport(crate::http::SILENT));
     let http: Arc<dyn cidf::http::Http> =
         Arc::new(crate::http::RetryReads::new(client, READ_PAUSE));
     let api = connect(forge, http.clone(), Some(Token::new(cfg.token.clone())));

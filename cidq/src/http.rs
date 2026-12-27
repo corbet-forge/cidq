@@ -1,7 +1,22 @@
 //! The transport: a read which the forge fails on its side (a `5xx`), or which the network loses, is asked again.
-use cidf::http::{Http, Method, Request, Response};
+use cidf::http::{Http, Method, Redirects, Request, Response, Settings};
 use cidf::{Error, TransportKind};
 use std::time::Duration;
+
+/// The transport to the forge. No bound on a whole exchange: one which moves a byte goes on, one in which none moves
+/// for `stall` ends.
+pub(crate) fn transport(stall: Duration) -> Settings {
+    Settings {
+        user_agent: concat!("cidq/", env!("CARGO_PKG_VERSION")).to_owned(),
+        timeout: Duration::MAX,
+        stall: Some(stall),
+        redirects: Redirects::None,
+        ..Settings::default()
+    }
+}
+
+/// How long a connection to the forge may stay without a byte.
+pub(crate) const SILENT: Duration = Duration::from_secs(60);
 
 /// How often a read is tried in all.
 const READ_TRIES: u32 = 3;
@@ -18,7 +33,7 @@ pub struct RetryReads<H> {
 
 impl<H: Http> RetryReads<H> {
     pub fn new(inner: H, pause: Duration) -> Self {
-        let waits = crate::reach::waits();
+        let waits = crate::reach::pause().is_some();
         Self {
             inner,
             pause,
@@ -162,6 +177,19 @@ mod tests {
         let request = Request::new(Method::Post, "https://forge.invalid/x");
         assert!(http.send(&request).is_err());
         assert_eq!(*http.inner.0.lock().unwrap(), 19);
+    }
+
+    #[test]
+    fn the_transport_ends_a_silent_connection_and_nothing_else() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x", silent.local_addr().unwrap());
+        let mut settings = transport(Duration::from_secs(1));
+        assert_eq!(settings.timeout, Duration::MAX);
+        settings.ambient_proxy = false;
+        let started = std::time::Instant::now();
+        let answer = cidf::http::Client::with(settings).send(&Request::new(Method::Get, &url));
+        assert!(unreachable(&answer, true), "{answer:?}");
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[test]

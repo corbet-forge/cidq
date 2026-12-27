@@ -979,6 +979,54 @@ fn empty_queue_drains_to_empty() {
     assert!(f.origin_ref("refs/heads/main").is_some());
 }
 
+/// The forge is gone for longer than any bounded number of tries: before the run's first read, and again under the
+/// lander. Nothing ends, and the entry lands.
+#[test]
+fn a_run_waits_out_a_forge_which_is_away_and_lands_the_entry() {
+    cidq::reach::wait_for_the_forge_every(Duration::from_millis(50));
+    let f = Fixture::new();
+    let tip = f.add_queue("a", "a.txt", 1);
+    let origin = f.origin.display();
+    // at its first call it takes the forge away and fails, as a push does which finds no line
+    let lander = f.root.join("flaky.sh");
+    exec_file(
+        &lander,
+        &format!(
+            "#!/bin/sh\nif [ ! -e \"{root}/failed\" ]; then\n touch \"{root}/failed\"\n mv \"{origin}\" \"{origin}.away\"\n (sleep 1; mv \"{origin}.away\" \"{origin}\") >/dev/null 2>&1 &\n exit 1\nfi\nexec {ok} \"$1\"\n",
+            root = f.root.display(),
+            ok = f.lander("ok"),
+        ),
+    );
+    let mut script = Script::default();
+    script.after_dispatch_runs.insert(
+        bref(1),
+        vec![run_json(7, "ci.yml", "success", &bref(1), &tip)],
+    );
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let (mut q, _forge) = queue_run(
+        &f,
+        script,
+        &sink,
+        &clock,
+        cfg_for(&f, lander.to_str().unwrap()),
+    );
+    let gitq = cidq::lock::Gitq::in_dir(&f.work, "");
+    let away = f.root.join("origin.away");
+    std::fs::rename(&f.origin, &away).unwrap();
+    let there = f.origin.clone();
+    let back = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        std::fs::rename(away, there).unwrap();
+    });
+    let code = cidq::lock::queue_drain(&mut q, &gitq, RUN_ID, None);
+    back.join().unwrap();
+    assert_eq!(code, 0, "{}", sink.joined());
+    assert!(f.root.join("failed").exists());
+    assert!(sink.joined().contains("LANDED"), "{}", sink.joined());
+    assert!(f.origin_ref("refs/heads/queue/a").is_none());
+}
+
 #[test]
 fn single_green_lands_and_cleans_up() {
     let f = Fixture::new();

@@ -43,7 +43,7 @@ impl Git {
         Self {
             dir: None,
             env: Vec::new(),
-            waits: crate::reach::waits().then_some(crate::reach::PAUSE),
+            waits: crate::reach::pause(),
         }
     }
 
@@ -52,7 +52,7 @@ impl Git {
         Self {
             dir: Some(dir.to_owned()),
             env: Vec::new(),
-            waits: crate::reach::waits().then_some(crate::reach::PAUSE),
+            waits: crate::reach::pause(),
         }
     }
 

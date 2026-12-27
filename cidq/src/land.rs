@@ -21,12 +21,11 @@ use crate::gitproc::{code_of, Git};
 use crate::landcheck;
 use crate::notice;
 use crate::verdict;
-use cidf::http::{Client, Redirects, Settings};
+use cidf::http::Client;
 use cidf::{Api, Forge, Kind, RepoId, Run, RunFilter, Token};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// The environment of `land`.
 #[derive(Debug, Clone)]
@@ -271,17 +270,12 @@ fn judge(
     }
 }
 
-/// The transport: 60 seconds an exchange, no redirect followed.
+/// The transport: only silence ends an exchange, no redirect followed.
 pub(crate) fn client() -> Client {
-    Client::with(Settings {
-        user_agent: concat!("cidq/", env!("CARGO_PKG_VERSION")).to_owned(),
-        timeout: Duration::from_secs(60),
-        redirects: Redirects::None,
-        ..Settings::default()
-    })
+    Client::with(crate::http::transport(crate::http::SILENT))
 }
 
-/// The client for the forge's interface: the read token, 60 seconds an exchange, no redirect followed.
+/// The client for the forge's interface: the read token, the transport of [`client`].
 fn api_of(env: &LandEnv) -> Result<(Box<dyn Api>, RepoId), String> {
     let forge = Forge::new(Kind::Forgejo, &env.forge).map_err(|e| e.to_string())?;
     let repo = RepoId::parse(&env.repo).map_err(|e| e.to_string())?;
