@@ -1608,3 +1608,56 @@ fn an_entry_of_another_history_is_rejected_and_stops_nobody() {
     assert!(f.origin_ref("refs/heads/queue-rejected/alien").is_some());
     assert!(b.build_refused().is_empty());
 }
+
+/// A topic rejected twice keeps the SECOND commit, also where it is no descendant of the first.
+#[test]
+fn a_topic_rejected_twice_keeps_the_second_commit() {
+    let f = signed_fixture();
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    assert!(b.reject("plain1", &cidn::Reason::Conflict));
+    let second = f.origin_ref("refs/heads/queue/plain2").unwrap();
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{second}:refs/heads/queue/plain1"),
+        ],
+    );
+    git_in(
+        &f.work,
+        &["update-ref", "refs/remotes/origin/queue/plain1", &second],
+    );
+    assert!(b.reject("plain1", &cidn::Reason::Conflict));
+    assert_eq!(
+        f.origin_ref("refs/heads/queue-rejected/plain1"),
+        Some(second)
+    );
+    assert!(f.origin_ref("refs/heads/queue/plain1").is_none());
+}
+
+/// A ref which only repeats an EARLIER ref of the batch is kept: that earlier one may still be rejected.
+#[test]
+fn a_ref_which_repeats_an_earlier_one_of_the_batch_is_kept() {
+    let f = signed_fixture();
+    let tip = f.origin_ref("refs/heads/queue/plain1").unwrap();
+    git_in(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{tip}:refs/heads/queue/again"),
+        ],
+    );
+    git_in(
+        &f.work,
+        &["update-ref", "refs/remotes/origin/queue/again", &tip],
+    );
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, signed_cfg());
+    let kept = b.build(&["plain1".to_owned(), "again".to_owned()]);
+    assert_eq!(names(&kept), "plain1 again", "{}", sink.joined());
+}
