@@ -136,6 +136,8 @@ fn config(workflows: &[&str], poll_secs: u64) -> CiConfig {
     CiConfig {
         token: None,
         snapshot: None,
+        desk: None,
+        left_for_repeat: None,
         workflows: workflows.iter().map(|s| s.to_string()).collect(),
         runner_labels: vec!["linux".to_owned()],
         poll: Duration::from_secs(poll_secs),
@@ -166,6 +168,10 @@ struct Script {
     cancel_refused: Vec<u64>,
     /// Every job id whose rerun was asked, in order.
     reruns: Vec<u64>,
+    /// The desk's answers by job id, one an ask, the last one kept; a job without any is answered 500.
+    desk: BTreeMap<u64, Vec<&'static str>>,
+    /// Every address the desk was asked at.
+    desk_asked: Vec<String>,
     rerun_refused: bool,
     /// After a successful rerun, the answers change to these (the shell's `RERUN_RUNS`/`RERUN_JOBS`).
     after_rerun_runs: Option<Vec<Value>>,
@@ -251,6 +257,30 @@ fn not_found(req: &Request, what: &str) -> Response {
 
 impl cidf::http::Http for ScriptedHttp {
     fn send(&self, request: &Request) -> cidf::Result<Response> {
+        if let Some(asked) = request.url.strip_prefix(DESK) {
+            let mut state = self.inner.lock().unwrap();
+            assert!(request.headers.is_empty(), "no secret goes to the desk");
+            state.desk_asked.push(asked.to_owned());
+            let job: u64 = asked
+                .split("job=")
+                .nth(1)
+                .and_then(|r| r.split('&').next())
+                .and_then(|r| r.parse().ok())
+                .unwrap();
+            let Some(answers) = state.desk.get_mut(&job) else {
+                return Ok(answer(request, 500, json!({})));
+            };
+            let result = if answers.len() > 1 {
+                answers.remove(0)
+            } else {
+                answers[0]
+            };
+            return Ok(answer(
+                request,
+                200,
+                json!({"result": result, "why": "given_up"}),
+            ));
+        }
         let prefix = format!("{}/api/v1", FakeForgejo::BASE);
         let below = request
             .url
@@ -2585,4 +2615,151 @@ fn a_forge_which_never_answers_properly_is_asked_once_a_pause() {
         let asked = requests.load(std::sync::atomic::Ordering::SeqCst);
         assert!((30..=300).contains(&asked), "{asked}");
     }
+}
+
+const DESK: &str = "https://desk.example";
+
+fn desk_job(id: u64, status: &str, label: &str) -> Value {
+    json!({"id": id, "name": format!("job{id}"), "status": status, "run_id": 7,
+        "runs_on": [label], "handle": format!("h-{id}")})
+}
+
+/// A batch run which failed with these jobs, turning green when a job of it is run again.
+fn lost_script(jobs: Vec<Value>, desk: &[(u64, &[&'static str])]) -> Script {
+    let mut run = dispatched(7, "ci.yml", "queue-batch/9-1");
+    run["status"] = json!("failure");
+    let mut script = Script::default();
+    script.runs = vec![run.clone()];
+    run["status"] = json!("success");
+    script.after_rerun_runs = Some(vec![run]);
+    script.jobs.insert(7, jobs);
+    script.desk = desk.iter().map(|(job, a)| (*job, a.to_vec())).collect();
+    script
+}
+
+/// The wait on `script` with the desk set: its answer, the jobs run again, the lines, the time slept, the desk's asks.
+fn wait_with_desk(script: Script) -> (WaitOutcome, Vec<u64>, Vec<String>, Duration, Vec<String>) {
+    let forge = Scripted::new(script);
+    let api = forge.api();
+    let clock = FakeClock::new();
+    let said = new_said();
+    let mut cfg = config(&["ci.yml"], 15);
+    cfg.deadline = Some(1_000_000 + 3600);
+    cfg.desk = Some(cidq::desk::Desk {
+        url: format!("{DESK}/"),
+        repeat_labels: vec!["linux".to_owned()],
+        http: forge.http(),
+    });
+    let outcome = wait_ci(
+        &*api,
+        &repo(),
+        SHA,
+        "queue-batch/9-1",
+        &cfg,
+        &clock,
+        &mut said.sink(),
+        &mut said.line_sink(),
+    );
+    let (reruns, asked) = forge.with(|s| (s.reruns.clone(), s.desk_asked.clone()));
+    (outcome, reruns, said.take(), clock.total_slept(), asked)
+}
+
+#[test]
+fn a_job_the_desk_calls_lost_is_run_again_and_the_batch_is_not_red() {
+    let (outcome, reruns, said, _, asked) = wait_with_desk(lost_script(
+        vec![desk_job(2, "failure", "linux")],
+        &[(2, &["lost"])],
+    ));
+    assert_eq!(outcome, WaitOutcome::Green, "{said:?}");
+    assert_eq!(reruns, vec![2]);
+    assert_eq!(asked, [format!("/lost?repository={REPO}&job=2&handle=h-2")]);
+    assert_eq!(
+        said,
+        ["queue: job 2 (job2) of run 7 was lost (given_up): run again"]
+    );
+}
+
+#[test]
+fn a_job_the_desk_does_not_call_lost_is_red_as_before() {
+    let (outcome, reruns, _, slept, _) = wait_with_desk(lost_script(
+        vec![
+            desk_job(2, "failure", "linux"),
+            desk_job(3, "failure", "linux"),
+        ],
+        &[(2, &["lost"]), (3, &["not_lost"])],
+    ));
+    assert_eq!(outcome, WaitOutcome::Red);
+    assert!(
+        reruns.is_empty(),
+        "a real red beside a lost job: nothing is run"
+    );
+    assert_eq!(slept, Duration::ZERO);
+}
+
+#[test]
+fn a_desk_which_cannot_be_asked_leaves_the_job_red_and_says_so() {
+    let (outcome, reruns, said, _, _) =
+        wait_with_desk(lost_script(vec![desk_job(2, "failure", "linux")], &[]));
+    assert_eq!(outcome, WaitOutcome::Red);
+    assert!(reruns.is_empty());
+    assert!(
+        said.contains(
+            &"queue: could not ask the desk about job 2 of run 7: taken as red".to_owned()
+        ),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn unknown_is_asked_again_with_a_pause_until_the_desk_knows_or_two_minutes_are_over() {
+    let (outcome, reruns, _, _, asked) = wait_with_desk(lost_script(
+        vec![desk_job(2, "failure", "linux")],
+        &[(2, &["unknown", "unknown", "lost"])],
+    ));
+    assert_eq!(outcome, WaitOutcome::Green);
+    assert_eq!((reruns, asked.len()), (vec![2], 3));
+
+    let (outcome, reruns, said, slept, asked) = wait_with_desk(lost_script(
+        vec![desk_job(2, "failure", "linux")],
+        &[(2, &["unknown"])],
+    ));
+    assert_eq!(outcome, WaitOutcome::Red);
+    assert!(reruns.is_empty());
+    assert_eq!(slept, Duration::from_secs(120), "{said:?}");
+    assert_eq!(asked.len(), 9);
+}
+
+#[test]
+fn no_job_of_a_run_is_repeated_when_one_of_them_asks_for_a_label_outside_the_list() {
+    let (outcome, reruns, said, _, asked) = wait_with_desk(lost_script(
+        vec![
+            desk_job(2, "failure", "linux"),
+            desk_job(3, "skipped", "signing"),
+        ],
+        &[(2, &["lost"])],
+    ));
+    assert_eq!(outcome, WaitOutcome::Red);
+    assert!(reruns.is_empty() && asked.is_empty());
+    assert!(said[0].contains("asking for signing"), "{said:?}");
+}
+
+#[test]
+fn a_lost_job_in_a_run_which_still_works_waits_for_its_end_and_cancels_nothing() {
+    let mut script = lost_script(
+        vec![
+            desk_job(2, "failure", "linux"),
+            desk_job(3, "running", "linux"),
+        ],
+        &[(2, &["lost"])],
+    );
+    script.runs[0]["status"] = json!("running");
+    let forge_jobs = script.jobs.clone();
+    script.after_rerun_jobs = Some(forge_jobs);
+    let (outcome, reruns, _, slept, _) = wait_with_desk(script);
+    assert!(
+        reruns.is_empty(),
+        "the forge takes a repeat only of an ended run"
+    );
+    assert_eq!(outcome, WaitOutcome::Timeout);
+    assert_eq!(slept, Duration::from_secs(3600));
 }

@@ -118,6 +118,10 @@ pub struct Config {
     pub generator_lane: String,
     pub max_batch: usize,
     pub runner_labels: String,
+    /// `QUEUE_DESK_URL`: the runner desk which says whether a failed job was lost with its machine; empty: no desk.
+    pub desk_url: String,
+    /// `QUEUE_REPEAT_LABELS`: the labels whose jobs may be run again on the desk's word.
+    pub repeat_labels: String,
     pub poll: u64,
     pub run_id: String,
     pub attempt: u32,
@@ -152,6 +156,8 @@ impl Config {
             println!("queue: QUEUE_CI_WAIT is no longer used: the queue ends nothing for its age");
         }
         let runner_labels = nonempty(get, "QUEUE_RUNNER_LABELS").unwrap_or_default();
+        let desk_url = nonempty(get, "QUEUE_DESK_URL").unwrap_or_default();
+        let repeat_labels = nonempty(get, "QUEUE_REPEAT_LABELS").unwrap_or_default();
         let poll = num(get, "QUEUE_POLL", 15).max(1) as u64;
         // The forge's run id, handed in by the workflow that runs the queue
         // (`QUEUE_RUN_ID`, or the forge's own `GITHUB_RUN_ID`): it cannot repeat,
@@ -218,6 +224,8 @@ impl Config {
             generator_lane,
             max_batch,
             runner_labels,
+            desk_url,
+            repeat_labels,
             poll,
             run_id,
             attempt,
@@ -257,6 +265,8 @@ impl Config {
             poll: Duration::from_secs(self.poll),
             token: Some(Token::new(self.token.clone())),
             snapshot: None,
+            desk: None,
+            left_for_repeat: None,
             wait_all: false,
             deadline: None,
         }
@@ -330,6 +340,8 @@ pub struct RunState {
     pub pending: bool,
     /// Set around the second run of a red which judged nothing: that one is waited for, as without `QUEUE_DETACH`.
     pub no_detach: bool,
+    /// The last wait ran a lost job again and left (`QUEUE_DETACH`).
+    pub left_for_repeat: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Trees already retried once for a transient red (`RETRIED`).
     pub retried: HashSet<String>,
     /// Tips whose batch ran into its time limit and was not judged since (`refs/queue-timeouts/*`).
@@ -1881,7 +1893,14 @@ impl<'a> QueueRun<'a> {
             let waited_from = self.clock.epoch_secs();
             (outcome, runner_fault) =
                 self.wait_for_checks(&batch_ref, &sha, &record_commit, kept.len() == 1);
-            if outcome != WaitOutcome::Green && !runner_fault && self.goes_on(&sha, &batch_ref) {
+            let repeating = self
+                .state
+                .left_for_repeat
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if outcome != WaitOutcome::Green
+                && !runner_fault
+                && (repeating || self.goes_on(&sha, &batch_ref))
+            {
                 self.leave(&batch_ref);
                 return out;
             }
@@ -2350,6 +2369,18 @@ impl<'a> QueueRun<'a> {
         let mut ci_cfg = self.cfg.ci_config();
         ci_cfg.wait_all = alone;
         ci_cfg.deadline = Some(self.deadline());
+        ci_cfg.desk = (!self.cfg.desk_url.is_empty()).then(|| crate::desk::Desk {
+            url: self.cfg.desk_url.clone(),
+            repeat_labels: self
+                .cfg
+                .repeat_labels
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+            http: self.http.clone(),
+        });
+        self.state.left_for_repeat = Default::default();
+        ci_cfg.left_for_repeat = self.detaching().then(|| self.state.left_for_repeat.clone());
         ci_cfg.snapshot = Some({
             // A fresh reading through the one reader: the closure
             // owns its clone, so it can be called whenever the wait

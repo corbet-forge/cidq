@@ -70,6 +70,16 @@ impl StubForge {
                     && commits.contains_key("rec")
                 {
                     (200, r#"[{"ref":"refs/queue-batches/queue-batch/7-1","object":{"sha":"rec"}},{"ref":"refs/queue-batches/queue-batch/6-1","object":{"sha":"old"}}]"#.to_owned())
+                } else if method == "GET" && target.contains("/actions/runs") {
+                    if target.ends_with("/jobs") {
+                        (
+                            200,
+                            r#"[{"name":"build","attempt":3},{"name":"lint","attempt":1}]"#
+                                .to_owned(),
+                        )
+                    } else {
+                        (200, r#"{"workflow_runs":[{"id":5,"prettyref":"queue-batch/7-1"},{"id":6,"prettyref":"hold/x"}]}"#.to_owned())
+                    }
                 } else if method == "GET" {
                     if let Some(sha) = target.strip_prefix("/api/v1/repos/org/repo/git/commits/") {
                         commits
@@ -562,7 +572,7 @@ fn an_unsettled_batch_is_listed_while_an_entry_of_it_waits() {
         ("aaaa".to_owned(), commit_date(NOW - 100, "committer")),
         (
             "rec".to_owned(),
-            record("sha\nbranch: queue-batch/7-1\nentries: a/b aaaa\n"),
+            record("0123456789012345678901234567890123456789\nbranch: queue-batch/7-1\nentries: a/b aaaa\n"),
         ),
         (
             "old".to_owned(),
@@ -581,6 +591,6 @@ fn an_unsettled_batch_is_listed_while_an_entry_of_it_waits() {
     assert_eq!(code, 1, "{out}");
     assert_eq!(
         out,
-        "9000 queue-batch/7-1 (a batch which is not settled)\n100 queue/a/b\n"
+        "9000 queue-batch/7-1 (a batch which is not settled; job build of run 5 at attempt 3)\n100 queue/a/b\n"
     );
 }

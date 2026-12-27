@@ -9,6 +9,7 @@
 pub mod adopt;
 pub mod batch;
 pub mod ci;
+pub mod desk;
 pub mod gitproc;
 pub mod http;
 pub mod land;

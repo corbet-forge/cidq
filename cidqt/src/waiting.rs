@@ -111,7 +111,12 @@ pub fn run(
         let name = ref_name
             .strip_prefix("refs/queue-batches/")
             .unwrap_or(ref_name);
-        rows.push((age, format!("{name} (a batch which is not settled)")));
+        let again: String = client
+            .jobs_run_again(message.lines().next().unwrap_or_default().trim(), name)
+            .into_iter()
+            .map(|line| format!("; {line}"))
+            .collect();
+        rows.push((age, format!("{name} (a batch which is not settled{again})")));
     }
     for (ref_name, sha) in refs {
         let Ok((t, _)) = client.commit(&sha) else {
@@ -202,6 +207,44 @@ impl Client {
             404 => Ok(Vec::new()),
             _ => Err(()),
         }
+    }
+
+    /// The jobs of a batch's runs which are past their first attempt (a lost job which was run again, or one which did
+    /// not run). What cannot be read is left out: this is a note beside the age, never the answer itself.
+    fn jobs_run_again(&self, sha: &str, batch_ref: &str) -> Vec<String> {
+        let json = |path: String| {
+            let (status, body) = self.get(&path).ok()?;
+            (status == 200)
+                .then(|| serde_json::from_slice::<Value>(&body).ok())
+                .flatten()
+        };
+        if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Vec::new();
+        }
+        let Some(listed) = json(format!("actions/runs?head_sha={sha}")) else {
+            return Vec::new();
+        };
+        let mut lines = Vec::new();
+        for run in listed["workflow_runs"].as_array().into_iter().flatten() {
+            let Some(id) = run["id"].as_u64() else {
+                continue;
+            };
+            if run["prettyref"].as_str() != Some(batch_ref) {
+                continue;
+            }
+            let Some(jobs) = json(format!("actions/runs/{id}/jobs")) else {
+                continue;
+            };
+            for job in jobs.as_array().into_iter().flatten() {
+                match (job["name"].as_str(), job["attempt"].as_u64()) {
+                    (Some(name), Some(attempt)) if attempt > 1 => {
+                        lines.push(format!("job {name} of run {id} at attempt {attempt}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        lines
     }
 
     /// The commit's time and message.

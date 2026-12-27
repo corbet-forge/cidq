@@ -277,6 +277,19 @@ The step never fails: a failed job would make the batch red.
 
 `queue.yml` then declares the input `after` under `workflow_dispatch` and hands it on as `QUEUE_AFTER_RUN: ${{ inputs.after }}`.
 
+### Lost jobs (`QUEUE_DESK_URL`)
+
+A machine can give a job up, and the forge then shows it as failed. Where a runner desk knows of it, set
+`QUEUE_DESK_URL` to its address and `QUEUE_REPEAT_LABELS` to the runner labels whose jobs may be run again. Before a
+batch with a failed job is taken for red, the desk is asked (`GET <url>/lost?repository=owner/name&job=<id>&handle=<h>`,
+no secret). A job it calls `lost` is run again with the job token once its run has ended, each time it is lost, with one
+line in the log; `cidq waiting` names jobs past their first attempt. The batch is red as before when a failed job is
+`not_lost`, the desk cannot be asked (the log says so), or it still answers `unknown` after two minutes.
+
+A repeat deletes the run's artifacts and also runs the jobs which need the lost one. So no job of a run is repeated
+when any job in it asks for a label outside `QUEUE_REPEAT_LABELS`: keep the labels of release, registry and signing
+jobs out of it. Without `QUEUE_DESK_URL` nothing changes. A run of `QUEUE_DETACH` starts the repeat and ends.
+
 ## `cidq qbatch <round> [--dry-classify | --settle]`
 
 One reviewed round of the queue, for any repository: classify the reviewed chains (`h` list files only, `m` list files and others, `g` other), replay them onto `origin/main` into a few entries in a work checkout the program owns, check each entry with the repository's own check, and hand the green entries to the landing queue (`cidq run` owns landing; this command only pushes entries to it). Nothing about one repository is built in.

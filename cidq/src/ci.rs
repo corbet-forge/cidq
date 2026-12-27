@@ -18,11 +18,13 @@
 //!
 //! Every line said is a [`cidn::Notice`] rendered by `cidn`, so the words stay the shell queue's words.
 
+use crate::desk::{Answer, Desk};
 use cidf::http::Http;
 use cidf::{Api, Job, PageRequest, RepoId, Run, RunFilter, RunStatus};
 use regex::Regex;
-use std::collections::{BTreeMap, HashSet};
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How many times a job that did not run is re-run before the batch is left queued as a runner fault.
@@ -124,6 +126,11 @@ pub struct CiConfig {
     /// run published for it. `None` (the default) cancels nothing:
     /// ownership is never guessed, and no snapshot is built by hand.
     pub snapshot: Option<SnapshotRead>,
+    /// `QUEUE_DESK_URL`: who says whether a failed job was lost with its machine. `None`: a failed job is red.
+    pub desk: Option<Desk>,
+    /// Set for a run which does not wait (`QUEUE_DETACH`): after a lost job was run again the wait ends without a
+    /// verdict and sets this, so that the run leaves the batch and the runner to the job.
+    pub left_for_repeat: Option<Arc<AtomicBool>>,
 }
 
 impl std::fmt::Debug for CiConfig {
@@ -132,6 +139,7 @@ impl std::fmt::Debug for CiConfig {
             .field("wait_all", &self.wait_all)
             .field("workflows", &self.workflows)
             .field("runner_labels", &self.runner_labels)
+            .field("desk", &self.desk.as_ref().map(|d| &d.url))
             .field("poll", &self.poll)
             .field("token", &self.token)
             .field("snapshot", &self.snapshot.is_some())
@@ -146,6 +154,8 @@ impl CiConfig {
             workflows: workflows.to_vec(),
             token: None,
             snapshot: None,
+            desk: None,
+            left_for_repeat: None,
             wait_all: false,
             deadline: None,
             runner_labels: Vec::new(),
@@ -1398,6 +1408,7 @@ pub fn wait_ci(
     // The polls in a row on which nothing of the checks could go on, and whether an unreadable listing was said.
     let mut quiet = 0u32;
     let mut unread = false;
+    let mut lost = LostJobs::default();
     // Every look at the forge is followed by a pause, whatever it answered.
     let pause = cfg.poll.max(Duration::from_secs(1));
     let in_time = || cfg.deadline.is_none_or(|end| clock.epoch_secs() < end);
@@ -1416,6 +1427,19 @@ pub fn wait_ci(
             .cloned()
             .collect();
         let st = verdict(&scoped, &cfg.workflows);
+        // Before anything is taken for red or cancelled: a job which a machine gave up is run again.
+        if st != CiVerdict::Success {
+            let held = lost.hold(api, repo, &scoped, cfg, clock, say_line);
+            if let (Hold::Repeat, Some(left)) = (&held, &cfg.left_for_repeat) {
+                left.store(true, Ordering::Relaxed);
+                return WaitOutcome::Timeout;
+            }
+            if held != Hold::No {
+                (stalled, red, ended, quiet) = (0, false, 0, 0);
+                clock.sleep(pause);
+                continue;
+            }
+        }
         match st {
             CiVerdict::Success => return WaitOutcome::Green,
             CiVerdict::Failure if !cfg.wait_all => return WaitOutcome::Red,
@@ -1508,6 +1532,164 @@ pub fn wait_ci(
         WaitOutcome::Red
     } else {
         WaitOutcome::Timeout
+    }
+}
+
+/// Why a batch with a failed job is not judged yet.
+#[derive(Debug, PartialEq, Eq)]
+enum Hold {
+    No,
+    /// The desk does not know a job yet.
+    Ask,
+    /// A lost job was run again, or will be when its run has ended.
+    Repeat,
+}
+
+/// A run's lost jobs, each with the desk's word for why, and whether the run still works.
+type LostInRun = (u64, Vec<(Job, String)>, bool);
+
+/// What one wait knows of the failed jobs it asked the desk about.
+#[derive(Default)]
+struct LostJobs {
+    /// The attempts (job and handle) which were run again.
+    repeated: BTreeSet<(u64, String)>,
+    /// Since when the desk answers "unknown" for a job.
+    unknown: BTreeMap<u64, i64>,
+    /// The lines said once.
+    said: BTreeSet<String>,
+}
+
+impl LostJobs {
+    /// Whether the batch is not to be judged yet: a lost job was just run again, or will be when its run has ended,
+    /// or the desk does not know a job yet (and then says which). A failed job which the desk does not call lost makes the batch red as it
+    /// is, so then nothing is repeated.
+    fn hold(
+        &mut self,
+        api: &dyn Api,
+        repo: &RepoId,
+        runs: &[Run],
+        cfg: &CiConfig,
+        clock: &dyn Clock,
+        say_line: &mut dyn FnMut(&str),
+    ) -> Hold {
+        let Some(desk) = &cfg.desk else {
+            return Hold::No;
+        };
+        let (mut unknown, mut repeat) = (false, false);
+        let mut lost: Vec<LostInRun> = Vec::new();
+        for run in runs {
+            if matches!(run.status.as_str(), "success" | "skipped") {
+                continue;
+            }
+            let Some(jobs) = api.run_jobs(repo, run.id).ok().flatten() else {
+                continue;
+            };
+            let failed: Vec<&Job> = jobs
+                .iter()
+                .filter(|job| is_red_status(&job.status) && job.name != "ci-verdict")
+                .collect();
+            if failed.is_empty() {
+                continue;
+            }
+            let failure = failed.iter().any(|job| job.status.as_str() != "cancelled");
+            if let Some(label) = desk.forbidding_label(&jobs) {
+                self.say_once(
+                    say_line,
+                    format!(
+                        "queue: run {} holds a job asking for {label}, which QUEUE_REPEAT_LABELS does not list: none of its jobs is repeated",
+                        run.id
+                    ),
+                );
+                if failure {
+                    return Hold::No;
+                }
+                continue;
+            }
+            let working = jobs
+                .iter()
+                .any(|job| matches!(job.status.as_str(), "running" | "waiting"));
+            let mut of_run = Vec::new();
+            for job in failed {
+                if self.repeated.contains(&(job.id, job.handle.clone())) {
+                    // the forge does not show the new attempt yet
+                    repeat = true;
+                    continue;
+                }
+                let decides = job.status.as_str() != "cancelled";
+                match desk.ask(repo, job) {
+                    Answer::Lost(why) => of_run.push((job.clone(), why)),
+                    Answer::NotLost if decides => return Hold::No,
+                    Answer::CouldNotAsk if decides => {
+                        self.say_once(
+                            say_line,
+                            format!(
+                                "queue: could not ask the desk about job {} of run {}: taken as red",
+                                job.id, run.id
+                            ),
+                        );
+                        return Hold::No;
+                    }
+                    Answer::Unknown if decides => {
+                        let now = clock.epoch_secs();
+                        if now - *self.unknown.entry(job.id).or_insert(now)
+                            >= crate::desk::UNKNOWN_SECONDS
+                        {
+                            self.say_once(
+                                say_line,
+                                format!(
+                                    "queue: the desk does not know job {} of run {}: taken as red",
+                                    job.id, run.id
+                                ),
+                            );
+                            return Hold::No;
+                        }
+                        unknown = true;
+                    }
+                    Answer::NotLost | Answer::CouldNotAsk | Answer::Unknown => {}
+                }
+            }
+            if !of_run.is_empty() {
+                lost.push((run.id, of_run, working));
+            }
+        }
+        for (run_id, jobs, working) in lost {
+            // the forge takes a repeat only for a run which has ended
+            if working {
+                repeat = true;
+                continue;
+            }
+            // one repeat a run: it runs the jobs which need this one too, and the others are asked about again
+            let (job, why) = &jobs[0];
+            if rerun_job(api, &*desk.http, repo, job.id, cfg.token.as_ref()) {
+                self.repeated.insert((job.id, job.handle.clone()));
+                say_line(&format!(
+                    "queue: job {} ({}) of run {run_id} was lost ({why}): run again",
+                    job.id, job.name
+                ));
+                repeat = true;
+            } else {
+                self.say_once(
+                    say_line,
+                    format!(
+                        "queue: job {} of run {run_id} was lost ({why}), but the forge refused to run it again: taken as red",
+                        job.id
+                    ),
+                );
+                return Hold::No;
+            }
+        }
+        // a job the desk does not know yet is waited for by this run: its repeat is not started
+        match (unknown, repeat) {
+            (true, _) => Hold::Ask,
+            (false, true) => Hold::Repeat,
+            (false, false) => Hold::No,
+        }
+    }
+
+    fn say_once(&mut self, say_line: &mut dyn FnMut(&str), line: String) {
+        if self.said.insert(line.clone()) {
+            say_line(&line);
+        }
     }
 }
 
@@ -1746,6 +1928,7 @@ mod tests {
             status: RunStatus::from_word(status),
             attempt: None,
             runs_on: Vec::new(),
+            handle: String::new(),
         }
     }
 

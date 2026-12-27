@@ -360,6 +360,15 @@ fn job_json(id: u64, run_id: u64, name: &str, status: &str) -> Value {
 
 impl cidf::http::Http for ForgeHttp {
     fn send(&self, request: &Request) -> cidf::Result<Response> {
+        // a desk which calls every job it is asked about lost
+        if request.url.starts_with("https://desk.example/lost?") {
+            return Ok(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: br#"{"result":"lost","why":"machine_silent"}"#.to_vec(),
+                url: request.url.clone(),
+            });
+        }
         if request.url == KEYS_URL {
             let keys = self.inner.lock().unwrap().keys.clone();
             return Ok(Response {
@@ -766,6 +775,8 @@ fn cfg_for(_f: &Fixture, lander: &str) -> Config {
         generator_lane: String::new(),
         max_batch: 20,
         runner_labels: "linux".to_owned(),
+        desk_url: String::new(),
+        repeat_labels: String::new(),
         poll: 1,
         run_id: RUN_ID.to_owned(),
         attempt: 1,
@@ -7667,4 +7678,44 @@ fn a_lander_which_fails_once_is_asked_again_and_lands() {
         "{}",
         sink.joined()
     );
+}
+
+/// The run which settles a left batch asks the desk; after the repeat it leaves the batch and the runner to the job.
+#[test]
+fn a_detached_run_repeats_a_lost_job_and_leaves_and_a_later_run_lands_the_batch() {
+    use cidq::lock::Run as _;
+    let f = Fixture::new();
+    f.add_queue("a", "a.txt", 1);
+    let lander = f.lander("ok");
+    let (_, pending, said, _) = start(&f, &lander, "1", Script::default(), &["a"]);
+    assert!(pending, "{said}");
+
+    let mut failed = checked(&f, "1", "failure");
+    failed
+        .jobs
+        .insert(7, vec![job_json(11, 7, "build", "failure")]);
+    failed.logs.insert(11, REAL_FAIL.to_owned());
+    let sink = TestSink::default();
+    let clock = FakeClock::new();
+    let mut cfg = detached(&f, &lander, "2");
+    cfg.desk_url = "https://desk.example".to_owned();
+    cfg.repeat_labels = "linux".to_owned();
+    let (mut q, forge) = queue_run(&f, failed, &sink, &clock, cfg);
+    q.cleanup();
+    assert!(cidq::lock::Run::process(&mut q, &["a".to_owned()]));
+    assert!(q.pending(), "{}", sink.joined());
+    assert_eq!(forge.with(|s| s.reruns.clone()), vec![11]);
+    assert_eq!(forge.with(|s| s.dispatches.len()), 0);
+    assert!(
+        sink.joined()
+            .contains("job 11 (build) of run 7 was lost (machine_silent): run again"),
+        "{}",
+        sink.joined()
+    );
+    assert!(queued(&f, "a") && f.origin_ref("refs/heads/queue-batch/1-1").is_some());
+
+    let green = checked(&f, "1", "success");
+    let (_, pending, said, _) = start(&f, &lander, "3", green, &["a"]);
+    assert!(!pending, "{said}");
+    assert!(!queued(&f, "a"), "{said}");
 }
