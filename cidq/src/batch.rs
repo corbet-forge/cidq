@@ -34,7 +34,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// The runs of a generator which cannot reach the network, the first one included.
+/// The runs of a generator which says nothing about the tree (no network, ended by a signal, not started), the first
+/// one included.
 const NETWORK_TRIES: u32 = 3;
 
 /// What a generator's error output says where the network, not the tree, stopped it (nix, curl, git).
@@ -65,8 +66,18 @@ enum Regen {
     Committed,
     /// The generator failed on what the batch holds: its error output.
     Failed(String),
-    /// The generator could not reach the network: the error output of its last run.
-    Unreached(String),
+    /// The generator said nothing about the tree: what happened to it in its last run ([`no_answer`]).
+    NoAnswer(String),
+}
+
+/// What running the generator along a failed batch showed.
+enum Found {
+    /// This entry is left out of the batch.
+    Cause(String),
+    /// The generator fails on main too, or nothing could be told: the batch stays as merged.
+    Nothing,
+    /// The generator passes on the whole batch now.
+    PassesNow,
 }
 
 /// The default `Queue-Automation:` trailer of a regen-after-merge commit.
@@ -430,7 +441,7 @@ impl<'a> Batch<'a> {
         let list = format!("{} --list", self.cfg.generated_cmd);
         let (code, out, errors) = self.run_generator(&list, true);
         if code != 0 {
-            self.note_unreached(&errors);
+            self.note_no_answer(code, &errors);
             return false;
         }
         let gen = listed_paths(&out);
@@ -451,7 +462,7 @@ impl<'a> Batch<'a> {
         let (code, _, errors) = self.run_generator(&cmd, false);
         if code != 0 {
             self.show_errors(&errors);
-            self.note_unreached(&errors);
+            self.note_no_answer(code, &errors);
             return false;
         }
         for p in &gen {
@@ -490,7 +501,7 @@ impl<'a> Batch<'a> {
     ///
     /// One case changes `kept`: the generator fails and the batch is one entry of the generator lane. That entry is
     /// rejected with the generator's error ([`cidn::Reason::Generator`]) and `kept` is left empty. A generator
-    /// which cannot reach the network is run again, [`NETWORK_TRIES`] times in all.
+    /// which says nothing about the tree ([`no_answer`]) is run again, [`NETWORK_TRIES`] times in all.
     pub fn regen_after_merge(&mut self, kept: &mut Vec<String>) -> bool {
         match self.regenerate(kept) {
             Regen::Committed => true,
@@ -501,8 +512,8 @@ impl<'a> Batch<'a> {
                 }
                 false
             }
-            Regen::Unreached(errors) => {
-                self.say_unreached(kept, &errors);
+            Regen::NoAnswer(what) => {
+                self.say_no_answer(kept, &what);
                 false
             }
         }
@@ -520,12 +531,12 @@ impl<'a> Batch<'a> {
         let (code, out, errors) = self.run_generator(&list, true);
         let gen = listed_paths(&out);
         if code != 0 || gen.is_empty() {
-            return self.regeneration_failed(kept, errors);
+            return self.regeneration_failed(kept, code, errors);
         }
         let cmd = self.cfg.generated_cmd.clone();
         let (code, _, errors) = self.run_generator(&cmd, false);
         if code != 0 {
-            return self.regeneration_failed(kept, errors);
+            return self.regeneration_failed(kept, code, errors);
         }
         let changed = self.changed_paths(&gen);
         if changed.is_empty() {
@@ -574,12 +585,12 @@ impl<'a> Batch<'a> {
 
     /// The generator of [`Batch::regen_after_merge`] failed: the checkout is put back and the end of its error
     /// output is shown. An entry of the generator lane that is alone in its batch is rejected with the error,
-    /// unless the network stopped the generator.
-    fn regeneration_failed(&mut self, kept: &mut Vec<String>, errors: String) -> Regen {
+    /// unless the run says nothing about the tree.
+    fn regeneration_failed(&mut self, kept: &mut Vec<String>, code: i32, errors: String) -> Regen {
         self.reset_hard();
         self.show_errors(&errors);
-        if unreached_network(&errors) {
-            return Regen::Unreached(errors);
+        if let Some(what) = no_answer(code, &errors) {
+            return Regen::NoAnswer(what);
         }
         if matches!(kept.as_slice(), [entry] if in_lane(entry, &self.cfg.generator_lane)) {
             self.reject_for_generator(&kept[0], &errors);
@@ -604,7 +615,7 @@ impl<'a> Batch<'a> {
         }
     }
 
-    /// Run the generator, again while the network stops it: the exit code, what it wrote to standard output (where
+    /// Run the generator, again while it says nothing about the tree: the exit code, what it wrote to standard output (where
     /// `keep_output` asks for it) and the error output, of the last run.
     fn run_generator(&mut self, cmd: &str, keep_output: bool) -> (i32, String, String) {
         let mut tried = 1;
@@ -615,29 +626,29 @@ impl<'a> Batch<'a> {
                 Stdio::null()
             };
             let ran = run_shell_errors(&self.git_dir(), cmd, stdout);
-            if ran.0 == 0 || tried == NETWORK_TRIES || !unreached_network(&ran.2) {
+            let what = no_answer(ran.0, &ran.2);
+            let Some(what) = what.filter(|_| tried < NETWORK_TRIES) else {
                 return ran;
-            }
+            };
             tried += 1;
             (self.stderr_sink)(&format!(
-                "queue: the generator could not reach the network, run {tried} of {NETWORK_TRIES} in {}s",
+                "queue: the generator {what}, run {tried} of {NETWORK_TRIES} in {}s",
                 self.cfg.network_pause.as_secs()
             ));
             std::thread::sleep(self.cfg.network_pause);
         }
     }
 
-    fn note_unreached(&mut self, errors: &str) {
-        if unreached_network(errors) {
-            self.unreached = Some(errors.to_owned());
+    fn note_no_answer(&mut self, code: i32, errors: &str) {
+        if let Some(what) = no_answer(code, errors) {
+            self.unreached = Some(what);
         }
     }
 
-    fn say_unreached(&mut self, entries: &[String], errors: &str) {
+    fn say_no_answer(&mut self, entries: &[String], what: &str) {
         (self.stderr_sink)(&format!(
-            "queue: nothing is checked, {} stays queued: the generator could not reach the network in {NETWORK_TRIES} runs ({})",
-            entries.join(" "),
-            error_line(errors)
+            "queue: nothing is checked, {} stays queued: in {NETWORK_TRIES} runs the generator {what}",
+            entries.join(" ")
         ));
     }
 
@@ -766,12 +777,14 @@ impl<'a> Batch<'a> {
         self.refused.clear();
         self.later.clear();
         let mut refs = refs.to_vec();
+        // how often the batch was made again because the generator passed on it after all
+        let mut again = 1;
         loop {
             let before = self.untracked();
             self.unreached = None;
             let (mut kept, points) = self.merge_all(&refs, &before);
-            if let Some(errors) = self.unreached.take() {
-                self.say_unreached(&refs, &errors);
+            if let Some(what) = self.unreached.take() {
+                self.say_no_answer(&refs, &what);
                 refs.iter().for_each(|entry| self.refuse(entry));
                 kept.clear();
             }
@@ -785,25 +798,38 @@ impl<'a> Batch<'a> {
             self.remove_new(&before);
             match ended {
                 Regen::Unchanged | Regen::Committed => return kept,
-                Regen::Unreached(errors) => {
-                    self.say_unreached(&kept, &errors);
+                Regen::NoAnswer(what) => {
+                    self.say_no_answer(&kept, &what);
                     kept.iter().for_each(|entry| self.refuse(entry));
                     return Vec::new();
                 }
                 // rejected already: alone, and of the generator lane
                 Regen::Failed(_) if kept.is_empty() => return kept,
                 Regen::Failed(errors) => match self.find_cause(&kept, &points, &before) {
-                    Ok(Some(cause)) => {
+                    Ok(Found::Cause(cause)) => {
                         refs = kept;
                         refs.retain(|entry| *entry != cause);
                     }
-                    Ok(None) => {
+                    Ok(Found::Nothing) => {
                         self.say_notice(&cidn::Notice::RegenerationFailed);
                         return kept;
                     }
-                    Err(unreached) => {
+                    Ok(Found::PassesNow) if again < NETWORK_TRIES => {
+                        again += 1;
+                        refs = kept;
+                    }
+                    Ok(Found::PassesNow) => {
                         self.show_errors(&errors);
-                        self.say_unreached(&kept, &unreached);
+                        (self.stderr_sink)(&format!(
+                            "queue: nothing is checked, {} stays queued: the generator fails on the batch and passes when run again",
+                            kept.join(" ")
+                        ));
+                        kept.iter().for_each(|entry| self.refuse(entry));
+                        return Vec::new();
+                    }
+                    Err(what) => {
+                        self.show_errors(&errors);
+                        self.say_no_answer(&kept, &what);
                         kept.iter().for_each(|entry| self.refuse(entry));
                         return Vec::new();
                     }
@@ -814,21 +840,20 @@ impl<'a> Batch<'a> {
 
     /// The generator failed on the batch: find the entry it fails on by running it alone, on main and on the
     /// batch as it stood after each entry (`points`). The entry the generator also fails on alone on main is
-    /// rejected; one it fails on only behind the others is left for a later batch. Either is handed back, to be
-    /// left out. `None`: the generator fails on main too, or nothing could be told, and the batch stays as merged.
-    /// The error is the output of a run the network stopped.
+    /// rejected; one it fails on only behind the others is left for a later batch. The error is what happened to a
+    /// run which said nothing about the tree.
     fn find_cause(
         &mut self,
         kept: &[String],
         points: &[String],
         before: &Option<HashSet<String>>,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Found, String> {
         let (code, head) = self.git.capture(&["rev-parse", "HEAD"]);
         if code != 0 || points.len() != kept.len() {
-            return Ok(None);
+            return Ok(Found::Nothing);
         }
         let cause = self.probe_for_cause(kept, points, before);
-        if !matches!(cause, Ok(Some(_))) {
+        if !matches!(cause, Ok(Found::Cause(_))) {
             let _ = self
                 .git
                 .run(&["checkout", "-q", "-B", "batch", head.trim()]);
@@ -841,14 +866,14 @@ impl<'a> Batch<'a> {
         kept: &[String],
         points: &[String],
         before: &Option<HashSet<String>>,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Found, String> {
         if self.probe("origin/main", before)?.is_some() {
-            return Ok(None);
+            return Ok(Found::Nothing);
         }
         // the first point the generator fails on: it passes before `low` and fails at `high`
         let (mut low, mut high) = (0, points.len() - 1);
         let Some(mut errors) = self.probe(&points[high], before)? else {
-            return Ok(None);
+            return Ok(Found::PassesNow);
         };
         while low < high {
             let middle = low + (high - low) / 2;
@@ -874,13 +899,13 @@ impl<'a> Batch<'a> {
                     "queue: the generator fails on queue/{cause} only behind the entries before it; it waits for a later batch"
                 ));
                 self.later.push(cause.clone());
-                return Ok(Some(cause));
+                return Ok(Found::Cause(cause));
             };
             errors = failed;
         }
         self.show_errors(&errors);
         self.reject_for_generator(&cause, &errors);
-        Ok(Some(cause))
+        Ok(Found::Cause(cause))
     }
 
     /// Run the generator on `commit`: `None` it succeeds, else its error output. The checkout is put back.
@@ -890,16 +915,16 @@ impl<'a> Batch<'a> {
         before: &Option<HashSet<String>>,
     ) -> Result<Option<String>, String> {
         if self.git.run(&["checkout", "-q", "--detach", commit]) != 0 {
-            return Err(format!("error: cannot check out {commit}"));
+            return Err(format!("could not be run: {commit} cannot be checked out"));
         }
         let cmd = self.cfg.generated_cmd.clone();
         let (code, _, errors) = self.run_generator(&cmd, false);
         self.reset_hard();
         self.remove_new(before);
-        match code {
-            0 => Ok(None),
-            _ if unreached_network(&errors) => Err(errors),
-            _ => Ok(Some(errors)),
+        match no_answer(code, &errors) {
+            _ if code == 0 => Ok(None),
+            Some(what) => Err(what),
+            None => Ok(Some(errors)),
         }
     }
 
@@ -1275,10 +1300,26 @@ fn run_shell_errors(dir: &Option<PathBuf>, cmd: &str, stdout: Stdio) -> (i32, St
     (code, out, String::from_utf8_lossy(&errors).into_owned())
 }
 
-/// Whether a generator's error output says that the network stopped it.
-fn unreached_network(errors: &str) -> bool {
-    let errors = errors.to_ascii_lowercase();
-    NETWORK_ERRORS.iter().any(|words| errors.contains(words))
+/// What happened to a failed run of the generator which says nothing about the tree: it was ended by a signal or did
+/// not start (`126` and up is how a shell says either), or the network stopped it. `None`: it judged the tree.
+///
+/// Of the error output, the generator's own last error decides: a warning about a cache beside a real failure is
+/// none. Only where it names no error does any line count.
+fn no_answer(code: i32, errors: &str) -> Option<String> {
+    match code {
+        0 => return None,
+        126 | 127 => return Some(format!("could not be started (exit {code})")),
+        129.. => return Some(format!("was ended by signal {} (exit {code})", code - 128)),
+        _ => {}
+    }
+    let decides = match last_error(errors) {
+        Some(line) => line.to_ascii_lowercase(),
+        None => errors.to_ascii_lowercase(),
+    };
+    NETWORK_ERRORS
+        .iter()
+        .any(|words| decides.contains(words))
+        .then(|| format!("could not reach the network ({})", error_line(errors)))
 }
 
 /// The paths `--list` printed, one per line.
@@ -1293,17 +1334,20 @@ fn listed_paths(out: &str) -> Vec<String> {
 /// spaces, with `error:`, `fatal:` or `regen-generated:` and goes on; else the last line that is not empty; else
 /// `no output`.
 fn error_line(errors: &str) -> &str {
-    let named = |line: &&str| {
+    let lines = || errors.split_terminator('\n').rev();
+    last_error(errors)
+        .or_else(|| lines().find(|l| !l.is_empty()))
+        .unwrap_or("no output")
+}
+
+/// The last line which begins, after spaces, with `error:`, `fatal:` or `regen-generated:` and goes on.
+fn last_error(errors: &str) -> Option<&str> {
+    errors.split_terminator('\n').rev().find(|line| {
         let line = line.trim_start_matches(' ');
         ["error:", "fatal:", "regen-generated:"]
             .iter()
             .any(|p| line.strip_prefix(p).is_some_and(|rest| !rest.is_empty()))
-    };
-    let lines = || errors.split_terminator('\n').rev();
-    lines()
-        .find(named)
-        .or_else(|| lines().find(|l| !l.is_empty()))
-        .unwrap_or("no output")
+    })
 }
 
 #[cfg(test)]

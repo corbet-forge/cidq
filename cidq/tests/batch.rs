@@ -1766,3 +1766,40 @@ fn a_conflict_the_generator_cannot_resolve_for_the_network_rejects_nobody() {
     assert_eq!(b.build_refused().len(), 1);
     assert!(f.origin_ref("refs/heads/queue/one/x").is_some());
 }
+
+/// Ended by a signal, itself or a program under its shell: nothing is told about any entry.
+#[test]
+fn a_generator_ended_by_a_signal_rejects_nobody() {
+    for (body, named) in [
+        ("kill -9 $$", "signal 9"),
+        ("exit 143", "signal 15"),
+        ("/nonexistent-generator-program", "could not be started"),
+    ] {
+        let f = queued_fixture(&[("x", "gen/x")]);
+        let (mut cfg, runs) = counted_generator(&f, body);
+        cfg.generator_lane = "gen/".to_owned();
+        let sink = TestSink::default();
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let mut b = f.batch_gone(&sink, cfg, said.clone());
+        let kept = b.build(&entries(&["gen/x"]));
+        assert!(kept.is_empty(), "{body}: {}", sink.joined());
+        assert_eq!(fs::read_to_string(runs).unwrap().trim(), "3", "{body}");
+        let queued = f.origin_ref("refs/heads/queue/gen/x");
+        assert!(queued.is_some(), "{body}");
+        let said = said.lock().unwrap().join("\n");
+        assert!(said.contains(named), "{body}: {said}");
+    }
+}
+
+/// A warning about a cache beside a real error: the error decides.
+#[test]
+fn a_real_error_beside_a_cache_warning_is_the_entrys() {
+    let f = queued_fixture(&[("x", "one/x"), ("y", "one/y")]);
+    let body = "[ ! -e x.rule ] || { echo 'warning: disabling binary cache for 60 seconds: Timeout was reached' >&2; echo \"error: undefined variable 'x'\" >&2; exit 1; }\necho fresh > count.txt";
+    let (cfg, _) = counted_generator(&f, body);
+    let sink = TestSink::default();
+    let mut b = f.batch(&sink, cfg);
+    let kept = b.build(&entries(&["one/x", "one/y"]));
+    assert_eq!(kept, entries(&["one/y"]), "{}", sink.joined());
+    assert!(f.origin_ref("refs/heads/queue-rejected/one/x").is_some());
+}
