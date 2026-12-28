@@ -343,16 +343,19 @@ impl Run<'_> {
             "adopt: STOPPED: {why}. Nothing is taken back. Remove {} to go on.",
             stopped.display()
         );
-        // Remove `applying` only after `stopped` is safely written so removing `stopped` lets the next run start afresh.
-        if std::fs::write(&part, format!("{why}\n"))
-            .and_then(|()| std::fs::rename(&part, &stopped))
-            .is_err()
-        {
-            let _ = std::fs::remove_file(&part);
-            eprintln!("adopt: cannot write the stop file");
-        } else if let Err(e) = std::fs::remove_file(self.file("applying")) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("adopt: cannot remove the applying file: {e}");
+        // The record itself becomes the stop file: one rename, so no kill leaves both, and removing `stopped` never
+        // resumes the red commit. The reason replaces the text afterwards.
+        match std::fs::rename(self.file("applying"), &stopped) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                eprintln!("adopt: cannot write the stop file: {e}");
+            }
+            _ => {
+                if let Err(e) = std::fs::write(&part, format!("{why}\n"))
+                    .and_then(|()| std::fs::rename(&part, &stopped))
+                {
+                    let _ = std::fs::remove_file(&part);
+                    eprintln!("adopt: cannot write the reason into the stop file: {e}");
+                }
             }
         }
         self.metrics(true);
@@ -363,6 +366,13 @@ impl Run<'_> {
     /// Removes `applying` only when `main` has moved past `base` without taking `sha`.
     fn settle(&self, sha: &str, base: &str) -> Result<Push, String> {
         let now = self.main()?;
+        // A wrong base would make an unmoved main look moved and drop the record of a push that can still land.
+        let (rc, line) = self.git.capture(&["rev-list", "--parents", "-n1", sha]);
+        if rc != 0 || line.trim() != format!("{sha} {base}") {
+            return Err(format!(
+                "the applying file is damaged: {sha} is not one commit on {base}"
+            ));
+        }
         if is_ancestor(&self.git, sha, "refs/heads/main")? {
             return Ok(Push::Landed);
         }
@@ -471,8 +481,10 @@ impl Run<'_> {
         }
     }
 
-    /// The adoption a former run left unfinished, if its commit reached main.
-    fn resume(&self) -> Result<(), Outcome> {
+    /// The adoption a former run left unfinished: watched to its end if its commit reached main, forgotten if main went
+    /// elsewhere. Undecided, it comes back as (commit, base): the push may still arrive, so that commit is the only one
+    /// that may be pushed until main moves, and only after every check of its proposal passed again.
+    fn resume(&self) -> Result<Option<(String, String)>, Outcome> {
         let path = self.file("applying");
         match path.symlink_metadata() {
             Ok(m) if m.is_file() => {}
@@ -480,11 +492,15 @@ impl Run<'_> {
                 eprintln!("adopt: the applying file is not a regular file");
                 return Err(Outcome::Fault);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
                 eprintln!("adopt: cannot read the applying file: {e}");
                 return Err(Outcome::Fault);
             }
+        }
+        if self.settings.dry_run {
+            say("an unfinished adoption is recorded; a dry run leaves it alone");
+            return Err(Outcome::Done);
         }
         let text = std::fs::read_to_string(&path).map_err(|e| {
             eprintln!("adopt: cannot read the applying file: {e}");
@@ -503,34 +519,25 @@ impl Run<'_> {
             return Err(Outcome::Fault);
         }
         match self.settle(&sha, &base) {
-            Ok(Push::Landed) => self.watch(&sha, &owners),
-            Ok(Push::Moved) => Ok(()),
-            Ok(Push::Undecided) => {
-                match self.switched_off() {
-                    Ok(true) => {
-                        say("switched off (the off file)");
-                        return Err(Outcome::Done);
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        eprintln!("adopt: {e}");
-                        return Err(Outcome::Fault);
-                    }
-                }
-                match self.push_leased(&sha, &base) {
-                    Ok(Settled::Landed) => self.watch(&sha, &owners),
-                    Ok(Settled::Moved) => Ok(()),
-                    Err(e) => {
-                        eprintln!("adopt: {e}");
-                        Err(Outcome::Fault)
-                    }
-                }
-            }
+            Ok(Push::Landed) => self.watch(&sha, &owners).map(|()| None),
+            Ok(Push::Moved) => Ok(None),
+            Ok(Push::Undecided) => Ok(Some((sha, base))),
             Err(e) => {
                 eprintln!("adopt: {e}");
                 Err(Outcome::Fault)
             }
         }
+    }
+
+    /// Whether `sha` is the commit this very proposal would become: the same tree and the same message, which names the
+    /// proposal's head.
+    fn is_commit_of(&self, sha: &str, p: &Proposal, change: &Change) -> Result<bool, String> {
+        let (rc, text) = self.git.capture(&["log", "-1", "--format=%T%n%B", sha]);
+        if rc != 0 {
+            return Err(format!("cannot read {sha}"));
+        }
+        let own = format!("{}\n{}", change.tree, message(p, change));
+        Ok(text.trim() == own.trim())
     }
 
     /// Every check of one proposal.
@@ -592,34 +599,19 @@ impl Run<'_> {
         Ok((change, owners))
     }
 
-    /// Commit, push and remember what to watch.
+    /// Commit, push and remember what to watch. `again` is the commit of an undecided push, taken as it is.
     fn land(
         &self,
         p: &Proposal,
         main: &str,
         change: &Change,
         owners: &[Kustomization],
+        again: Option<&str>,
     ) -> Result<Land, String> {
-        let message = message(p, change);
-        let gpg = format!("gpg.program={}", self.settings.gpg);
-        let key = format!("-S{}", self.settings.signing_key);
-        let (rc, sha) = self.git.capture(&[
-            "-c",
-            "gpg.format=openpgp",
-            "-c",
-            &gpg,
-            "commit-tree",
-            &key,
-            "-p",
-            main,
-            "-m",
-            &message,
-            &change.tree,
-        ]);
-        let sha = sha.trim().to_owned();
-        if rc != 0 || sha.is_empty() {
-            return Err("cannot make a signed commit".into());
-        }
+        let sha = match again {
+            Some(sha) => sha.to_owned(),
+            None => self.commit(p, main, change)?,
+        };
         if self.switched_off()? {
             return Ok(Land::Off);
         }
@@ -643,6 +635,31 @@ impl Run<'_> {
             }
             Settled::Moved => Ok(Land::Moved),
         }
+    }
+
+    /// The proposal's tree as one signed commit on `main`, not pushed yet.
+    fn commit(&self, p: &Proposal, main: &str, change: &Change) -> Result<String, String> {
+        let message = message(p, change);
+        let gpg = format!("gpg.program={}", self.settings.gpg);
+        let key = format!("-S{}", self.settings.signing_key);
+        let (rc, sha) = self.git.capture(&[
+            "-c",
+            "gpg.format=openpgp",
+            "-c",
+            &gpg,
+            "commit-tree",
+            &key,
+            "-p",
+            main,
+            "-m",
+            &message,
+            &change.tree,
+        ]);
+        let sha = sha.trim().to_owned();
+        if rc != 0 || sha.is_empty() {
+            return Err("cannot make a signed commit".into());
+        }
+        Ok(sha)
     }
 
     fn run(&self) -> Outcome {
@@ -673,9 +690,6 @@ impl Run<'_> {
             Err(e) => return fault(format!("cannot read the stop file: {e}")),
         }
         self.metrics(false);
-        if let Err(outcome) = self.resume() {
-            return outcome;
-        }
         let mut done: Vec<u64> = Vec::new();
         loop {
             match self.switched_off() {
@@ -686,10 +700,17 @@ impl Run<'_> {
                 Ok(false) => {}
                 Err(e) => return fault(e),
             }
+            let undecided = match self.resume() {
+                Ok(u) => u,
+                Err(outcome) => return outcome,
+            };
             let main = match self.main() {
                 Ok(m) => m,
                 Err(e) => return fault(e),
             };
+            if undecided.as_ref().is_some_and(|(_, base)| *base != main) {
+                continue;
+            }
             // A signature on top of a commit nobody signed would make that commit's content deployable.
             let program = format!("gpg.program={}", self.settings.gpg);
             if self.git.run(&[
@@ -764,8 +785,22 @@ impl Run<'_> {
                     ));
                     continue;
                 }
+                let again = undecided.as_ref().map(|(sha, _)| sha.as_str());
+                if let Some(sha) = again {
+                    match self.is_commit_of(sha, p, &change) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            say(&format!(
+                                "#{} waits: the push of {sha} is undecided until main moves",
+                                p.number
+                            ));
+                            continue;
+                        }
+                        Err(e) => return fault(e),
+                    }
+                }
                 let ids: Vec<String> = owners.iter().map(|k| k.id.clone()).collect();
-                match self.land(p, &main, &change, &owners) {
+                match self.land(p, &main, &change, &owners, again) {
                     Ok(Land::Pushed(sha)) => {
                         for file in &change.cronjobs {
                             say(&format!(

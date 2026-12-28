@@ -1,6 +1,5 @@
 //! What `cidq adopt` asks of the world beside git: the forge, the image registry and Flux.
 use cidf::{Api, PageRequest, PullFilter, PullState, RepoId};
-use regex::Regex;
 use std::process::Command;
 use std::time::Duration;
 
@@ -176,23 +175,12 @@ pub fn parse_kustomizations(text: &str) -> Result<Vec<Kustomization>, String> {
         .collect())
 }
 
-/// Classify a failed `skopeo inspect` message: only an explicit answer that the tag does not exist
-/// refuses; anything else is an outage.
+/// Classify a failed `skopeo inspect` message: only the registry's own word for a tag it does not have refuses. A plain
+/// "not found" or a 404 also comes from a wrong address, a sign-in page or a missing helper program: that is an outage.
 pub fn classify_digest_error(stderr: &str) -> DigestError {
     let msg = format!("skopeo: {}", stderr.trim());
     let lower = stderr.to_ascii_lowercase();
-    let http_404 =
-        Regex::new(r"(?i)\b(?:http(?:/[0-9.]+|\s+status|\s+error)?|status(?:\s*code)?)[:\s]+404\b")
-            .expect("a fixed expression");
-    // A host or a helper program that is not found is an outage too.
-    let unreachable = ["dial tcp", "lookup ", "no such host", "executable file"]
-        .iter()
-        .any(|sign| lower.contains(sign));
-    if !unreachable
-        && (lower.contains("manifest unknown")
-            || lower.contains("not found")
-            || http_404.is_match(stderr))
-    {
+    if lower.contains("manifest unknown") || lower.contains("manifest_unknown") {
         DigestError::Missing(msg)
     } else {
         DigestError::Fault(msg)

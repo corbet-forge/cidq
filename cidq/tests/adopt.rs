@@ -1657,6 +1657,41 @@ fn leased_push_handles_landed_moved_and_undecided_in_land_and_resume() {
         "resume must push the same commit, never a new one"
     );
     assert!(!c.settings.state.join("applying").exists());
+
+    // While a push is undecided and the way to main is open again, nothing is pushed unless every check of that very
+    // proposal passes again, and the record stays.
+    type Spoil = fn(&mut Case);
+    let spoilt: [(&str, Outcome, Spoil); 6] = [
+        ("a dry run", Outcome::Done, |c| c.settings.dry_run = true),
+        ("a withdrawn proposal", Outcome::Done, |c| {
+            c.fake.proposals.borrow_mut().clear()
+        }),
+        ("a check turned red", Outcome::Done, |c| {
+            for checks in c.fake.statuses.borrow_mut().values_mut() {
+                checks[0].1 = "failure".into();
+            }
+        }),
+        ("no backup any more", Outcome::Done, |c| {
+            std::fs::remove_file(c._dir.path().join("backup/verified/a")).unwrap()
+        }),
+        ("another proposal", Outcome::Done, |c| {
+            c.fake.proposals.borrow_mut()[0].title = "deps: something else".into()
+        }),
+        ("a wrong base in the record", Outcome::Fault, |c| {
+            let path = c.settings.state.join("applying");
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, text.replace(&c.fake.first_main, &"1".repeat(40))).unwrap();
+        }),
+    ];
+    for (what, outcome, spoil) in spoilt {
+        let (mut c, block, recorded) = make_undecided();
+        std::fs::remove_file(&block).unwrap();
+        spoil(&mut c);
+        assert_eq!(run(&c), outcome, "{what}");
+        assert_eq!(main_of(&c), c.fake.first_main, "{what}: main moved");
+        let text = std::fs::read_to_string(c.settings.state.join("applying")).unwrap();
+        assert!(text.starts_with(&recorded), "{what}: {text}");
+    }
 }
 
 #[test]
@@ -1827,10 +1862,7 @@ fn branch_fetch_and_registry_outages_fault_while_missing_refuses() {
     // 5. Skopeo error classification: only explicit "does not exist" refuses; everything else faults.
     for missing in [
         "time=\"...\" level=fatal msg=\"reading manifest 1.3.0 in docker.io/o/a: manifest unknown\"",
-        "reading manifest 1.3.0: received unexpected HTTP status: 404 Not Found",
-        "reading manifest 1.3.0: HTTP status: 404",
-        "reading manifest 1.3.0: StatusCode: 404",
-        "Tag not found",
+        "reading manifest 1.3.0 in docker.io/o/a: errors: MANIFEST_UNKNOWN",
     ] {
         assert!(
             matches!(classify_digest_error(missing), DigestError::Missing(_)),
@@ -1838,6 +1870,9 @@ fn branch_fetch_and_registry_outages_fault_while_missing_refuses() {
         );
     }
     for outage in [
+        "pinging container registry registry.invalid: received unexpected HTTP status: 404 Not Found",
+        "requesting bearer token: invalid status code from registry 404 (Not Found)",
+        "Tag not found",
         "Get \"https://registry.invalid/v2/\": context deadline exceeded",
         "received unexpected HTTP status: 503 Service Unavailable",
         "received unexpected HTTP status: 401 Unauthorized",
