@@ -279,6 +279,29 @@ impl Store {
         local()
     }
 
+    /// Fetch `commit` by its id from the forge and return a git directory that holds it whole. That is a copy of its own
+    /// below `commits/`: the copy of [`Self::take`] holds a file only once it was read, and a build needs them all.
+    pub fn fetch_commit(&self, repo: &Repo, commit: &str) -> Result<PathBuf, String> {
+        let dir = self.root().join("commits").join(repo.to_string());
+        if !dir.join("HEAD").is_file() {
+            let path = dir.to_str().ok_or("the store's path is not UTF-8")?;
+            git(None, &["init", "-q", "--bare", "--end-of-options", path])?;
+        }
+        // The ref is no branch; it lets the next run fetch only what is new.
+        git(
+            Some(&dir),
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--end-of-options",
+                &self.url(repo),
+                &format!("+{commit}:refs/cidq/commit"),
+            ],
+        )?;
+        Ok(dir)
+    }
+
     /// Fetch `revision` of the local git directory `from` into the copy of `repo` and return the commit, main's
     /// commit and the files that differ between the two. That difference is what a fast-forward to the revision
     /// changes for whoever builds main; a revision that is no fast-forward shows more files, never fewer.

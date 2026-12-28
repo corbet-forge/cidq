@@ -196,8 +196,61 @@ impl Forge {
         );
     }
 
+    /// Push a new commit on top of main to a non-main ref on the forge and return its id; main does not move.
+    fn proposed(&self, repo: &str, ref_name: &str, files: &[(&str, &str)]) -> String {
+        let work = self.work(repo);
+        let main = git(&work, &["rev-parse", "HEAD"]);
+        let commit = self.commit(repo, files);
+        let bare = self.dir.path().join("forge").join(format!("{repo}.git"));
+        git(
+            &work,
+            &[
+                "push",
+                "-q",
+                bare.to_str().unwrap(),
+                &format!("{commit}:{ref_name}"),
+            ],
+        );
+        git(&work, &["reset", "-q", "--hard", &main]);
+        commit
+    }
+
     fn store(&self) -> PathBuf {
         self.dir.path().join("store")
+    }
+
+    fn test_commits(&self, content: &str) -> (i32, String, String) {
+        let file = self.dir.path().join("commits.toml");
+        std::fs::write(&file, content).unwrap();
+        self.run_args(&[
+            "test",
+            "--commits",
+            file.to_str().unwrap(),
+            self.store().to_str().unwrap(),
+        ])
+    }
+
+    fn run_args(&self, args: &[&str]) -> (i32, String, String) {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let forge = format!("file://{}", self.dir.path().join("forge").display());
+        let path = format!(
+            "{}:{}",
+            self.dir.path().join("bin").display(),
+            std::env::var("PATH").unwrap()
+        );
+        let env = |name: &str| match name {
+            "QUEUE_FORGE" => Some(forge.clone()),
+            "PATH" => Some(path.clone()),
+            "CARGO_HOME" => Some(self.cargo_home()),
+            _ => None,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&args, &env, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
     }
 
     fn test(&self, changes: &[&str]) -> (i32, String, String) {
@@ -659,4 +712,267 @@ fn a_refused_lock_is_not_already_red() {
     assert_eq!(code, 1, "{out}{err}");
     assert!(out.contains("NOT JUDGED o/first: "), "{out}");
     assert!(!out.contains("ALREADY RED o/first"), "{out}");
+}
+
+#[test]
+fn commits_file_tests_a_set_against_each_others_candidates() {
+    let mut forge = Forge::new();
+    forge.crate_("a", "pub fn one() {}\n", &[]);
+    forge.crate_("b", "pub fn go() { a::one() }\n", &["a"]);
+    let a_main = git(&forge.work("o/a"), &["rev-parse", "HEAD"]);
+    let b_main = git(&forge.work("o/b"), &["rev-parse", "HEAD"]);
+    // B's candidate calls `a::two()`, which exists only on A's candidate and not on A's main.
+    let a_cand = forge.proposed(
+        "o/a",
+        "refs/queue/l/t",
+        &[("src/lib.rs", "pub fn one() {}\npub fn two() {}\n")],
+    );
+    let b_cand = forge.proposed(
+        "o/b",
+        "refs/queue/l/t",
+        &[("src/lib.rs", "pub fn go() { a::two() }\n")],
+    );
+    let (code, out, err) = forge.test_commits(&format!(
+        "[commits]\n\"o/a\" = \"{a_cand}\"\n\"o/b\" = \"{b_cand}\"\n"
+    ));
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(has(&out, "ok o/a: passes with the change"), "{out}");
+    assert!(has(&out, "ok o/b: passes with the change"), "{out}");
+    // A second run with new commits against the same store (where mirror and work checkouts already exist).
+    let a_cand2 = forge.proposed(
+        "o/a",
+        "refs/queue/l/t2",
+        &[("src/lib.rs", "pub fn one() {}\npub fn three() {}\n")],
+    );
+    let b_cand2 = forge.proposed(
+        "o/b",
+        "refs/queue/l/t2",
+        &[("src/lib.rs", "pub fn go() { a::three() }\n")],
+    );
+    let (code, out, err) = forge.test_commits(&format!(
+        "[commits]\n\"o/a\" = \"{a_cand2}\"\n\"o/b\" = \"{b_cand2}\"\n"
+    ));
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(has(&out, "ok o/a: passes with the change"), "{out}");
+    assert!(has(&out, "ok o/b: passes with the change"), "{out}");
+    // Neither the forge nor the bare copies' refs moved to the candidates.
+    assert_eq!(
+        git(
+            &forge.dir.path().join("forge/o/a.git"),
+            &["rev-parse", "main"]
+        ),
+        a_main
+    );
+    assert_eq!(
+        git(
+            &forge.dir.path().join("forge/o/b.git"),
+            &["rev-parse", "main"]
+        ),
+        b_main
+    );
+    assert_eq!(
+        git(&forge.store().join("o/a.git"), &["for-each-ref"]),
+        format!("{a_main} commit\trefs/heads/main")
+    );
+    assert_eq!(
+        git(&forge.store().join("o/b.git"), &["for-each-ref"]),
+        format!("{b_main} commit\trefs/heads/main")
+    );
+}
+
+#[test]
+fn commits_file_tests_every_repository_even_when_one_is_red() {
+    let mut forge = Forge::new();
+    forge.crate_("a", "pub fn one() {}\n", &[]);
+    forge.crate_("b", "pub fn go() { a::one() }\n", &["a"]);
+    forge.on_main(
+        "o/a",
+        &[(
+            ".ci/ccid.toml",
+            "[jobs.verify]\nchecks = [\"build\", \"lint\"]\ncommand = [\"ccid:run-declared-checks\"]\n",
+        )],
+    );
+    let a_cand = forge.proposed(
+        "o/a",
+        "refs/heads/proposed",
+        &[
+            ("src/lib.rs", "pub fn one() {}\npub fn two() {}\n"),
+            (".ci/red-lint", ""),
+        ],
+    );
+    let b_cand = forge.proposed(
+        "o/b",
+        "refs/heads/proposed",
+        &[("src/lib.rs", "pub fn go() { a::two() }\n")],
+    );
+    let (code, out, err) = forge.test_commits(&format!(
+        "[commits]\n\"o/a\" = \"{a_cand}\"\n\"o/b\" = \"{b_cand}\"\n"
+    ));
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(
+        has(
+            &out,
+            "RED o/a verify: fails with the change, passes without it"
+        ),
+        "{out}"
+    );
+    assert!(has(&out, "ok o/b: passes with the change"), "{out}");
+}
+
+#[test]
+fn commits_file_with_missing_commit_is_not_judged() {
+    let mut forge = Forge::new();
+    forge.crate_("a", "pub fn one() {}\n", &[]);
+    let missing = "0123456789abcdef0123456789abcdef01234567";
+    let (code, out, err) = forge.test_commits(&format!("[commits]\n\"o/a\" = \"{missing}\"\n"));
+    assert_eq!(code, 3, "{out}{err}");
+    assert_eq!(err, "");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 1, "{out}");
+    assert!(
+        lines[0].starts_with("dependents: NOT JUDGED o/a: "),
+        "{out}"
+    );
+    assert!(lines[0].contains(missing), "{out}");
+}
+
+#[test]
+fn commits_file_refusals_exit_two_with_one_line() {
+    let forge = Forge::new();
+    let valid = "0123456789abcdef0123456789abcdef01234567";
+    let upper = "0123456789ABCDEF0123456789abcdef01234567";
+    let short = "0123456789abcdef0123456789abcdef0123456";
+    let long = "0123456789abcdef0123456789abcdef012345678";
+    let non_hex = "0123456789abcdef0123456789abcdef0123456g";
+
+    // Unreadable file.
+    let absent = forge.dir.path().join("no-such-file.toml");
+    let (code, out, err) = forge.run_args(&[
+        "test",
+        "--commits",
+        absent.to_str().unwrap(),
+        forge.store().to_str().unwrap(),
+    ]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert_eq!(out, "");
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(err.contains("no-such-file.toml"), "{err}");
+
+    let cases: &[(&str, &str, &str)] = &[
+        ("unparseable", "[commits\n", "commits.toml"),
+        (
+            "duplicate key",
+            &format!("[commits]\n\"o/a\" = \"{valid}\"\n\"o/a\" = \"{valid}\"\n"),
+            "commits.toml",
+        ),
+        (
+            "duplicate key by case",
+            &format!("[commits]\n\"o/a\" = \"{valid}\"\n\"O/A\" = \"{valid}\"\n"),
+            "o/a",
+        ),
+        ("no table", "", "commits"),
+        ("commits not a table", "commits = \"x\"\n", "commits"),
+        ("empty table", "[commits]\n", "commits"),
+        (
+            "unknown key",
+            &format!("extra = 1\n[commits]\n\"o/a\" = \"{valid}\"\n"),
+            "extra",
+        ),
+        (
+            "unknown table",
+            &format!("[other]\nx = 1\n[commits]\n\"o/a\" = \"{valid}\"\n"),
+            "other",
+        ),
+        (
+            "not owner/name",
+            &format!("[commits]\n\"bad\" = \"{valid}\"\n"),
+            "bad",
+        ),
+        (
+            "traversal name",
+            &format!("[commits]\n\"o/..\" = \"{valid}\"\n"),
+            "o/..",
+        ),
+        (
+            "short commit",
+            &format!("[commits]\n\"o/a\" = \"{short}\"\n"),
+            "o/a",
+        ),
+        (
+            "long commit",
+            &format!("[commits]\n\"o/a\" = \"{long}\"\n"),
+            "o/a",
+        ),
+        (
+            "uppercase commit",
+            &format!("[commits]\n\"o/a\" = \"{upper}\"\n"),
+            "o/a",
+        ),
+        (
+            "non-hex commit",
+            &format!("[commits]\n\"o/a\" = \"{non_hex}\"\n"),
+            "o/a",
+        ),
+        ("non-string commit", "[commits]\n\"o/a\" = 123\n", "o/a"),
+    ];
+    for (label, content, needle) in cases {
+        let (code, out, err) = forge.test_commits(content);
+        assert_eq!(code, 2, "{label}: {out}{err}");
+        assert_eq!(out, "", "{label}");
+        assert_eq!(err.lines().count(), 1, "{label}: {err}");
+        assert!(err.contains(needle), "{label}: {err}");
+    }
+
+    // Only `test --commits <file.toml> <store>` is accepted.
+    let file = forge.dir.path().join("commits.toml");
+    std::fs::write(&file, format!("[commits]\n\"o/a\" = \"{valid}\"\n")).unwrap();
+    for bad_args in [
+        vec![
+            "plan",
+            "--commits",
+            file.to_str().unwrap(),
+            forge.store().to_str().unwrap(),
+        ],
+        vec![
+            "test",
+            "--commits",
+            file.to_str().unwrap(),
+            forge.store().to_str().unwrap(),
+            "extra",
+        ],
+        vec!["test", "--commits", file.to_str().unwrap()],
+    ] {
+        let (code, out, err) = forge.run_args(&bad_args);
+        assert_eq!(code, 2, "{bad_args:?}: {out}{err}");
+        assert_eq!(out, "", "{bad_args:?}");
+        assert!(err.contains("--commits <file.toml> <store>"), "{err}");
+    }
+}
+
+#[test]
+fn commits_file_ignores_repositories_outside_the_set() {
+    let mut forge = Forge::new();
+    forge.crate_("a", "pub fn one() {}\n", &[]);
+    forge.crate_("b", "pub fn go() { a::one() }\n", &["a"]);
+    // Outside the set: follows A's main and would break on A's candidate.
+    forge.crate_("outside", "pub fn go() { a::one() }\n", &["a"]);
+    let a_cand = forge.proposed(
+        "o/a",
+        "refs/heads/proposed",
+        &[("src/lib.rs", "pub fn two() {}\n")],
+    );
+    let b_cand = forge.proposed(
+        "o/b",
+        "refs/heads/proposed",
+        &[("src/lib.rs", "pub fn go() { a::two() }\n")],
+    );
+    let (code, out, err) = forge.test_commits(&format!(
+        "[commits]\n\"o/a\" = \"{a_cand}\"\n\"o/b\" = \"{b_cand}\"\n"
+    ));
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(has(&out, "ok o/a: passes with the change"), "{out}");
+    assert!(has(&out, "ok o/b: passes with the change"), "{out}");
+    assert!(!out.contains("outside"), "{out}");
+    assert!(!forge.store().join("o/outside.git").exists());
+    assert!(!forge.store().join("work/o/outside").exists());
 }

@@ -16,7 +16,7 @@ This letter holds the packages of the queue, each in a directory of one Cargo wo
 
 | Package | Kind | What |
 |---|---|---|
-| `cidq` | library and binary | `cidq land <sha40>`, `cidq land-remote <sha40>`, `cidq run`, `cidq waiting`, `cidq regen [--config <path>] [--list \| --check]`, `cidq qbatch <round> [--dry-classify \| --settle]`, `cidq qbatch --retry <name>…`, `cidq dependents plan\|test <repositories.json> <store> <change>...`, `cidq adopt [--dry-run]` |
+| `cidq` | library and binary | `cidq land <sha40>`, `cidq land-remote <sha40>`, `cidq run`, `cidq waiting`, `cidq regen [--config <path>] [--list \| --check]`, `cidq qbatch <round> [--dry-classify \| --settle]`, `cidq qbatch --retry <name>…`, `cidq dependents plan\|test <repositories.json> <store> <change>...`, `cidq dependents test --commits <file.toml> <store>`, `cidq adopt [--dry-run]` |
 | `cidqt` | library | the library behind `cidq waiting` (its waiting-ref age probe) and `cidq regen` (its declared generated-file regeneration) |
 | `cidqglass` | library and binary | `queue-break-glass` (the one manual path to main; standalone, depending on neither `cidq` nor `cidf`) |
 | `cfrgq` | library | the landing queue and read-only facts port of `cfrg` |
@@ -580,6 +580,28 @@ once.
 | `3` | not judged: a dependent or a changed repository could not be judged, a listed repository could not be read, or the test itself could not be set up |
 
 A lander takes only `0`.
+
+### `cidq dependents test --commits <file.toml> <store>`
+
+Tests a set of proposed commits against each other without a `<repositories.json>` or local checkouts, for a forge job
+that holds only a small TOML file. The file holds one table `[commits]` mapping `owner/name` to a 40-character
+lowercase hex commit id, and nothing else (an unknown key or table is refused):
+
+```toml
+[commits]
+"owner/first" = "0123456789abcdef0123456789abcdef01234567"
+"owner/second" = "fedcba9876543210fedcba9876543210fedcba98"
+```
+
+The listed repositories are exactly the entries of `[commits]`: nothing outside the set is asked, read or tested. Each
+commit is fetched by its id from the forge into a copy of its own below `<store>/commits/`, and then stands as that repository's candidate while the rest of `cidq dependents test` runs unchanged. Every
+repository in the set is tested even when another one is red, and nothing is pushed or landed.
+
+The exit codes follow the table above: `0` when every repository passes against the set's candidates; `1` when any
+repository is broken by the change (worst exit code wins); `2` on wrong usage, a missing `QUEUE_FORGE`, an unreadable
+or unparseable file, an unknown key or table, an empty `[commits]` table, a name that is not `owner/name`, a duplicate
+name, or a commit that is not 40 lowercase hex characters; `3` when a commit is missing on the forge or a fetch fails
+(printing `NOT JUDGED` with the repository and commit) or when any repository cannot be judged.
 
 ## `queue-break-glass [--forge URL] [--repo OWNER/NAME] [--user NAME] [--token-sops FILE] [--log FILE] [--config FILE] -- COMMAND...`
 

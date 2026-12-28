@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 
 const PREFIX: &str = "dependents";
-const USAGE: &str = "usage: cidq dependents plan|test <repositories.json> <store> <owner/name>[=<git dir>@<revision>]...";
+const USAGE: &str = "usage: cidq dependents plan|test <repositories.json> <store> <owner/name>[=<git dir>@<revision>]... | cidq dependents test --commits <file.toml> <store>";
 
 /// One changed repository. Without a candidate the question is only who uses it. With one, the candidate is what
 /// stands in the place of that repository's main: the whole override of a run is a list of these.
@@ -77,6 +77,48 @@ fn listed(path: &Path) -> Result<BTreeSet<Repo>, String> {
         .keys()
         .map(|key| Repo::parse(key).ok_or_else(|| format!("`{key}` is not owner/name")))
         .collect()
+}
+
+fn is_sha40(text: &str) -> bool {
+    text.len() == 40
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The commits of a `--commits` file: one table `[commits]` mapping `owner/name` to a 40-character lowercase hex
+/// commit id, and nothing else.
+fn commits(path: &Path) -> Result<BTreeMap<Repo, String>, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let mut table: toml::Table =
+        toml::from_str(&text).map_err(|error| error.message().to_owned())?;
+    if let Some(unknown) = table.keys().find(|key| key.as_str() != "commits") {
+        return Err(format!("unknown key `{unknown}`"));
+    }
+    let Some(value) = table.remove("commits") else {
+        return Err("no table `commits`".to_owned());
+    };
+    let toml::Value::Table(entries) = value else {
+        return Err("`commits` is not a table".to_owned());
+    };
+    if entries.is_empty() {
+        return Err("`commits` has no entry".to_owned());
+    }
+    let mut found = BTreeMap::new();
+    for (key, value) in entries {
+        let Some(repo) = Repo::parse(&key) else {
+            return Err(format!("`{key}` is not owner/name"));
+        };
+        let Some(sha) = value.as_str().filter(|sha| is_sha40(sha)) else {
+            return Err(format!(
+                "`{key}`: commit is not 40 lowercase hex characters"
+            ));
+        };
+        if found.insert(repo, sha.to_owned()).is_some() {
+            return Err(format!("`{key}` is named twice"));
+        }
+    }
+    Ok(found)
 }
 
 /// What was read of the forge.
@@ -272,6 +314,21 @@ pub fn run(
         let _ = writeln!(stderr, "{line}");
         2
     };
+    if args.get(1).map(String::as_str) == Some("--commits") {
+        let [word, _, commits_file, root] = args else {
+            return wrong(stderr, USAGE.to_owned());
+        };
+        if word != "test" {
+            return wrong(stderr, USAGE.to_owned());
+        }
+        return run_commits(
+            Path::new(commits_file),
+            Path::new(root),
+            env,
+            stdout,
+            stderr,
+        );
+    }
     let [word, declaration, root, changed @ ..] = args else {
         return wrong(stderr, USAGE.to_owned());
     };
@@ -316,11 +373,83 @@ pub fn run(
     }
     let store = Store::new(Path::new(root), &forge);
     let fleet = read_fleet(&store, &all);
-    let done = survey(&store, &fleet, &changes, &graph::host(&forge)).and_then(|plan| {
+    run_survey(&store, &fleet, &changes, &forge, test, env, stdout, stderr)
+}
+
+fn run_commits(
+    commits_file: &Path,
+    root: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let wrong = |stderr: &mut dyn Write, line: String| {
+        let _ = writeln!(stderr, "{line}");
+        2
+    };
+    let Some(forge) = env("QUEUE_FORGE").filter(|value| !value.is_empty()) else {
+        return wrong(
+            stderr,
+            format!("{PREFIX}: QUEUE_FORGE: parameter null or not set"),
+        );
+    };
+    let entries = match commits(commits_file) {
+        Ok(entries) => entries,
+        Err(error) => {
+            let line = format!("{PREFIX}: {}: {error}", commits_file.display())
+                .replace(char::is_control, "?");
+            return wrong(stderr, line);
+        }
+    };
+    let all: BTreeSet<Repo> = entries.keys().cloned().collect();
+    let store = Store::new(root, &forge);
+    let fleet = read_fleet(&store, &all);
+    let wanted: Vec<(&Repo, &String)> = entries.iter().collect();
+    let fetched = at_once(&wanted, |(repo, commit)| {
+        if let Some(error) = fleet.unread.get(*repo) {
+            return Err(error.clone());
+        }
+        store.fetch_commit(repo, commit)
+    });
+    let mut changes = Vec::with_capacity(wanted.len());
+    let mut failed = Vec::new();
+    for ((repo, commit), result) in wanted.into_iter().zip(fetched) {
+        match result {
+            Ok(git_dir) => changes.push(Change {
+                repo: repo.clone(),
+                candidate: Some(Revision {
+                    git_dir,
+                    revision: commit.clone(),
+                }),
+            }),
+            Err(error) => failed.push(format!("NOT JUDGED {repo}: {commit}: {error}")),
+        }
+    }
+    if !failed.is_empty() {
+        if let Err(error) = print(stdout, &failed) {
+            let _ = writeln!(stderr, "{PREFIX}: {error}");
+        }
+        return NOT_JUDGED;
+    }
+    run_survey(&store, &fleet, &changes, &forge, true, env, stdout, stderr)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_survey(
+    store: &Store,
+    fleet: &Fleet,
+    changes: &[Change],
+    forge: &str,
+    test: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let done = survey(store, fleet, changes, &graph::host(forge)).and_then(|plan| {
         print(stdout, &plan.lines)?;
         if test {
             Ok(
-                match trial::run(&store, &fleet, &changes, &plan, env, stdout)? {
+                match trial::run(store, fleet, changes, &plan, env, stdout)? {
                     trial::Verdict::Passed => 0,
                     trial::Verdict::Broken => 1,
                     trial::Verdict::NotJudged => NOT_JUDGED,
