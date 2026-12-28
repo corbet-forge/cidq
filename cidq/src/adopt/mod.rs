@@ -18,6 +18,7 @@ use crate::gitproc::Git;
 use check::{app_of, Change};
 use outside::{DigestError, Forge, Kustomization, Proposal, World};
 use rules::{Backup, Bot, Job, Rules};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -283,6 +284,15 @@ enum Hold {
     Fault(String),
 }
 
+/// The record of a push nobody knows the end of.
+struct Undecided {
+    sha: String,
+    /// The main it was pushed on.
+    base: String,
+    /// The Kustomizations to watch once it is on main.
+    owners: Vec<String>,
+}
+
 enum Land {
     Pushed(String),
     Moved,
@@ -482,9 +492,9 @@ impl Run<'_> {
     }
 
     /// The adoption a former run left unfinished: watched to its end if its commit reached main, forgotten if main went
-    /// elsewhere. Undecided, it comes back as (commit, base): the push may still arrive, so that commit is the only one
-    /// that may be pushed until main moves, and only after every check of its proposal passed again.
-    fn resume(&self) -> Result<Option<(String, String)>, Outcome> {
+    /// elsewhere. Undecided, its record comes back: the push may still arrive, so that commit is the only one that
+    /// may be pushed until main moves, and only after every check of its proposal passed again.
+    fn resume(&self) -> Result<Option<Undecided>, Outcome> {
         let path = self.file("applying");
         match path.symlink_metadata() {
             Ok(m) if m.is_file() => {}
@@ -521,7 +531,7 @@ impl Run<'_> {
         match self.settle(&sha, &base) {
             Ok(Push::Landed) => self.watch(&sha, &owners).map(|()| None),
             Ok(Push::Moved) => Ok(None),
-            Ok(Push::Undecided) => Ok(Some((sha, base))),
+            Ok(Push::Undecided) => Ok(Some(Undecided { sha, base, owners })),
             Err(e) => {
                 eprintln!("adopt: {e}");
                 Err(Outcome::Fault)
@@ -708,7 +718,7 @@ impl Run<'_> {
                 Ok(m) => m,
                 Err(e) => return fault(e),
             };
-            if undecided.as_ref().is_some_and(|(_, base)| *base != main) {
+            if undecided.as_ref().is_some_and(|u| u.base != main) {
                 continue;
             }
             // A signature on top of a commit nobody signed would make that commit's content deployable.
@@ -785,21 +795,25 @@ impl Run<'_> {
                     ));
                     continue;
                 }
-                let again = undecided.as_ref().map(|(sha, _)| sha.as_str());
-                if let Some(sha) = again {
-                    match self.is_commit_of(sha, p, &change) {
-                        Ok(true) => {}
-                        Ok(false) => {
+                let ids: Vec<String> = owners.iter().map(|k| k.id.clone()).collect();
+                let again = undecided.as_ref().map(|u| u.sha.as_str());
+                if let Some(u) = &undecided {
+                    // Whoever owned the files when the commit was first pushed is watched: other owners now, and the
+                    // record would name them while the first push may still arrive.
+                    let same_owners = ids.iter().collect::<BTreeSet<_>>()
+                        == u.owners.iter().collect::<BTreeSet<_>>();
+                    match self.is_commit_of(&u.sha, p, &change) {
+                        Ok(true) if same_owners => {}
+                        Ok(_) => {
                             say(&format!(
-                                "#{} waits: the push of {sha} is undecided until main moves",
-                                p.number
+                                "#{} waits: the push of {} is undecided until main moves",
+                                p.number, u.sha
                             ));
                             continue;
                         }
                         Err(e) => return fault(e),
                     }
                 }
-                let ids: Vec<String> = owners.iter().map(|k| k.id.clone()).collect();
                 match self.land(p, &main, &change, &owners, again) {
                     Ok(Land::Pushed(sha)) => {
                         for file in &change.cronjobs {

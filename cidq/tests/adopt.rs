@@ -1661,7 +1661,12 @@ fn leased_push_handles_landed_moved_and_undecided_in_land_and_resume() {
     // While a push is undecided and the way to main is open again, nothing is pushed unless every check of that very
     // proposal passes again, and the record stays.
     type Spoil = fn(&mut Case);
-    let spoilt: [(&str, Outcome, Spoil); 6] = [
+    let spoilt: [(&str, Outcome, Spoil); 7] = [
+        ("other owners than the record names", Outcome::Done, |c| {
+            let path = c.settings.state.join("applying");
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, text.replace("ns/a", "ns/z")).unwrap();
+        }),
         ("a dry run", Outcome::Done, |c| c.settings.dry_run = true),
         ("a withdrawn proposal", Outcome::Done, |c| {
             c.fake.proposals.borrow_mut().clear()
@@ -1684,13 +1689,14 @@ fn leased_push_handles_landed_moved_and_undecided_in_land_and_resume() {
         }),
     ];
     for (what, outcome, spoil) in spoilt {
-        let (mut c, block, recorded) = make_undecided();
+        let (mut c, block, _) = make_undecided();
         std::fs::remove_file(&block).unwrap();
         spoil(&mut c);
+        let before = std::fs::read(c.settings.state.join("applying")).unwrap();
         assert_eq!(run(&c), outcome, "{what}");
         assert_eq!(main_of(&c), c.fake.first_main, "{what}: main moved");
-        let text = std::fs::read_to_string(c.settings.state.join("applying")).unwrap();
-        assert!(text.starts_with(&recorded), "{what}: {text}");
+        let after = std::fs::read(c.settings.state.join("applying")).unwrap();
+        assert_eq!(after, before, "{what}: the record changed");
     }
 }
 
