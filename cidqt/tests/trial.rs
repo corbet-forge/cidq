@@ -236,6 +236,12 @@ impl Forge {
         named.exists().then(|| named.display().to_string())
     }
 
+    /// The cache folder of a runner, where a test made one.
+    fn cache_root(&self) -> Option<String> {
+        let root = self.dir.path().join("cache");
+        root.exists().then(|| root.display().to_string())
+    }
+
     fn run_args(&self, args: &[&str]) -> (i32, String, String) {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         let forge = format!("file://{}", self.dir.path().join("forge").display());
@@ -249,6 +255,7 @@ impl Forge {
             "PATH" => Some(path.clone()),
             "CARGO_HOME" => Some(self.cargo_home()),
             "CCID_BIN" => self.ccid_bin(),
+            "CI_CACHE_ROOT" => self.cache_root(),
             _ => None,
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -293,6 +300,7 @@ impl Forge {
             "PATH" => Some(path.clone()),
             "CARGO_HOME" => Some(self.cargo_home()),
             "CCID_BIN" => self.ccid_bin(),
+            "CI_CACHE_ROOT" => self.cache_root(),
             _ => None,
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -944,7 +952,7 @@ fn commits_file_refusals_exit_two_with_one_line() {
         assert!(err.contains(needle), "{label}: {err}");
     }
 
-    // Only `test --commits <file.toml> <store>` is accepted.
+    // Only `test --commits <file.toml> [<store>]` is accepted.
     let file = forge.dir.path().join("commits.toml");
     std::fs::write(&file, format!("[commits]\n\"o/a\" = \"{valid}\"\n")).unwrap();
     for bad_args in [
@@ -961,13 +969,58 @@ fn commits_file_refusals_exit_two_with_one_line() {
             forge.store().to_str().unwrap(),
             "extra",
         ],
-        vec!["test", "--commits", file.to_str().unwrap()],
+        vec!["test", "--commits"],
     ] {
         let (code, out, err) = forge.run_args(&bad_args);
         assert_eq!(code, 2, "{bad_args:?}: {out}{err}");
         assert_eq!(out, "", "{bad_args:?}");
-        assert!(err.contains("--commits <file.toml> <store>"), "{err}");
+        assert!(err.contains("--commits <file.toml> [<store>]"), "{err}");
     }
+
+    // Without a store the runner's cache folder is needed.
+    let (code, out, err) = forge.run_args(&["test", "--commits", file.to_str().unwrap()]);
+    assert_eq!((code, out.as_str()), (2, ""), "{err}");
+    assert!(err.contains("CI_CACHE_ROOT"), "{err}");
+}
+
+/// Without a store a set has a folder of its own in the runner's build output. Its name has the shape the runner's
+/// cleaner takes away when unused, and a run holds the lock by which that cleaner and a second run leave it alone.
+#[test]
+fn commits_file_without_a_store_uses_a_held_folder_of_the_runner() {
+    let mut forge = Forge::new();
+    forge.crate_("p", "pub fn one() {}\n", &[]);
+    let base = git(&forge.work("o/p"), &["rev-parse", "HEAD"]);
+    let targets = forge.dir.path().join("cache/targets");
+    std::fs::create_dir_all(&targets).unwrap();
+    let file = forge.dir.path().join("commits.toml");
+    std::fs::write(&file, format!("[commits]\n\"o/p\" = \"{base}\"\n")).unwrap();
+    let args = ["test", "--commits", file.to_str().unwrap()];
+    let (code, out, err) = forge.run_args(&args);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!err.contains("waiting"), "{err}");
+    let folders: Vec<PathBuf> = std::fs::read_dir(&targets)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let [folder] = folders.as_slice() else {
+        panic!("one folder for one set: {folders:?}")
+    };
+    let name = folder.file_name().unwrap().to_str().unwrap();
+    let digest = name.strip_prefix("commit-set-").unwrap();
+    assert_eq!(digest.len(), 64, "{name}");
+    assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+
+    let held = std::fs::File::open(folder.join(".ccid/lock")).unwrap();
+    held.lock().unwrap();
+    std::thread::scope(|scope| {
+        let second = scope.spawn(|| forge.run_args(&args));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!second.is_finished(), "the second run did not wait");
+        held.unlock().unwrap();
+        let (code, out, err) = second.join().unwrap();
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(err.contains("waiting: another run uses"), "{err}");
+    });
 }
 
 #[test]

@@ -16,7 +16,7 @@ This letter holds the packages of the queue, each in a directory of one Cargo wo
 
 | Package | Kind | What |
 |---|---|---|
-| `cidq` | library and binary | `cidq land <sha40>`, `cidq land-remote <sha40>`, `cidq run`, `cidq waiting`, `cidq regen [--config <path>] [--list \| --check]`, `cidq qbatch <round> [--dry-classify \| --settle]`, `cidq qbatch --retry <name>…`, `cidq dependents plan\|test <repositories.json> <store> <change>...`, `cidq dependents test --commits <file.toml> <store>`, `cidq adopt [--dry-run]` |
+| `cidq` | library and binary | `cidq land <sha40>`, `cidq land-remote <sha40>`, `cidq run`, `cidq waiting`, `cidq regen [--config <path>] [--list \| --check]`, `cidq qbatch <round> [--dry-classify \| --settle]`, `cidq qbatch --retry <name>…`, `cidq dependents plan\|test <repositories.json> <store> <change>...`, `cidq dependents test --commits <file.toml> [<store>]`, `cidq adopt [--dry-run]` |
 | `cidqt` | library | the library behind `cidq waiting` (its waiting-ref age probe) and `cidq regen` (its declared generated-file regeneration) |
 | `cidqglass` | library and binary | `queue-break-glass` (the one manual path to main; standalone, depending on neither `cidq` nor `cidf`) |
 | `cfrgq` | library | the landing queue and read-only facts port of `cfrg` |
@@ -581,7 +581,7 @@ once.
 
 A lander takes only `0`.
 
-### `cidq dependents test --commits <file.toml> <store>`
+### `cidq dependents test --commits <file.toml> [<store>]`
 
 Tests a set of proposed commits against each other without a `<repositories.json>` or local checkouts, for a forge job
 that holds only a small TOML file. The file holds one table `[commits]` mapping `owner/name` to a 40-character
@@ -596,6 +596,27 @@ lowercase hex commit id, and nothing else (an unknown key or table is refused):
 The listed repositories are exactly the entries of `[commits]`: nothing outside the set is asked, read or tested. Each
 commit is fetched by its id from the forge into a copy of its own below `<store>/commits/`, and then stands as that repository's candidate while the rest of `cidq dependents test` runs unchanged. Every
 repository in the set is tested even when another one is red, and nothing is pushed or landed.
+
+Without `<store>` the set has a folder of its own in the runner's build output,
+`$CI_CACHE_ROOT/targets/commit-set-<sha256 of the repositories' names>`: the next run of the same set builds on it, and
+the runner's cleaner removes it once it has not been used for a while. Every run holds `<store>/.ccid/lock`; another run
+with the same store waits for it. As a check of a forge job, started by hand:
+
+```toml
+[checks.commit-set]
+kind = "commands"
+commands = [["env", "QUEUE_FORGE=https://git.corbet.ch", "cidq", "dependents", "test", "--commits", ".ci/commits.toml"]]
+fleet = true
+cache = false # the answer depends on the commits of the other repositories
+
+[jobs.commit-set]
+scheduler = "forgejo"
+runs_on = "linux"
+checks = ["commit-set"]
+workflow = "commit-set"
+command = ["ccid:run-declared-checks"]
+events = ["manual"]
+```
 
 The exit codes follow the table above: `0` when every repository passes against the set's candidates; `1` when any
 repository is broken by the change (worst exit code wins); `2` on wrong usage, a missing `QUEUE_FORGE`, an unreadable

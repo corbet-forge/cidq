@@ -17,14 +17,17 @@ mod trial;
 pub use graph::{Graph, Spec, Use};
 pub use store::{Repo, Store};
 
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::SystemTime;
 
 const PREFIX: &str = "dependents";
-const USAGE: &str = "usage: cidq dependents plan|test <repositories.json> <store> <owner/name>[=<git dir>@<revision>]... | cidq dependents test --commits <file.toml> <store>";
+const USAGE: &str = "usage: cidq dependents plan|test <repositories.json> <store> <owner/name>[=<git dir>@<revision>]... | cidq dependents test --commits <file.toml> [<store>]";
 
 /// One changed repository. Without a candidate the question is only who uses it. With one, the candidate is what
 /// stands in the place of that repository's main: the whole override of a run is a list of these.
@@ -315,19 +318,12 @@ pub fn run(
         2
     };
     if args.get(1).map(String::as_str) == Some("--commits") {
-        let [word, _, commits_file, root] = args else {
-            return wrong(stderr, USAGE.to_owned());
+        let (commits_file, root) = match args {
+            [word, _, file, root] if word == "test" => (file, Some(Path::new(root))),
+            [word, _, file] if word == "test" => (file, None),
+            _ => return wrong(stderr, USAGE.to_owned()),
         };
-        if word != "test" {
-            return wrong(stderr, USAGE.to_owned());
-        }
-        return run_commits(
-            Path::new(commits_file),
-            Path::new(root),
-            env,
-            stdout,
-            stderr,
-        );
+        return run_commits(Path::new(commits_file), root, env, stdout, stderr);
     }
     let [word, declaration, root, changed @ ..] = args else {
         return wrong(stderr, USAGE.to_owned());
@@ -376,9 +372,47 @@ pub fn run(
     run_survey(&store, &fleet, &changes, &forge, test, env, stdout, stderr)
 }
 
+/// The store of a set nobody named one for: a folder of the runner's build output, one for each set of repositories.
+/// The name has the shape of ccid's own target folders, so the runner's cleaner takes it away once no run has used it
+/// for as long as it keeps those.
+fn store_of(repos: &BTreeSet<Repo>, cache_root: &str) -> PathBuf {
+    let mut names = Sha256::new();
+    for repo in repos {
+        names.update(repo.to_string());
+        names.update("\n");
+    }
+    let digest = names.finalize();
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    Path::new(cache_root)
+        .join("targets")
+        .join(format!("commit-set-{hex}"))
+}
+
+/// Hold a store for one run; another run with the same store waits here. The file is the one ccid holds in a target
+/// folder it builds in: the runner's cleaner leaves a folder alone while it is held, and reads its age as the last use.
+fn hold(root: &Path, stderr: &mut dyn Write) -> std::io::Result<File> {
+    let folder = root.join(".ccid");
+    std::fs::create_dir_all(&folder)?;
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(folder.join("lock"))?;
+    if file.try_lock().is_err() {
+        let _ = writeln!(
+            stderr,
+            "{PREFIX}: waiting: another run uses {}",
+            root.display()
+        );
+        file.lock()?;
+    }
+    file.set_modified(SystemTime::now())?;
+    Ok(file)
+}
+
 fn run_commits(
     commits_file: &Path,
-    root: &Path,
+    root: Option<&Path>,
     env: &dyn Fn(&str) -> Option<String>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
@@ -402,7 +436,24 @@ fn run_commits(
         }
     };
     let all: BTreeSet<Repo> = entries.keys().cloned().collect();
-    let store = Store::new(root, &forge);
+    let root = match (root, env("CI_CACHE_ROOT").filter(|value| !value.is_empty())) {
+        (Some(root), _) => root.to_owned(),
+        (None, Some(cache_root)) => store_of(&all, &cache_root),
+        (None, None) => {
+            return wrong(
+                stderr,
+                format!("{PREFIX}: no <store> is given and CI_CACHE_ROOT is not set"),
+            );
+        }
+    };
+    let _held = match hold(&root, stderr) {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = writeln!(stderr, "{PREFIX}: {}: {error}", root.display());
+            return NOT_JUDGED;
+        }
+    };
+    let store = Store::new(&root, &forge);
     let fleet = read_fleet(&store, &all);
     let wanted: Vec<(&Repo, &String)> = entries.iter().collect();
     let fetched = at_once(&wanted, |(repo, commit)| {
