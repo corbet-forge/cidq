@@ -622,6 +622,27 @@ impl<'a> Trial<'a> {
         }
     }
 
+    /// The `ccid` to call: the one `CCID_BIN` names, else the one of the `PATH`, else the one which runs this program as
+    /// a check. A runner fetches `ccid` by digest to a path of its own, so inside a job the `PATH` holds none, and ccid
+    /// 0.1.14 names itself (`CCID_BIN`) only to a few of its checks.
+    fn ccid(&self) -> PathBuf {
+        if let Some(named) = (self.env)("CCID_BIN").filter(|path| !path.is_empty()) {
+            return named.into();
+        }
+        let on_path = (self.env)("PATH").is_some_and(|path| {
+            std::env::split_paths(&path).any(|folder| folder.join("ccid").is_file())
+        });
+        if !on_path {
+            let parent = format!("/proc/{}/exe", std::os::unix::process::parent_id());
+            if let Ok(running) = std::fs::read_link(parent) {
+                if running.file_name().is_some_and(|name| name == "ccid") {
+                    return running;
+                }
+            }
+        }
+        "ccid".into()
+    }
+
     /// Run one job in the checkout as CI runs it; a run killed by signal 9 is made once more. The output of each call
     /// is added to `log`, which lies at `path`.
     fn job(
@@ -637,7 +658,7 @@ impl<'a> Trial<'a> {
         let owner = slug.split_once('/').map_or("", |(owner, _)| owner);
         let mut again = true;
         loop {
-            let mut command = Command::new("ccid");
+            let mut command = Command::new(self.ccid());
             command.current_dir(dir);
             self.configure(&mut command, repo, candidates)?;
             command

@@ -545,9 +545,9 @@ The candidates reach a build through git's address override: a mirror below the 
 repositories, and of the dependents on the way to them, are moved with `cargo update`. A dependent whose locks then
 hold no package of the change is skipped; one which holds such a package from another address is not judged. Each job of `[verdict] jobs` in `.ci/ccid.toml`, else
 `verify`, is run as its CI runs it (`ccid job-run --local`: the job's command, environment and tools, and the comparison
-of generated adapters). Events the job declares are not asked; what these jobs do not build is not tested. `ccid`,
-`cargo` and `git` are taken from `PATH`; `ccid` needs the fleet data named by `CCID_FLEET_FILE` where a repository
-floats dependencies.
+of generated adapters). Events the job declares are not asked; what these jobs do not build is not tested. `cargo` and
+`git` are taken from `PATH`. `ccid` is the program `CCID_BIN` names, else the one on `PATH`, else the `ccid` which runs
+this command as a check; it needs the fleet data named by `CCID_FLEET_FILE` where a repository floats dependencies.
 
 The store keeps one checkout with its build output per repository, `work/<owner>/<name>`, for the next run. A run first
 removes the checkouts of repositories which take nothing from another one any more; only below `work/`, and only those

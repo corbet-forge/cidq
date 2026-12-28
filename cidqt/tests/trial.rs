@@ -230,6 +230,12 @@ impl Forge {
         ])
     }
 
+    /// The program a check of ccid is told to use, where a test put one there.
+    fn ccid_bin(&self) -> Option<String> {
+        let named = self.dir.path().join("named-ccid");
+        named.exists().then(|| named.display().to_string())
+    }
+
     fn run_args(&self, args: &[&str]) -> (i32, String, String) {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         let forge = format!("file://{}", self.dir.path().join("forge").display());
@@ -242,6 +248,7 @@ impl Forge {
             "QUEUE_FORGE" => Some(forge.clone()),
             "PATH" => Some(path.clone()),
             "CARGO_HOME" => Some(self.cargo_home()),
+            "CCID_BIN" => self.ccid_bin(),
             _ => None,
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -285,6 +292,7 @@ impl Forge {
             "QUEUE_FORGE" => Some(forge.clone()),
             "PATH" => Some(path.clone()),
             "CARGO_HOME" => Some(self.cargo_home()),
+            "CCID_BIN" => self.ccid_bin(),
             _ => None,
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -567,6 +575,19 @@ if [ -e .ci/lint-red ]; then echo 'ccid: check lint failed: lint' >&2; exit 1; f
     let (change, _) = forge.candidate("o/p", &[("src/lib.rs", "pub fn two() {}\n")]);
     let (code, out, err) = forge.test(&[&change]);
     assert_ne!(code, 0, "the change broke the build of first: {out}{err}");
+}
+
+/// Inside a check of ccid no `ccid` need be on the PATH: the one `CCID_BIN` names is used.
+#[test]
+fn the_ccid_named_by_the_environment_is_used() {
+    let mut forge = Forge::new();
+    forge.crate_("p", "pub fn one() {}\n", &[]);
+    let bin = forge.dir.path().join("bin/ccid");
+    std::fs::copy(&bin, forge.dir.path().join("named-ccid")).unwrap();
+    std::fs::write(&bin, "#!/bin/sh\necho the wrong ccid >&2\nexit 2\n").unwrap();
+    let (change, _) = forge.candidate("o/p", &[("src/lib.rs", "pub fn two() {}\n")]);
+    let (code, out, err) = forge.test(&[&change]);
+    assert_eq!(code, 0, "{out}{err}");
 }
 
 const CHECKS: &str = "[jobs.verify]\nchecks = [\"lint\", \"build\", \"docs\"]\ncommand = [\"ccid:run-declared-checks\"]\n";
