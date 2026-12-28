@@ -16,7 +16,7 @@ pub mod state;
 
 use crate::gitproc::Git;
 use check::{app_of, Change};
-use outside::{Forge, Kustomization, Proposal, World};
+use outside::{DigestError, Forge, Kustomization, Proposal, World};
 use rules::{Backup, Bot, Job, Rules};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -205,6 +205,18 @@ fn is_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Whether `ancestor` is an ancestor of `descendant`: `Ok(true)` (git 0), `Ok(false)` (git 1),
+/// or `Err` for any other exit code (including a missing commit object).
+fn is_ancestor(git: &Git, ancestor: &str, descendant: &str) -> Result<bool, String> {
+    match git.run_silent(&["merge-base", "--is-ancestor", ancestor, descendant]) {
+        0 => Ok(true),
+        1 => Ok(false),
+        rc => Err(format!(
+            "cannot tell whether {ancestor} is on {descendant} (git merge-base exited {rc})"
+        )),
+    }
+}
+
 /// The commit a revision of Flux names (`green@sha1:<40 hex>`).
 fn commit_of(revision: &str) -> Option<&str> {
     revision
@@ -277,6 +289,17 @@ enum Land {
     Off,
 }
 
+enum Push {
+    Landed,
+    Moved,
+    Undecided,
+}
+
+enum Settled {
+    Landed,
+    Moved,
+}
+
 struct Run<'a> {
     settings: &'a Settings,
     world: &'a dyn World,
@@ -314,15 +337,62 @@ impl Run<'_> {
     }
 
     fn stop(&self, why: &str) -> Outcome {
+        let stopped = self.file("stopped");
+        let part = stopped.with_extension("part");
         eprintln!(
             "adopt: STOPPED: {why}. Nothing is taken back. Remove {} to go on.",
-            self.file("stopped").display()
+            stopped.display()
         );
-        if std::fs::write(self.file("stopped"), format!("{why}\n")).is_err() {
+        // Remove `applying` only after `stopped` is safely written so removing `stopped` lets the next run start afresh.
+        if std::fs::write(&part, format!("{why}\n"))
+            .and_then(|()| std::fs::rename(&part, &stopped))
+            .is_err()
+        {
+            let _ = std::fs::remove_file(&part);
             eprintln!("adopt: cannot write the stop file");
+        } else if let Err(e) = std::fs::remove_file(self.file("applying")) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("adopt: cannot remove the applying file: {e}");
+            }
         }
         self.metrics(true);
         Outcome::Stopped
+    }
+
+    /// Decide the fate of a leased push of `sha` onto `base` against a freshly fetched `main`.
+    /// Removes `applying` only when `main` has moved past `base` without taking `sha`.
+    fn settle(&self, sha: &str, base: &str) -> Result<Push, String> {
+        let now = self.main()?;
+        if is_ancestor(&self.git, sha, "refs/heads/main")? {
+            return Ok(Push::Landed);
+        }
+        if now != base {
+            std::fs::remove_file(self.file("applying"))
+                .map_err(|e| format!("cannot remove the applying file: {e}"))?;
+            return Ok(Push::Moved);
+        }
+        Ok(Push::Undecided)
+    }
+
+    /// Push `sha` with a lease on `base` and settle the outcome by the three rules.
+    /// Keeps `applying` and returns an error if the push stays undecided.
+    fn push_leased(&self, sha: &str, base: &str) -> Result<Settled, String> {
+        let lease = format!("--force-with-lease=refs/heads/main:{base}");
+        let target = format!("{sha}:refs/heads/main");
+        if self
+            .git
+            .run(&["push", "-q", &lease, &self.settings.url, &target])
+            == 0
+        {
+            return Ok(Settled::Landed);
+        }
+        match self.settle(sha, base)? {
+            Push::Landed => Ok(Settled::Landed),
+            Push::Moved => Ok(Settled::Moved),
+            Push::Undecided => Err(format!(
+                "push of {sha} is undecided: main is still {base}; keeping applying"
+            )),
+        }
     }
 
     fn main(&self) -> Result<String, String> {
@@ -363,11 +433,13 @@ impl Run<'_> {
                 if k.ready == Some(false) {
                     return Err(self.stop(&format!("{sha}: {id} is not ready after it")));
                 }
-                let holds_ours = commit_of(&k.revision).is_some_and(|applied| {
-                    self.git
-                        .run_silent(&["merge-base", "--is-ancestor", sha, applied])
-                        == 0
-                });
+                let holds_ours = match commit_of(&k.revision) {
+                    Some(applied) => is_ancestor(&self.git, sha, applied).map_err(|e| {
+                        eprintln!("adopt: {e}");
+                        Outcome::Fault
+                    })?,
+                    None => false,
+                };
                 if k.ready != Some(true) || !holds_ours {
                     waiting.push(id.as_str());
                 }
@@ -420,31 +492,45 @@ impl Run<'_> {
         })?;
         let mut lines = text.lines();
         let sha = lines.next().unwrap_or_default().to_owned();
+        let base = lines.next().unwrap_or_default().to_owned();
         let owners: Vec<String> = lines.map(str::to_owned).collect();
         if !is_sha(&sha)
+            || !is_sha(&base)
             || owners.is_empty()
             || owners.iter().any(|o| o.trim().is_empty() || o.trim() != o)
         {
             eprintln!("adopt: the applying file is damaged");
             return Err(Outcome::Fault);
         }
-        self.main().map_err(|e| {
-            eprintln!("adopt: {e}");
-            Outcome::Fault
-        })?;
-        if !self.git.succeeds_quietly(&format!("{sha}^{{commit}}"))
-            || self
-                .git
-                .run_silent(&["merge-base", "--is-ancestor", &sha, "refs/heads/main"])
-                != 0
-        {
-            // the push never happened
-            return std::fs::remove_file(&path).map_err(|e| {
-                eprintln!("adopt: cannot remove the applying file: {e}");
-                Outcome::Fault
-            });
+        match self.settle(&sha, &base) {
+            Ok(Push::Landed) => self.watch(&sha, &owners),
+            Ok(Push::Moved) => Ok(()),
+            Ok(Push::Undecided) => {
+                match self.switched_off() {
+                    Ok(true) => {
+                        say("switched off (the off file)");
+                        return Err(Outcome::Done);
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("adopt: {e}");
+                        return Err(Outcome::Fault);
+                    }
+                }
+                match self.push_leased(&sha, &base) {
+                    Ok(Settled::Landed) => self.watch(&sha, &owners),
+                    Ok(Settled::Moved) => Ok(()),
+                    Err(e) => {
+                        eprintln!("adopt: {e}");
+                        Err(Outcome::Fault)
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("adopt: {e}");
+                Err(Outcome::Fault)
+            }
         }
-        self.watch(&sha, &owners)
     }
 
     /// Every check of one proposal.
@@ -459,15 +545,27 @@ impl Run<'_> {
         let statuses = self.forge.statuses(&p.head).map_err(Hold::Fault)?;
         green(&statuses, &rules.proposal_contexts, &rules.ignored_contexts)
             .map_err(Hold::Refused)?;
-        let spec = format!("+refs/heads/{}:refs/remotes/proposal", p.branch);
+        let branch_ref = format!("refs/heads/{}", p.branch);
+        let spec = format!("+{branch_ref}:refs/remotes/proposal");
         if self
             .git
             .run(&["fetch", "-q", "--no-tags", &self.settings.url, &spec])
             != 0
         {
-            return Err(Hold::Refused("cannot fetch the branch".into()));
+            // Exit 2 means the forge answered that the branch is gone; any other result is an outage.
+            let rc =
+                self.git
+                    .run_silent(&["ls-remote", "--exit-code", &self.settings.url, &branch_ref]);
+            return Err(if rc == 2 {
+                Hold::Refused("the branch is gone".into())
+            } else {
+                Hold::Fault("cannot fetch the branch".into())
+            });
         }
-        let (_, tip) = self.git.capture(&["rev-parse", "refs/remotes/proposal"]);
+        let (rc, tip) = self.git.capture(&["rev-parse", "refs/remotes/proposal"]);
+        if rc != 0 {
+            return Err(Hold::Fault("cannot read the fetched branch".into()));
+        }
         if tip.trim() != p.head {
             return Err(Hold::Refused("the branch moved".into()));
         }
@@ -478,7 +576,10 @@ impl Run<'_> {
             let found = self
                 .world
                 .digest(&image.name, &image.tag)
-                .map_err(Hold::Refused)?;
+                .map_err(|e| match e {
+                    DigestError::Missing(why) => Hold::Refused(why),
+                    DigestError::Fault(why) => Hold::Fault(why),
+                })?;
             if found != image.digest {
                 return Err(Hold::Refused(format!(
                     "{}:{} is {found} at the registry, the proposal says {}",
@@ -522,7 +623,7 @@ impl Run<'_> {
         if self.switched_off()? {
             return Ok(Land::Off);
         }
-        let mut applying = format!("{sha}\n");
+        let mut applying = format!("{sha}\n{main}\n");
         for k in owners {
             applying.push_str(&format!("{}\n", k.id));
         }
@@ -531,34 +632,17 @@ impl Run<'_> {
         std::fs::write(&part, applying)
             .and_then(|()| std::fs::rename(&part, &path))
             .map_err(|e| e.to_string())?;
-        let lease = format!("--force-with-lease=refs/heads/main:{main}");
-        let target = format!("{sha}:refs/heads/main");
-        if self
-            .git
-            .run(&["push", "-q", &lease, &self.settings.url, &target])
-            != 0
-        {
-            // Keep `applying` until a freshly fetched main settles whether our commit landed.
-            let now = self.main()?;
-            if self
-                .git
-                .run_silent(&["merge-base", "--is-ancestor", &sha, "refs/heads/main"])
-                != 0
-            {
-                std::fs::remove_file(&path)
-                    .map_err(|e| format!("cannot remove the applying file: {e}"))?;
-                if now != main {
-                    return Ok(Land::Moved);
-                }
-                return Err("the push was refused".into());
+        match self.push_leased(&sha, main)? {
+            Settled::Landed => {
+                say(&format!(
+                    "#{} is on main as {sha}: {}",
+                    p.number,
+                    change.files.join(" ")
+                ));
+                Ok(Land::Pushed(sha))
             }
+            Settled::Moved => Ok(Land::Moved),
         }
-        say(&format!(
-            "#{} is on main as {sha}: {}",
-            p.number,
-            change.files.join(" ")
-        ));
-        Ok(Land::Pushed(sha))
     }
 
     fn run(&self) -> Outcome {
@@ -574,10 +658,19 @@ impl Run<'_> {
             Ok(false) => {}
             Err(e) => return fault(e),
         }
-        if let Ok(why) = std::fs::read_to_string(self.file("stopped")) {
-            eprintln!("adopt: still stopped: {}", why.trim());
-            self.metrics(true);
-            return Outcome::Stopped;
+        let stopped = self.file("stopped");
+        match stopped.symlink_metadata() {
+            Ok(m) if m.is_file() => match std::fs::read_to_string(&stopped) {
+                Ok(why) => {
+                    eprintln!("adopt: still stopped: {}", why.trim());
+                    self.metrics(true);
+                    return Outcome::Stopped;
+                }
+                Err(e) => return fault(format!("cannot read the stop file: {e}")),
+            },
+            Ok(_) => return fault("the stop file is not a regular file".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return fault(format!("cannot read the stop file: {e}")),
         }
         self.metrics(false);
         if let Err(outcome) = self.resume() {
@@ -704,34 +797,45 @@ impl Run<'_> {
     }
 }
 
-/// One run.
-pub fn adopt(settings: &Settings, forge: &dyn Forge, world: &dyn World) -> Outcome {
-    // One lock for the whole run so concurrent runs never share the scratch repo or state files.
-    let lock = match std::fs::create_dir_all(&settings.state).and_then(|()| {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(settings.state.join("lock"))
-    }) {
-        Ok(file) => file,
-        Err(e) => {
-            eprintln!("adopt: cannot open the lock file: {e}");
-            return Outcome::Fault;
-        }
-    };
-    match lock.try_lock() {
-        Ok(()) => {}
+struct Lock(std::fs::File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+enum Acquired {
+    Held(Lock),
+    Busy,
+}
+
+/// One lock for the whole run so concurrent runs never share the keyring, scratch repo, or state files.
+fn lock_state(state: &Path) -> Result<Acquired, String> {
+    let file = std::fs::create_dir_all(state)
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(state.join("lock"))
+        })
+        .map_err(|e| format!("cannot open the lock file: {e}"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Acquired::Held(Lock(file))),
         Err(std::fs::TryLockError::WouldBlock) => {
             say("another run is active");
-            return Outcome::Done;
+            Ok(Acquired::Busy)
         }
         Err(std::fs::TryLockError::Error(e)) => {
-            eprintln!("adopt: cannot lock the state directory: {e}");
-            return Outcome::Fault;
+            Err(format!("cannot lock the state directory: {e}"))
         }
     }
+}
+
+/// One run, assuming the caller holds the state lock.
+fn adopt_locked(settings: &Settings, forge: &dyn Forge, world: &dyn World) -> Outcome {
     let scratch = settings.state.join("repo");
     if !scratch.join("HEAD").exists()
         && Git::here().run(&["init", "-q", "--bare", &scratch.to_string_lossy()]) != 0
@@ -746,26 +850,49 @@ pub fn adopt(settings: &Settings, forge: &dyn Forge, world: &dyn World) -> Outco
     if !settings.ssh.is_empty() {
         git = git.env("GIT_SSH_COMMAND", &settings.ssh);
     }
-    let outcome = Run {
+    Run {
         settings,
         world,
         forge,
         git,
     }
-    .run();
-    let _ = lock.unlock();
-    drop(lock);
-    outcome
+    .run()
+}
+
+/// One run.
+pub fn adopt(settings: &Settings, forge: &dyn Forge, world: &dyn World) -> Outcome {
+    let _lock = match lock_state(&settings.state) {
+        Ok(Acquired::Held(lock)) => lock,
+        Ok(Acquired::Busy) => return Outcome::Done,
+        Err(e) => {
+            eprintln!("adopt: {e}");
+            return Outcome::Fault;
+        }
+    };
+    adopt_locked(settings, forge, world)
 }
 
 /// The environment of `cidq adopt`.
 pub fn run(get: &dyn Fn(&str) -> Option<String>, dry_run: bool) -> i32 {
+    let Some(state) = get("ADOPT_STATE").filter(|v| !v.is_empty()) else {
+        eprintln!("adopt: ADOPT_STATE is not set");
+        return 1;
+    };
+    // Declared before the keyring so the keyring is removed while the lock is still held.
+    let _lock = match lock_state(Path::new(&state)) {
+        Ok(Acquired::Held(lock)) => lock,
+        Ok(Acquired::Busy) => return Outcome::Done.code(),
+        Err(e) => {
+            eprintln!("adopt: {e}");
+            return Outcome::Fault.code();
+        }
+    };
     // removed however the run ends, a half-made keyring included
     let _keyring = get("ADOPT_KEYRING")
         .filter(|v| !v.is_empty())
         .map(|home| Keyring(PathBuf::from(home)));
     match from_environment(get, dry_run) {
-        Ok((settings, forge, world)) => adopt(&settings, &forge, &world).code(),
+        Ok((settings, forge, world)) => adopt_locked(&settings, &forge, &world).code(),
         Err(e) => {
             eprintln!("adopt: {e}");
             1
@@ -892,4 +1019,37 @@ fn from_environment(
         pause: Duration::from_secs(30),
     };
     Ok((settings, outside::ForgeApi { api, repo }, world))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn is_ancestor_distinguishes_yes_no_and_git_128() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_git = dir.path().join("git");
+        let code_file = dir.path().join("rc");
+        std::fs::write(
+            &fake_git,
+            format!("#!/bin/sh\nexit \"$(cat '{}')\"\n", code_file.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let git = Git::in_dir(dir.path()).env("PATH", &path);
+
+        std::fs::write(&code_file, "0\n").unwrap();
+        assert_eq!(is_ancestor(&git, "a", "b"), Ok(true));
+        std::fs::write(&code_file, "1\n").unwrap();
+        assert_eq!(is_ancestor(&git, "a", "b"), Ok(false));
+        std::fs::write(&code_file, "128\n").unwrap();
+        let err = is_ancestor(&git, "a", "b").unwrap_err();
+        assert!(err.contains("128"), "{err}");
+    }
 }

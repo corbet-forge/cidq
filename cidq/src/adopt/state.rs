@@ -66,21 +66,21 @@ fn manifest(text: &str) -> Option<&'static str> {
             .filter(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty())
             .map(|l| l.split(" #").next().unwrap_or(l))
             .collect();
-        let kustomize = !lines
-            .iter()
-            .filter(|l| !l.starts_with([' ', '\t']))
-            .any(|l| {
-                pair.captures_iter(l).any(|c| {
-                    &c[1] == "kind"
-                        && !matches!(
-                            c.get(2).map_or("", |v| v.as_str()),
-                            "Kustomization" | "Component"
-                        )
-                })
-            });
+        // In YAML a sequence item at column 0 continues the current mapping key.
+        let continues =
+            |l: &str| l.starts_with([' ', '\t']) || l.starts_with("- ") || l.trim_end() == "-";
+        let kustomize = !lines.iter().filter(|l| !continues(l)).any(|l| {
+            pair.captures_iter(l).any(|c| {
+                &c[1] == "kind"
+                    && !matches!(
+                        c.get(2).map_or("", |v| v.as_str()),
+                        "Kustomization" | "Component"
+                    )
+            })
+        });
         let mut in_patches = false;
         for (n, line) in lines.iter().enumerate() {
-            if !line.starts_with([' ', '\t']) {
+            if !continues(line) {
                 in_patches = pair.captures(line).is_some_and(|c| {
                     matches!(
                         &c[1],

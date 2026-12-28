@@ -411,12 +411,15 @@ proposal's changes. It does so only when
   running or has failed;
 - the Flux Kustomizations of the changed files are ready, have `spec.wait` and say which commit they applied.
 
-After the push it watches until those Kustomizations have applied a commit that holds the new one and are ready, which
-with `spec.wait` means the Deployments, StatefulSets and DaemonSets have rolled out. A CronJob counts when it is accepted;
-the log says its first run is still to come. A red answer of Flux, or of main's checks, writes the `stopped` file and the
-metric `cidq_adopt_stopped 1`, and nothing further is adopted until a person removes the file. Nothing is ever taken back.
-The program sets no time limit on the wait. A pod that starts to crash after it was ready once is not seen here: that is
-the monitoring's to report.
+Before pushing, it records the new commit, the main it is leased on, and the Kustomizations to watch in `applying` in the
+state directory so an interrupted or undecided push can be settled and watched without making a new commit; once rolled
+out it removes `applying`. After the push it watches until those Kustomizations have applied a commit that holds the new
+one and are ready, which with `spec.wait` means the Deployments, StatefulSets and DaemonSets have rolled out. A CronJob
+counts when it is accepted; the log says its first run is still to come. A red answer of Flux, or of main's checks, writes
+the reason into `stopped`, removes `applying` once `stopped` is written, and writes the metric `cidq_adopt_stopped 1`.
+Nothing further is adopted until a person deals with main and removes `stopped`, after which the next run starts afresh.
+Nothing is ever taken back. The program sets no time limit on the wait. A pod that starts to crash after it was ready once
+is not seen here: that is the monitoring's to report.
 
 Switched off by the file `off` in the state directory, or by `ci/adopt-off` on the repository's main.
 

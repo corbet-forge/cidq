@@ -1,5 +1,6 @@
 //! What `cidq adopt` asks of the world beside git: the forge, the image registry and Flux.
 use cidf::{Api, PageRequest, PullFilter, PullState, RepoId};
+use regex::Regex;
 use std::process::Command;
 use std::time::Duration;
 
@@ -35,9 +36,18 @@ pub trait Forge {
     fn statuses(&self, sha: &str) -> Result<Vec<(String, String)>, String>;
 }
 
+/// Why the registry gave no digest for a tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DigestError {
+    /// The registry answered that the tag does not exist.
+    Missing(String),
+    /// The registry could not be asked, timed out, or answered with another error.
+    Fault(String),
+}
+
 pub trait World {
     /// The digest the registry names for `name:tag` (the index of a multi-platform image).
-    fn digest(&self, name: &str, tag: &str) -> Result<String, String>;
+    fn digest(&self, name: &str, tag: &str) -> Result<String, DigestError>;
     fn kustomizations(&self) -> Result<Vec<Kustomization>, String>;
     /// Between two looks at Flux.
     fn pause(&self);
@@ -166,14 +176,40 @@ pub fn parse_kustomizations(text: &str) -> Result<Vec<Kustomization>, String> {
         .collect())
 }
 
+/// Classify a failed `skopeo inspect` message: only an explicit answer that the tag does not exist
+/// refuses; anything else is an outage.
+pub fn classify_digest_error(stderr: &str) -> DigestError {
+    let msg = format!("skopeo: {}", stderr.trim());
+    let lower = stderr.to_ascii_lowercase();
+    let http_404 =
+        Regex::new(r"(?i)\b(?:http(?:/[0-9.]+|\s+status|\s+error)?|status(?:\s*code)?)[:\s]+404\b")
+            .expect("a fixed expression");
+    // A host or a helper program that is not found is an outage too.
+    let unreachable = ["dial tcp", "lookup ", "no such host", "executable file"]
+        .iter()
+        .any(|sign| lower.contains(sign));
+    if !unreachable
+        && (lower.contains("manifest unknown")
+            || lower.contains("not found")
+            || http_404.is_match(stderr))
+    {
+        DigestError::Missing(msg)
+    } else {
+        DigestError::Fault(msg)
+    }
+}
+
 impl World for Programs {
-    fn digest(&self, name: &str, tag: &str) -> Result<String, String> {
+    fn digest(&self, name: &str, tag: &str) -> Result<String, DigestError> {
         let image = format!("docker://{name}:{tag}");
-        let out = output(
-            "skopeo",
-            &["inspect", "--no-tags", "--format", "{{.Digest}}", &image],
-        )?;
-        Ok(out.trim().to_owned())
+        let out = Command::new("skopeo")
+            .args(["inspect", "--no-tags", "--format", "{{.Digest}}", &image])
+            .output()
+            .map_err(|e| DigestError::Fault(format!("skopeo: {e}")))?;
+        if !out.status.success() {
+            return Err(classify_digest_error(&String::from_utf8_lossy(&out.stderr)));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     }
 
     fn kustomizations(&self) -> Result<Vec<Kustomization>, String> {

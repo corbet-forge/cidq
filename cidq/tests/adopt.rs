@@ -2,7 +2,9 @@
 //! (no key is made): what it puts on main, and every reason it does not.
 mod common;
 
-use cidq::adopt::outside::{Forge, Kustomization, Proposal, World};
+use cidq::adopt::outside::{
+    classify_digest_error, DigestError, Forge, Kustomization, Proposal, World,
+};
 use cidq::adopt::rules::{Backup, Image, Major, Rules};
 use cidq::adopt::{adopt, Outcome, Settings};
 use std::cell::{Cell, RefCell};
@@ -67,12 +69,12 @@ impl Forge for Fake {
 }
 
 impl World for Fake {
-    fn digest(&self, name: &str, tag: &str) -> Result<String, String> {
+    fn digest(&self, name: &str, tag: &str) -> Result<String, DigestError> {
         self.digests
             .borrow()
             .get(&format!("{name}:{tag}"))
             .cloned()
-            .ok_or_else(|| "no such tag".into())
+            .ok_or_else(|| DigestError::Missing("no such tag".into()))
     }
     fn kustomizations(&self) -> Result<Vec<Kustomization>, String> {
         let main = git(&self.origin, &["rev-parse", "main"]);
@@ -905,7 +907,11 @@ fn the_keyring_does_not_outlive_the_run() {
     // a run that fails before it does anything: the environment names no rules
     let state = dir.path().to_string_lossy().into_owned();
     let keyring = format!("{state}/gnupg");
-    let get = move |name: &str| (name == "ADOPT_KEYRING").then(|| keyring.clone());
+    let get = move |name: &str| match name {
+        "ADOPT_STATE" => Some(state.clone()),
+        "ADOPT_KEYRING" => Some(keyring.clone()),
+        _ => None,
+    };
     assert_eq!(cidq::adopt::run(&get, false), 1);
     assert!(!home.exists());
 }
@@ -1174,7 +1180,7 @@ fn a_lost_push_reply_keeps_applying_until_main_settles_it() {
     assert_eq!(run(&c), Outcome::Stopped);
     assert!(c.settings.state.join("stopped").exists());
 
-    // 3. Push is genuinely refused (never lands): `applying` is cleaned up once main confirms it.
+    // 3. Push fails while main has not moved: undecided, so `applying` is kept.
     let mut c = case(bump("1.3.0"));
     let ssh = c._dir.path().join("ssh-refuse");
     common::exec_file(
@@ -1185,7 +1191,7 @@ fn a_lost_push_reply_keeps_applying_until_main_settles_it() {
     c.settings.ssh = ssh.to_string_lossy().into_owned();
     assert_eq!(run(&c), Outcome::Fault);
     assert_eq!(main_of(&c), c.fake.first_main);
-    assert!(!c.settings.state.join("applying").exists());
+    assert!(c.settings.state.join("applying").exists());
 }
 
 #[test]
@@ -1216,7 +1222,7 @@ fn a_red_check_on_main_wins_over_a_ready_rollout_in_the_same_poll() {
         Outcome::Stopped
     );
     assert!(c.settings.state.join("stopped").exists());
-    assert!(c.settings.state.join("applying").exists());
+    assert!(!c.settings.state.join("applying").exists());
 }
 
 #[test]
@@ -1235,10 +1241,22 @@ fn an_unreadable_or_damaged_applying_file_faults_the_run() {
         assert!(path.exists(), "{what}: applying was removed");
     }
 
-    // Valid SHA without any owner lines is damaged too.
+    // Valid SHA without base or owner lines is damaged too.
     let c = case(bump("1.3.0"));
     let path = c.settings.state.join("applying");
-    std::fs::write(&path, format!("{}\n", c.fake.first_main)).unwrap();
+    std::fs::write(&path, format!("{}\nns/a\n", c.fake.first_main)).unwrap();
+    assert_eq!(run(&c), Outcome::Fault, "missing leased main");
+    assert_eq!(main_of(&c), c.fake.first_main);
+    assert!(path.exists());
+
+    // Valid SHA and leased main without any owner lines is damaged too.
+    let c = case(bump("1.3.0"));
+    let path = c.settings.state.join("applying");
+    std::fs::write(
+        &path,
+        format!("{}\n{}\n", c.fake.first_main, c.fake.first_main),
+    )
+    .unwrap();
     assert_eq!(run(&c), Outcome::Fault, "missing owners");
     assert_eq!(main_of(&c), c.fake.first_main);
     assert!(path.exists());
@@ -1246,7 +1264,11 @@ fn an_unreadable_or_damaged_applying_file_faults_the_run() {
     // Unreadable file (permission denied).
     let c = case(bump("1.3.0"));
     let path = c.settings.state.join("applying");
-    std::fs::write(&path, format!("{}\nns/a\n", c.fake.first_main)).unwrap();
+    std::fs::write(
+        &path,
+        format!("{}\n{}\nns/a\n", c.fake.first_main, c.fake.first_main),
+    )
+    .unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
     let outcome = run(&c);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1287,7 +1309,7 @@ fn a_second_run_while_one_holds_the_lock_exits_zero_at_once() {
         second_calls: Cell<u32>,
     }
     impl World for Concurrent<'_> {
-        fn digest(&self, name: &str, tag: &str) -> Result<String, String> {
+        fn digest(&self, name: &str, tag: &str) -> Result<String, DigestError> {
             self.inner.digest(name, tag)
         }
         fn kustomizations(&self) -> Result<Vec<Kustomization>, String> {
@@ -1363,7 +1385,7 @@ fn an_off_file_created_during_a_rollout_stops_before_the_next_push() {
         off: PathBuf,
     }
     impl World for OffOnPause<'_> {
-        fn digest(&self, name: &str, tag: &str) -> Result<String, String> {
+        fn digest(&self, name: &str, tag: &str) -> Result<String, DigestError> {
             self.inner.digest(name, tag)
         }
         fn kustomizations(&self) -> Result<Vec<Kustomization>, String> {
@@ -1395,7 +1417,7 @@ fn an_off_file_created_during_a_rollout_stops_before_the_next_push() {
         off: PathBuf,
     }
     impl World for OffOnKustomizations<'_> {
-        fn digest(&self, name: &str, tag: &str) -> Result<String, String> {
+        fn digest(&self, name: &str, tag: &str) -> Result<String, DigestError> {
             self.inner.digest(name, tag)
         }
         fn kustomizations(&self) -> Result<Vec<Kustomization>, String> {
@@ -1439,4 +1461,596 @@ fn an_outage_reading_a_proposals_status_faults_the_run() {
     };
     assert_eq!(adopt(&c.settings, &forge, &c.fake), Outcome::Fault);
     assert_eq!(main_of(&c), c.fake.first_main);
+}
+
+#[test]
+fn git_merge_base_error_keeps_applying_and_faults() {
+    // 1. In `resume`: a missing commit object causes `git merge-base --is-ancestor` to exit 128 -> Fault, keeping `applying`.
+    let c = case(bump("1.3.0"));
+    let missing = "0000000000000000000000000000000000000000";
+    let path = c.settings.state.join("applying");
+    std::fs::write(&path, format!("{missing}\n{}\nns/a\n", c.fake.first_main)).unwrap();
+    assert_eq!(run(&c), Outcome::Fault);
+    assert!(path.exists(), "applying must stay when git cannot tell");
+    assert_eq!(main_of(&c), c.fake.first_main);
+
+    // 2. In `watch`: Flux reports a commit unknown to our repo (git merge-base exits 128) -> Fault, keeping `applying`.
+    let c = case(bump("1.3.0"));
+    struct UnknownRevision<'a>(&'a Fake);
+    impl World for UnknownRevision<'_> {
+        fn digest(&self, name: &str, tag: &str) -> Result<String, DigestError> {
+            self.0.digest(name, tag)
+        }
+        fn kustomizations(&self) -> Result<Vec<Kustomization>, String> {
+            let mut ks = self.0.kustomizations()?;
+            let main = git(&self.0.origin, &["rev-parse", "main"]);
+            if main != self.0.first_main {
+                ks[0].revision = "green@sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
+            }
+            Ok(ks)
+        }
+        fn pause(&self) {
+            panic!("watch must fault instead of waiting on merge-base 128");
+        }
+    }
+    assert_eq!(
+        adopt(&c.settings, &c.fake, &UnknownRevision(&c.fake)),
+        Outcome::Fault
+    );
+    assert!(c.settings.state.join("applying").exists());
+
+    // 3. In `land`: push fails and our commit object vanishes before merge-base (exits 128) -> Fault, keeping `applying`.
+    let mut c = case(bump("1.3.0"));
+    let ssh = c._dir.path().join("ssh-wipe-commit");
+    common::exec_file(
+        &ssh,
+        &format!(
+            "#!/bin/sh\nfor cmd in \"$@\"; do :; done\ncase \"$cmd\" in\n  git-receive-pack*)\n    sha=$(head -n1 \"{applying}\")\n    rm -f \"{repo}/objects/${{sha%??????????????????????????????????????}}/${{sha#??}}\"\n    exit 1 ;;\n  *) exec sh -c \"$cmd\" ;;\nesac\n",
+            applying = c.settings.state.join("applying").display(),
+            repo = c.settings.state.join("repo").display(),
+        ),
+    );
+    c.settings.url = format!("ssh://fake{}", c.origin.display());
+    c.settings.ssh = ssh.to_string_lossy().into_owned();
+    assert_eq!(run(&c), Outcome::Fault);
+    assert!(c.settings.state.join("applying").exists());
+    assert_eq!(main_of(&c), c.fake.first_main);
+}
+
+#[test]
+fn leased_push_handles_landed_moved_and_undecided_in_land_and_resume() {
+    let push_other_to_main = |c: &Case, file: &str, content: &str| {
+        git(&c.work, &["checkout", "-q", "main"]);
+        git(&c.work, &["config", "commit.gpgsign", "true"]);
+        write(&c.work, file, content);
+        git(&c.work, &["add", "-A"]);
+        git(&c.work, &["commit", "-qm", "concurrent"]);
+        git(&c.work, &["push", "-q", c.origin.to_str().unwrap(), "main"]);
+        main_of(c)
+    };
+
+    // --- Three cases in `land` ---
+
+    // land 1: commit is on main (lost reply) -> watches and finishes.
+    let mut c = case(bump("1.3.0"));
+    let ssh = c._dir.path().join("ssh-landed");
+    common::exec_file(
+        &ssh,
+        "#!/bin/sh\nfor cmd in \"$@\"; do :; done\ncase \"$cmd\" in\n  git-receive-pack*) sh -c \"$cmd\"; exit 1 ;;\n  *) exec sh -c \"$cmd\" ;;\nesac\n",
+    );
+    c.settings.url = format!("ssh://fake{}", c.origin.display());
+    c.settings.ssh = ssh.to_string_lossy().into_owned();
+    assert_eq!(run(&c), Outcome::Done);
+    assert_ne!(main_of(&c), c.fake.first_main);
+    assert!(!c.settings.state.join("applying").exists());
+
+    // land 2: not on main, main moved past old main -> removes `applying`, returns Land::Moved, looks again and lands.
+    let mut c = case(bump("1.3.0"));
+    let moved_flag = c._dir.path().join("moved-once");
+    let ssh = c._dir.path().join("ssh-moved");
+    common::exec_file(
+        &ssh,
+        &format!(
+            "#!/bin/sh\nfor cmd in \"$@\"; do :; done\ncase \"$cmd\" in\n  git-receive-pack*)\n    if [ ! -e \"{flag}\" ]; then\n      : > \"{flag}\"\n      git -C \"{work}\" checkout -q main\n      git -C \"{work}\" config commit.gpgsign true\n      printf 'moved: 1\\n' > \"{work}/apps/b/deployment.yaml\"\n      git -C \"{work}\" commit -qam 'other'\n      git -C \"{work}\" push -q \"{origin}\" main\n      exit 1\n    fi\n    exec sh -c \"$cmd\" ;;\n  *) exec sh -c \"$cmd\" ;;\nesac\n",
+            flag = moved_flag.display(),
+            work = c.work.display(),
+            origin = c.origin.display(),
+        ),
+    );
+    c.settings.url = format!("ssh://fake{}", c.origin.display());
+    c.settings.ssh = ssh.to_string_lossy().into_owned();
+    assert_eq!(run(&c), Outcome::Done);
+    assert!(moved_flag.exists());
+    assert!(!c.settings.state.join("applying").exists());
+    assert_eq!(
+        git(&c.origin, &["show", "main:apps/b/deployment.yaml"]),
+        "moved: 1"
+    );
+    assert_eq!(
+        git(&c.origin, &["show", "main:apps/a/deployment.yaml"]),
+        manifest("1.3.0", NEW).trim_end()
+    );
+
+    // Helper: leave an undecided `applying` via a failing push in `land`.
+    let make_undecided = || {
+        let mut c = case(bump("1.3.0"));
+        let block = c._dir.path().join("block-push");
+        std::fs::write(&block, "").unwrap();
+        let ssh = c._dir.path().join("ssh-gated");
+        common::exec_file(
+            &ssh,
+            &format!(
+                "#!/bin/sh\nfor cmd in \"$@\"; do :; done\ncase \"$cmd\" in\n  git-receive-pack*) [ -e \"{block}\" ] && exit 1; exec sh -c \"$cmd\" ;;\n  *) exec sh -c \"$cmd\" ;;\nesac\n",
+                block = block.display(),
+            ),
+        );
+        c.settings.url = format!("ssh://fake{}", c.origin.display());
+        c.settings.ssh = ssh.to_string_lossy().into_owned();
+        // land 3: not on main, main is still old main -> undecided: keeps `applying`, returns Fault.
+        assert_eq!(run(&c), Outcome::Fault);
+        assert_eq!(main_of(&c), c.fake.first_main);
+        let text = std::fs::read_to_string(c.settings.state.join("applying")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert_eq!(lines[1], c.fake.first_main);
+        assert_eq!(lines[2], "ns/a");
+        let recorded = lines[0].to_owned();
+        (c, block, recorded)
+    };
+
+    // --- Three cases in `resume` ---
+
+    // resume 1: delayed push landed on main before next run -> watches and finishes without pushing again.
+    let (c, _block, recorded) = make_undecided();
+    git(
+        &c.settings.state.join("repo"),
+        &[
+            "push",
+            "-q",
+            c.origin.to_str().unwrap(),
+            &format!("{recorded}:refs/heads/main"),
+        ],
+    );
+    assert_eq!(run(&c), Outcome::Done);
+    assert_eq!(main_of(&c), recorded);
+    assert!(!c.settings.state.join("applying").exists());
+
+    // resume 2: main moved past old main before next run -> removes `applying`, looks again and lands a new commit.
+    let (mut c, block, recorded) = make_undecided();
+    let other_main = push_other_to_main(&c, "apps/b/deployment.yaml", "other: 2\n");
+    c.fake.first_main = other_main.clone();
+    std::fs::remove_file(&block).unwrap();
+    assert_eq!(run(&c), Outcome::Done);
+    assert_ne!(main_of(&c), other_main);
+    assert_ne!(main_of(&c), recorded);
+    assert!(!c.settings.state.join("applying").exists());
+    assert_eq!(
+        git(&c.origin, &["show", "main:apps/b/deployment.yaml"]),
+        "other: 2"
+    );
+    assert_eq!(
+        git(&c.origin, &["show", "main:apps/a/deployment.yaml"]),
+        manifest("1.3.0", NEW).trim_end()
+    );
+
+    // resume 3: main is still old main ->
+    //   (a) retry still fails -> still undecided: keeps `applying` with the same sha, returns Fault;
+    //   (b) with `off` present -> does not push, keeps `applying`, returns Done;
+    //   (c) once push works -> pushes the SAME commit with the SAME lease (never a new commit), watches and finishes.
+    let (c, block, recorded) = make_undecided();
+    assert_eq!(run(&c), Outcome::Fault);
+    assert_eq!(main_of(&c), c.fake.first_main);
+    let text = std::fs::read_to_string(c.settings.state.join("applying")).unwrap();
+    assert_eq!(text.lines().next(), Some(recorded.as_str()));
+
+    std::fs::write(c.settings.state.join("off"), "").unwrap();
+    std::fs::remove_file(&block).unwrap();
+    assert_eq!(run(&c), Outcome::Done);
+    assert_eq!(main_of(&c), c.fake.first_main);
+    assert!(c.settings.state.join("applying").exists());
+    std::fs::remove_file(c.settings.state.join("off")).unwrap();
+
+    assert_eq!(run(&c), Outcome::Done);
+    assert_eq!(
+        main_of(&c),
+        recorded,
+        "resume must push the same commit, never a new one"
+    );
+    assert!(!c.settings.state.join("applying").exists());
+}
+
+#[test]
+fn run_locks_before_touching_the_keyring_and_does_not_double_lock() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let keyring = dir.path().join("gnupg");
+    std::fs::create_dir_all(keyring.join("private-keys-v1.d")).unwrap();
+    let marker = keyring.join("private-keys-v1.d/active");
+    std::fs::write(&marker, "in-use").unwrap();
+
+    // Generate a minimal public key for `from_environment`'s `import_keys`.
+    let keygen = dir.path().join("keygen");
+    std::fs::create_dir_all(&keygen).unwrap();
+    std::fs::set_permissions(&keygen, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = Command::new("gpg")
+        .arg("--homedir")
+        .arg(&keygen)
+        .args([
+            "--batch",
+            "--passphrase",
+            "",
+            "--quick-generate-key",
+            "t <t@example.invalid>",
+            "ed25519",
+            "sign",
+            "never",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let pubkey = Command::new("gpg")
+        .arg("--homedir")
+        .arg(&keygen)
+        .args(["--batch", "--export", "--armor"])
+        .output()
+        .unwrap();
+    assert!(pubkey.status.success());
+    let _ = Command::new("gpgconf")
+        .arg("--homedir")
+        .arg(&keygen)
+        .args(["--kill", "all"])
+        .status();
+    let trusted = dir.path().join("trusted.asc");
+    std::fs::write(&trusted, &pubkey.stdout).unwrap();
+
+    let rules_file = dir.path().join("rules.toml");
+    std::fs::write(
+        &rules_file,
+        "root = \"apps/\"\nproposal_contexts = [\"l\"]\nignored_contexts = []\nmain_contexts = [\"l\"]\n[apps]\na = { none = \"stateless\" }\n[bot]\nlogin = \"b\"\nemail = \"b@example.invalid\"\n",
+    )
+    .unwrap();
+    // Putting `stopped` in state lets `adopt_locked` finish immediately with exit 2 without network calls,
+    // distinguishing a real run (2) from a double-lock WouldBlock (0).
+    std::fs::write(state.join("stopped"), "held for test\n").unwrap();
+
+    let env_map = HashMap::from([
+        ("GIT_AUTHOR_NAME", "t".to_string()),
+        ("GIT_AUTHOR_EMAIL", "t@example.invalid".to_string()),
+        ("GIT_COMMITTER_NAME", "t".to_string()),
+        ("GIT_COMMITTER_EMAIL", "t@example.invalid".to_string()),
+        ("ADOPT_RULES", rules_file.to_string_lossy().into_owned()),
+        ("ADOPT_STATE", state.to_string_lossy().into_owned()),
+        ("ADOPT_KEYRING", keyring.to_string_lossy().into_owned()),
+        ("ADOPT_TRUSTED_KEYS", trusted.to_string_lossy().into_owned()),
+        ("ADOPT_FORGE", "https://forge.invalid".to_string()),
+        ("ADOPT_REPO", "o/r".to_string()),
+        ("ADOPT_TOKEN", "tok".to_string()),
+        ("ADOPT_URL", dir.path().to_string_lossy().into_owned()),
+        ("ADOPT_KUBECONFIG", "/dev/null".to_string()),
+    ]);
+    let get = |name: &str| env_map.get(name).cloned();
+
+    // 1. While another run holds the lock, `run` exits 0 and leaves the active keyring untouched.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(state.join("lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(cidq::adopt::run(&get, true), 0);
+    assert!(
+        marker.exists(),
+        "a run that finds the lock taken must not touch the keyring"
+    );
+    lock.unlock().unwrap();
+    drop(lock);
+
+    // 2. Once free, `run` takes the lock once, runs `adopt_locked` (returning 2 for `stopped`),
+    //    removes the keyring, and releases the lock.
+    assert_eq!(cidq::adopt::run(&get, true), 2);
+    assert!(!keyring.exists());
+    let lock2 = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(state.join("lock"))
+        .unwrap();
+    lock2.try_lock().unwrap();
+}
+
+#[test]
+fn branch_fetch_and_registry_outages_fault_while_missing_refuses() {
+    // 1. Branch deleted on origin -> `ls-remote --exit-code` exits 2 -> Refused (Done).
+    let c = case(bump("1.3.0"));
+    git(&c.origin, &["branch", "-D", "renovate/x"]);
+    refused(&c, "deleted branch");
+
+    // 2. Fetch fails due to transport outage while branch still exists -> Fault.
+    let mut c = case(bump("1.3.0"));
+    let fail_branch = c._dir.path().join("fail-branch");
+    let ssh = c._dir.path().join("ssh-fetch-outage");
+    // Let the first upload-pack (main) succeed, then fail the proposal branch fetch and ls-remote.
+    common::exec_file(
+        &ssh,
+        &format!(
+            "#!/bin/sh\nfor cmd in \"$@\"; do :; done\nif [ -e \"{flag}\" ]; then exit 1; fi\n: > \"{flag}\"\nexec sh -c \"$cmd\"\n",
+            flag = fail_branch.display(),
+        ),
+    );
+    c.settings.url = format!("ssh://fake{}", c.origin.display());
+    c.settings.ssh = ssh.to_string_lossy().into_owned();
+    assert_eq!(run(&c), Outcome::Fault);
+    assert_eq!(main_of(&c), c.fake.first_main);
+
+    // 3. Fetch fails even though `ls-remote` answers 0 (branch exists) -> Fault.
+    let mut c = case(bump("1.3.0"));
+    let count = c._dir.path().join("count");
+    let ssh = c._dir.path().join("ssh-fetch-only-fail");
+    // Call 1: main fetch succeeds; call 2: proposal fetch fails; call 3: ls-remote succeeds (exit 0, branch exists).
+    common::exec_file(
+        &ssh,
+        &format!(
+            "#!/bin/sh\nfor cmd in \"$@\"; do :; done\nn=$(cat \"{c}\" 2>/dev/null || echo 0)\nn=$((n + 1))\necho \"$n\" > \"{c}\"\nif [ \"$n\" -eq 2 ]; then exit 1; fi\nexec sh -c \"$cmd\"\n",
+            c = count.display(),
+        ),
+    );
+    c.settings.url = format!("ssh://fake{}", c.origin.display());
+    c.settings.ssh = ssh.to_string_lossy().into_owned();
+    assert_eq!(run(&c), Outcome::Fault);
+    assert_eq!(main_of(&c), c.fake.first_main);
+
+    // 4. Registry outage -> Fault (not Refused).
+    let c = case(bump("1.3.0"));
+    struct RegistryOutage<'a>(&'a Fake);
+    impl World for RegistryOutage<'_> {
+        fn digest(&self, _: &str, _: &str) -> Result<String, DigestError> {
+            Err(DigestError::Fault(
+                "skopeo: context deadline exceeded".into(),
+            ))
+        }
+        fn kustomizations(&self) -> Result<Vec<Kustomization>, String> {
+            self.0.kustomizations()
+        }
+        fn pause(&self) {
+            self.0.pause();
+        }
+    }
+    assert_eq!(
+        adopt(&c.settings, &c.fake, &RegistryOutage(&c.fake)),
+        Outcome::Fault
+    );
+    assert_eq!(main_of(&c), c.fake.first_main);
+
+    // 5. Skopeo error classification: only explicit "does not exist" refuses; everything else faults.
+    for missing in [
+        "time=\"...\" level=fatal msg=\"reading manifest 1.3.0 in docker.io/o/a: manifest unknown\"",
+        "reading manifest 1.3.0: received unexpected HTTP status: 404 Not Found",
+        "reading manifest 1.3.0: HTTP status: 404",
+        "reading manifest 1.3.0: StatusCode: 404",
+        "Tag not found",
+    ] {
+        assert!(
+            matches!(classify_digest_error(missing), DigestError::Missing(_)),
+            "{missing}"
+        );
+    }
+    for outage in [
+        "Get \"https://registry.invalid/v2/\": context deadline exceeded",
+        "received unexpected HTTP status: 503 Service Unavailable",
+        "received unexpected HTTP status: 401 Unauthorized",
+        "reading manifest 404 in docker.io/o/a: connection reset by peer",
+        "dial tcp 10.0.0.1:4040: connection refused",
+        "pinging registry: dial tcp: lookup registry.invalid: host not found",
+        "exec: \"docker-credential-x\": executable file not found in $PATH",
+    ] {
+        assert!(
+            matches!(classify_digest_error(outage), DigestError::Fault(_)),
+            "{outage}"
+        );
+    }
+}
+
+#[test]
+fn removing_stopped_after_repair_lets_the_next_run_adopt_afresh() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Proposal 1 lands and its main check is red -> writes `stopped` and removes `applying`.
+    let mut c = case(bump("1.3.0"));
+    let first = c.fake.first_main.clone();
+    c.fake.statuses.borrow_mut().insert(
+        first,
+        vec![("check / lint (push)".into(), "success".into())],
+    );
+    c.settings.rules.main_contexts = vec!["check / lint (push)".into()];
+    let bad_sha = RefCell::new(None::<String>);
+    struct RedFirst<'a> {
+        inner: &'a Fake,
+        bad: &'a RefCell<Option<String>>,
+    }
+    impl Forge for RedFirst<'_> {
+        fn proposals(&self) -> Result<Vec<Proposal>, String> {
+            self.inner.proposals()
+        }
+        fn statuses(&self, sha: &str) -> Result<Vec<(String, String)>, String> {
+            if let Some(s) = self.inner.statuses.borrow().get(sha) {
+                return Ok(s.clone());
+            }
+            let mut bad = self.bad.borrow_mut();
+            if bad.is_none() {
+                *bad = Some(sha.to_owned());
+            }
+            if bad.as_deref() == Some(sha) {
+                return Ok(vec![("check / lint (push)".into(), "failure".into())]);
+            }
+            Ok(vec![("check / lint (push)".into(), "success".into())])
+        }
+    }
+    assert_eq!(
+        adopt(
+            &c.settings,
+            &RedFirst {
+                inner: &c.fake,
+                bad: &bad_sha,
+            },
+            &c.fake
+        ),
+        Outcome::Stopped
+    );
+    let stopped = c.settings.state.join("stopped");
+    let applying = c.settings.state.join("applying");
+    assert!(stopped.exists());
+    assert!(std::fs::read_to_string(&stopped)
+        .unwrap()
+        .contains("failure"));
+    assert!(
+        !applying.exists(),
+        "applying must be removed once stopped is written"
+    );
+
+    // 2. Operator repairs main, removes `stopped`, and a second green proposal is open.
+    git(&c.work, &["checkout", "-q", "main"]);
+    git(&c.work, &["pull", "-q", c.origin.to_str().unwrap(), "main"]);
+    git(&c.work, &["config", "commit.gpgsign", "true"]);
+    write(&c.work, "apps/b/deployment.yaml", "repaired: true\n");
+    git(&c.work, &["commit", "-qam", "repair"]);
+    git(&c.work, &["push", "-q", c.origin.to_str().unwrap(), "main"]);
+    let repaired = main_of(&c);
+    c.fake.first_main = repaired.clone();
+    c.fake.statuses.borrow_mut().insert(
+        repaired.clone(),
+        vec![("check / lint (push)".into(), "success".into())],
+    );
+    git(&c.work, &["checkout", "-qb", "renovate/y", "main"]);
+    git(&c.work, &["config", "commit.gpgsign", "false"]);
+    write(&c.work, "apps/a/two.yaml", &manifest("2.1.0", NEW));
+    git(&c.work, &["commit", "-qam", "deps: update two"]);
+    git(
+        &c.work,
+        &["push", "-q", c.origin.to_str().unwrap(), "renovate/y"],
+    );
+    let head2 = git(&c.work, &["rev-parse", "HEAD"]);
+    c.fake.proposals.borrow_mut().clear();
+    c.fake.proposals.borrow_mut().push(Proposal {
+        number: 9,
+        title: "deps: update two".into(),
+        branch: "renovate/y".into(),
+        head: head2.clone(),
+        author: "bot".into(),
+    });
+    c.fake.statuses.borrow_mut().insert(
+        head2,
+        vec![
+            ("check / lint (pull_request)".into(), "success".into()),
+            ("check / render (pull_request)".into(), "success".into()),
+        ],
+    );
+    std::fs::remove_file(&stopped).unwrap();
+
+    // 3. Next run starts afresh and adopts proposal 9 despite the old red commit still being red in forge history.
+    assert_eq!(
+        adopt(
+            &c.settings,
+            &RedFirst {
+                inner: &c.fake,
+                bad: &bad_sha,
+            },
+            &c.fake
+        ),
+        Outcome::Done
+    );
+    assert_ne!(main_of(&c), repaired);
+    assert_eq!(
+        git(&c.origin, &["show", "main:apps/a/two.yaml"]),
+        manifest("2.1.0", NEW).trim_end()
+    );
+    assert!(!stopped.exists());
+    assert!(!applying.exists());
+
+    // 4. If `stopped` cannot be written, `stop` keeps `applying` and still returns Stopped.
+    let c = case(bump("1.3.0"));
+    c.fake.after.set(Some(false));
+    struct BlockStopped<'a> {
+        inner: &'a Fake,
+        stopped: PathBuf,
+    }
+    impl World for BlockStopped<'_> {
+        fn digest(&self, name: &str, tag: &str) -> Result<String, DigestError> {
+            self.inner.digest(name, tag)
+        }
+        fn kustomizations(&self) -> Result<Vec<Kustomization>, String> {
+            let ks = self.inner.kustomizations()?;
+            // Once pushed (ready == Some(false)), plant a directory at `stopped` so rename fails.
+            if ks[0].ready == Some(false) && !self.stopped.exists() {
+                std::fs::create_dir(&self.stopped).unwrap();
+            }
+            Ok(ks)
+        }
+        fn pause(&self) {
+            self.inner.pause();
+        }
+    }
+    let world = BlockStopped {
+        inner: &c.fake,
+        stopped: c.settings.state.join("stopped"),
+    };
+    assert_eq!(adopt(&c.settings, &c.fake, &world), Outcome::Stopped);
+    assert!(c.settings.state.join("applying").exists());
+
+    // 5. An existing `stopped` that cannot be read (directory, mode 000, invalid UTF-8) faults the run.
+    assert_eq!(run(&c), Outcome::Fault);
+    std::fs::remove_dir(c.settings.state.join("stopped")).unwrap();
+
+    let c = case(bump("1.3.0"));
+    let stop_file = c.settings.state.join("stopped");
+    std::fs::write(&stop_file, "red\n").unwrap();
+    std::fs::set_permissions(&stop_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let outcome = run(&c);
+    std::fs::set_permissions(&stop_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(outcome, Outcome::Fault);
+    assert_eq!(main_of(&c), c.fake.first_main);
+
+    std::fs::write(&stop_file, b"\xff\xfe\n").unwrap();
+    assert_eq!(run(&c), Outcome::Fault);
+    assert_eq!(main_of(&c), c.fake.first_main);
+}
+
+#[test]
+fn zero_indented_kustomize_patches_for_statefulset_and_following_doc() {
+    let indented = "kind: Component\npatches:\n  - target:\n      kind: StatefulSet\n    patch: |\n      - op: add\n        path: /spec/template/spec/priorityClassName\n        value: low\n";
+    let unindented = "kind: Component\npatches:\n- target:\n    kind: StatefulSet\n  patch: |\n    - op: add\n      path: /spec/template/spec/priorityClassName\n      value: low\n";
+    let unindented_inline = "kind: Component\npatches:\n- target: { kind: StatefulSet }\n  patch: |\n    - op: add\n      path: /spec/template/spec/priorityClassName\n      value: low\n";
+
+    for (what, patch) in [
+        ("indented", indented),
+        ("unindented", unindented),
+        ("unindented inline", unindented_inline),
+    ] {
+        let mut c = case(bump("1.3.0"));
+        main_gets(&mut c, "components/x/c.yaml", patch);
+        main_gets(
+            &mut c,
+            "apps/a/k.yaml",
+            "components:\n  - ../../components/x\n",
+        );
+        assert_eq!(run(&c), Outcome::Done, "{what}");
+        assert_ne!(main_of(&c), c.fake.first_main, "{what}: {}", why(&c));
+    }
+
+    // A real StatefulSet in the next document after a zero-indented patch still holds.
+    let mut c = case(bump("1.3.0"));
+    main_gets(
+        &mut c,
+        "components/x/c.yaml",
+        &format!("{unindented}---\nkind: StatefulSet\n"),
+    );
+    main_gets(
+        &mut c,
+        "apps/a/k.yaml",
+        "components:\n  - ../../components/x\n",
+    );
+    assert!(why(&c).contains("it waits for a person"), "{}", why(&c));
+    refused(&c, "real StatefulSet in next doc after zero-indented patch");
 }
