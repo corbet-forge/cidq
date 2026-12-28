@@ -605,7 +605,7 @@ with the same store waits for it. As a check of a forge job, started by hand:
 ```toml
 [checks.commit-set]
 kind = "commands"
-commands = [["env", "QUEUE_FORGE=https://git.corbet.ch", "cidq", "dependents", "test", "--commits", ".ci/commits.toml"]]
+commands = [["cidq", "dependents", "test", "--commits", ".ci/commits.toml"]] # the program first: only the home runner has it, so the job stays there
 fleet = true
 cache = false # the answer depends on the commits of the other repositories
 
@@ -615,6 +615,7 @@ runs_on = "linux"
 checks = ["commit-set"]
 workflow = "commit-set"
 command = ["ccid:run-declared-checks"]
+environment = { QUEUE_FORGE = "https://git.corbet.ch" }
 events = ["manual"]
 ```
 
