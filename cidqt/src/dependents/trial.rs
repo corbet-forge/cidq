@@ -204,9 +204,15 @@ fn prune(store: &Store, kept: &BTreeSet<Repo>) -> Result<(), String> {
         let Some(repo) = repo else { continue };
         if !kept.contains(&repo) && dir.join(".git").join(MARK).is_file() {
             std::fs::remove_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+            let _ = std::fs::remove_dir_all(build(store, &repo));
         }
     }
     Ok(())
+}
+
+/// Where the jobs of `repo` build.
+fn build(store: &Store, repo: &Repo) -> PathBuf {
+    store.root().join("build").join(repo.to_string())
 }
 
 /// The first lines of a log that name an error, else its last lines.
@@ -667,8 +673,9 @@ impl<'a> Trial<'a> {
                 .args(["--job", job, "--repository", &slug, "--sha", &sha])
                 .args(["--server-url", self.store.forge(), "--owner", owner])
                 .env("CI_COMMIT_SHA", &sha)
-                // The build output stays in the checkout for the next run.
-                .env("CARGO_TARGET_DIR", dir.join("target"));
+                // Kept for the next run, and beside the checkout: ccid refuses a build folder inside its source
+                // (repositories with a stable source path), so nothing of them would be tested.
+                .env("CARGO_TARGET_DIR", build(self.store, repo));
             let before = std::fs::metadata(path).map_or(0, |found| found.len());
             let status = logged(command, log)?;
             if status.success() {

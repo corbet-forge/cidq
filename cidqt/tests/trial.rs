@@ -16,6 +16,9 @@ if [ "$(git remote get-url origin)" != "$(git config remote.origin.url)" ]; then
   echo 'ccid: Repository identity requires an HTTP(S) or SSH forge URL' >&2
   exit 2
 fi
+case "$CARGO_TARGET_DIR/" in
+  "$source"/*) echo 'ccid: Stable archive source cannot contain its target cache' >&2; exit 2 ;;
+esac
 mkdir -p target
 if [ -e .ci/exit-two ]; then exit 2; fi
 if [ -e .ci/stale-lock ]; then
