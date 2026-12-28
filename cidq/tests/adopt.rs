@@ -1702,7 +1702,6 @@ fn leased_push_handles_landed_moved_and_undecided_in_land_and_resume() {
 
 #[test]
 fn run_locks_before_touching_the_keyring_and_does_not_double_lock() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
@@ -1711,40 +1710,13 @@ fn run_locks_before_touching_the_keyring_and_does_not_double_lock() {
     let marker = keyring.join("private-keys-v1.d/active");
     std::fs::write(&marker, "in-use").unwrap();
 
-    // Generate a minimal public key for `from_environment`'s `import_keys`.
-    let keygen = dir.path().join("keygen");
-    std::fs::create_dir_all(&keygen).unwrap();
-    std::fs::set_permissions(&keygen, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = Command::new("gpg")
-        .arg("--homedir")
-        .arg(&keygen)
-        .args([
-            "--batch",
-            "--passphrase",
-            "",
-            "--quick-generate-key",
-            "t <t@example.invalid>",
-            "ed25519",
-            "sign",
-            "never",
-        ])
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let pubkey = Command::new("gpg")
-        .arg("--homedir")
-        .arg(&keygen)
-        .args(["--batch", "--export", "--armor"])
-        .output()
-        .unwrap();
-    assert!(pubkey.status.success());
-    let _ = Command::new("gpgconf")
-        .arg("--homedir")
-        .arg(&keygen)
-        .args(["--kill", "all"])
-        .status();
+    // The run needs only that the import succeeds: a stand-in, because the forge's job room has no gpg.
+    let bin = dir.path().join("bin");
+    for program in ["gpg", "gpgconf"] {
+        common::exec_file(&bin.join(program), "#!/bin/sh\nexit 0\n");
+    }
     let trusted = dir.path().join("trusted.asc");
-    std::fs::write(&trusted, &pubkey.stdout).unwrap();
+    std::fs::write(&trusted, "").unwrap();
 
     let rules_file = dir.path().join("rules.toml");
     std::fs::write(
@@ -1771,7 +1743,17 @@ fn run_locks_before_touching_the_keyring_and_does_not_double_lock() {
         ("ADOPT_URL", dir.path().to_string_lossy().into_owned()),
         ("ADOPT_KUBECONFIG", "/dev/null".to_string()),
     ]);
-    let get = |name: &str| env_map.get(name).cloned();
+    // The program itself, so that the stand-in's PATH reaches no other test.
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_cidq"))
+            .args(["adopt", "--dry-run"])
+            .envs(&env_map)
+            .env("PATH", &path)
+            .status()
+            .unwrap()
+            .code()
+    };
 
     // 1. While another run holds the lock, `run` exits 0 and leaves the active keyring untouched.
     let lock = std::fs::OpenOptions::new()
@@ -1782,7 +1764,7 @@ fn run_locks_before_touching_the_keyring_and_does_not_double_lock() {
         .open(state.join("lock"))
         .unwrap();
     lock.try_lock().unwrap();
-    assert_eq!(cidq::adopt::run(&get, true), 0);
+    assert_eq!(run(), Some(0));
     assert!(
         marker.exists(),
         "a run that finds the lock taken must not touch the keyring"
@@ -1792,7 +1774,7 @@ fn run_locks_before_touching_the_keyring_and_does_not_double_lock() {
 
     // 2. Once free, `run` takes the lock once, runs `adopt_locked` (returning 2 for `stopped`),
     //    removes the keyring, and releases the lock.
-    assert_eq!(cidq::adopt::run(&get, true), 2);
+    assert_eq!(run(), Some(2));
     assert!(!keyring.exists());
     let lock2 = std::fs::OpenOptions::new()
         .read(true)
