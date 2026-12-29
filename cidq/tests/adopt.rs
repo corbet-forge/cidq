@@ -1327,6 +1327,68 @@ fn a_real_statefulset_is_held_and_a_patch_naming_one_is_not() {
 }
 
 #[test]
+fn a_file_named_only_as_a_patch_creates_no_statefulset() {
+    let component = "kind: Component\npatches:\n- target: {kind: Deployment}\n  path: d.yaml\n- target: {kind: StatefulSet}\n  path: s.yaml\nreplacements:\n- targets:\n  - select: {kind: StatefulSet}\n    fieldPaths: [spec.x]\n";
+    let with = |component: &str, file: &str, content: &str| {
+        let mut c = case(bump("1.3.0"));
+        listed_without_data(&mut c);
+        main_gets(&mut c, "components/x/kustomization.yaml", component);
+        main_gets(&mut c, "components/x/d.yaml", "kind: Deployment\n");
+        main_gets(&mut c, &format!("components/x/{file}"), content);
+        main_gets(
+            &mut c,
+            "apps/a/kustomization.yaml",
+            "components:\n- ../../components/x\n",
+        );
+        c
+    };
+    let c = with(component, "s.yaml", "kind: StatefulSet\nspec: {}\n");
+    assert_eq!(run(&c), Outcome::Done);
+    assert_ne!(main_of(&c), c.fake.first_main, "{}", why(&c));
+
+    // The same file as a resource too, a file no patch names, a comment that names it, and every other sign in the patch.
+    let listed = format!("{component}resources:\n- s.yaml\n");
+    let dotted = format!("{component}resources:\n- ./s.yaml\n");
+    let comment = component.replace("  path: s.yaml", "  # path: s.yaml");
+    let claims = "kind: StatefulSet\nspec:\n  volumeClaimTemplates: []\n";
+    for (component, file, content, what) in [
+        (
+            listed.as_str(),
+            "s.yaml",
+            "kind: StatefulSet\n",
+            "also a resource",
+        ),
+        (
+            dotted.as_str(),
+            "s.yaml",
+            "kind: StatefulSet\n",
+            "also a resource, dotted",
+        ),
+        (
+            component,
+            "other.yaml",
+            "kind: StatefulSet\n",
+            "not a patch",
+        ),
+        (
+            comment.as_str(),
+            "s.yaml",
+            "kind: StatefulSet\n",
+            "named in a comment",
+        ),
+        (component, "s.yaml", claims, "a patch that adds a claim"),
+    ] {
+        let c = with(component, file, content);
+        assert!(
+            why(&c).contains("keeps data on a volume"),
+            "{what}: {}",
+            why(&c)
+        );
+        refused(&c, what);
+    }
+}
+
+#[test]
 fn an_app_that_holds_nothing_still_goes_through() {
     let mut c = case(bump("1.3.0"));
     main_gets(&mut c, "apps/a/tls.yaml", "# a persistentVolumeClaim: none\nkind: Certificate\nspec:\n  secretName: a-tls\n  volumes:\n    - name: t\n      secret: { secretName: a-tls }\n  annotations:\n    secret.reloader.stakater.com/reload: a-tls\n  securityContext: { privileged: false }\n");

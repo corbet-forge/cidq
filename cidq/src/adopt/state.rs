@@ -66,8 +66,46 @@ fn documents(text: &str) -> Vec<Vec<&str>> {
     docs
 }
 
-/// Why one manifest holds its app; `accepted`: the signs that do not.
-fn manifest(text: &str, accepted: &[&str]) -> Option<&'static str> {
+/// The files the kustomizations of `files` (path, text) name as patches and nowhere as resources, by full path. Such a file
+/// changes a StatefulSet the app has and creates none.
+fn patch_files(files: &[(String, String)]) -> Vec<String> {
+    let patch =
+        Regex::new(r#"(?:^|[\s{,])path:[ \t]*["']?([^\s"',{}]+)"#).expect("a fixed expression");
+    let item = Regex::new(r#"^\s*-\s+["']?([^\s"',{}:]+)["']?\s*$"#).expect("a fixed expression");
+    let mut found = Vec::new();
+    for (path, text) in files {
+        let (base, name) = path.rsplit_once('/').unwrap_or(("", path));
+        if !matches!(name, "kustomization.yaml" | "kustomization.yml") {
+            continue;
+        }
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .map(|l| l.split(" #").next().unwrap_or(l))
+            .collect();
+        let resources: Vec<&str> = lines
+            .iter()
+            .filter_map(|l| {
+                item.captures(l)
+                    .map(|c| c.get(1).map_or("", |m| m.as_str()))
+            })
+            .collect();
+        for file in lines
+            .iter()
+            .flat_map(|l| patch.captures_iter(l))
+            .map(|c| c.get(1).map_or("", |m| m.as_str()))
+        {
+            // A plain name in the same folder only: any other spelling is judged as what it says it is.
+            if !file.contains('/') && !resources.iter().any(|r| r.ends_with(file)) {
+                found.push(format!("{base}/{file}"));
+            }
+        }
+    }
+    found
+}
+
+/// Why one manifest holds its app; `accepted`: the signs that do not; `patch`: a kustomization names it as a patch only.
+fn manifest(text: &str, accepted: &[&str], patch: bool) -> Option<&'static str> {
     let held = |name: &'static str| {
         (!accepted.contains(&name)).then(|| {
             SIGNS
@@ -105,15 +143,15 @@ fn manifest(text: &str, accepted: &[&str]) -> Option<&'static str> {
                 in_patches = pair.captures(line).is_some_and(|c| {
                     matches!(
                         &c[1],
-                        "patches" | "patchesJson6902" | "patchesStrategicMerge"
+                        "patches" | "patchesJson6902" | "patchesStrategicMerge" | "replacements"
                     )
                 });
             }
             for c in pair.captures_iter(line) {
                 let (key, value) = (&c[1], c.get(2).map_or("", |v| v.as_str()));
-                // A kustomize patch targeting StatefulSet does not create one; a real StatefulSet is caught in its own
+                // A kustomize patch or replacement targeting StatefulSet does not create one; a real StatefulSet is caught in its own
                 // manifest.
-                if kustomize && in_patches && key == "kind" && value == "StatefulSet" {
+                if (patch || kustomize && in_patches) && key == "kind" && value == "StatefulSet" {
                     continue;
                 }
                 if let Some(why) = sign(key, value).and_then(held) {
@@ -175,6 +213,7 @@ pub fn held(
         if rc != 0 || list.trim_matches('\0').is_empty() {
             return Err(format!("{folder}: cannot be listed"));
         }
+        let mut files = Vec::new();
         for entry in list.split('\0').filter(|e| !e.is_empty()) {
             let (meta, path) = entry
                 .split_once('\t')
@@ -193,12 +232,16 @@ pub fn held(
             if rc != 0 {
                 return Err(format!("{path}: cannot be read"));
             }
-            if let Some(why) = manifest(&text, accepted) {
+            files.push((path.to_owned(), text));
+        }
+        let patches = patch_files(&files);
+        for (path, text) in &files {
+            if let Some(why) = manifest(text, accepted, patches.contains(path)) {
                 return Ok(Some(format!("{path}: the app {why}")));
             }
             let base = path.rsplit_once('/').map_or("", |(dir, _)| dir);
             let away = format!("{path}: the app takes manifests from outside its folder");
-            let Some(named) = outside(base, &text) else {
+            let Some(named) = outside(base, text) else {
                 return Ok(Some(away));
             };
             for other in named {
