@@ -28,8 +28,13 @@ pub struct Kustomization {
     pub wait: bool,
     /// The commit whose rollout ended well last.
     pub revision: String,
-    /// The commit Flux tried last: a red answer is about this one.
+    /// The content that rolled out well last, and the one Flux tried last: Ready is about that one.
+    pub applied: String,
     pub tried: String,
+    /// The content its source holds now, and the commit that is from. Flux names content by its digest, so only the source
+    /// says which commit an answer is about.
+    pub content: String,
+    pub origin: String,
 }
 
 pub trait Forge {
@@ -138,15 +143,30 @@ fn output(program: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The Kustomizations of a `kubectl get -o json` answer.
+/// The Kustomizations of a `kubectl get -o json` answer that also lists the artifacts they apply.
 pub fn parse_kustomizations(text: &str) -> Result<Vec<Kustomization>, String> {
     let v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let items = v["items"].as_array().ok_or("no items")?;
-    if items.is_empty() {
+    if !items.iter().any(|i| i["kind"] == "Kustomization") {
         return Err("Flux lists no Kustomization".into());
     }
+    let artifact = |k: &serde_json::Value| {
+        let from = &k["spec"]["sourceRef"];
+        let namespace = [&from["namespace"], &k["metadata"]["namespace"]]
+            .into_iter()
+            .find(|n| n.is_string());
+        items
+            .iter()
+            .find(|i| {
+                i["kind"] == from["kind"]
+                    && i["metadata"]["name"] == from["name"]
+                    && Some(&i["metadata"]["namespace"]) == namespace
+            })
+            .map_or(&serde_json::Value::Null, |i| &i["status"]["artifact"])
+    };
     Ok(items
         .iter()
+        .filter(|i| i["kind"] == "Kustomization")
         .map(|k| {
             let s = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
             let ready = k["status"]["conditions"]
@@ -183,7 +203,10 @@ pub fn parse_kustomizations(text: &str) -> Result<Vec<Kustomization>, String> {
                 suspended: k["spec"]["suspend"].as_bool().unwrap_or(false),
                 wait: k["spec"]["wait"].as_bool().unwrap_or(false),
                 revision: commit("lastAppliedOriginRevision", "lastAppliedRevision"),
+                applied: s(&k["status"]["lastAppliedRevision"]),
                 tried: s(&k["status"]["lastAttemptedRevision"]),
+                content: s(&artifact(k)["revision"]),
+                origin: s(&artifact(k)["metadata"]["org.opencontainers.image.revision"]),
             }
         })
         .collect())
@@ -221,7 +244,7 @@ impl World for Programs {
                 "--kubeconfig",
                 &self.kubeconfig,
                 "get",
-                "kustomizations.kustomize.toolkit.fluxcd.io",
+                "kustomizations.kustomize.toolkit.fluxcd.io,externalartifacts.source.toolkit.fluxcd.io",
                 "--all-namespaces",
                 "-o",
                 "json",

@@ -264,6 +264,12 @@ fn ready_owners(all: &[Kustomization], files: &[String]) -> Result<Vec<Kustomiza
         if commit_of(&k.revision).is_none() {
             return Err(format!("{} does not say which commit it has applied", k.id));
         }
+        if commit_of(&k.origin).is_none() {
+            return Err(format!(
+                "{} does not say which commit its content is from",
+                k.id
+            ));
+        }
         if !owners.iter().any(|o| o.id == k.id) {
             owners.push(k.clone());
         }
@@ -301,38 +307,7 @@ struct Undecided {
     /// The main it was pushed on.
     base: String,
     /// The Kustomizations to watch once it is on main.
-    owners: Vec<Watched>,
-}
-
-/// A Kustomization to watch.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Watched {
-    id: String,
-    /// The content Flux had tried before the watched commit reached it: a red answer about that is none about ours. For an
-    /// adoption what it had tried then, for a take-back the content being repaired.
-    red_about: Option<String>,
-}
-
-impl Watched {
-    /// One line of the `applying` file: the id, and after a space what the known red is about.
-    fn line(&self) -> String {
-        match &self.red_about {
-            None => self.id.clone(),
-            Some(tried) => format!("{} {tried}", self.id),
-        }
-    }
-
-    fn parse(line: &str) -> Option<Self> {
-        let (id, red_about) = match line.split_once(' ') {
-            None => (line, None),
-            Some((id, tried)) => (id, Some(tried)),
-        };
-        let whole = |s: &str| !s.is_empty() && !s.contains(char::is_whitespace);
-        (whole(id) && red_about.is_none_or(whole)).then(|| Self {
-            id: id.to_owned(),
-            red_about: red_about.map(str::to_owned),
-        })
-    }
+    owners: Vec<String>,
 }
 
 /// The line of a take-back's message that names the commit it undoes.
@@ -499,7 +474,7 @@ impl Run<'_> {
     /// Watch Flux until every Kustomization of the pending adoption has applied a commit that holds ours and is ready,
     /// which with `spec.wait` means rolled out. No time limit of this program: a red answer, of Flux or of main's checks, is
     /// what ends the wait early.
-    fn watch(&self, sha: &str, owners: &[Watched]) -> Result<Seen, Outcome> {
+    fn watch(&self, sha: &str, owners: &[String]) -> Result<Seen, Outcome> {
         loop {
             let all = self.world.kustomizations().map_err(|e| {
                 eprintln!("adopt: cannot ask Flux: {e}");
@@ -511,24 +486,28 @@ impl Run<'_> {
             })?;
             let mut waiting = Vec::new();
             let mut red = None;
-            for Watched { id, red_about } in owners {
+            let holds_ours = |revision: &str| match commit_of(revision) {
+                Some(commit) => is_ancestor(&self.git, sha, commit).map_err(|e| {
+                    eprintln!("adopt: {e}");
+                    Outcome::Fault
+                }),
+                None => Ok(false),
+            };
+            for id in owners {
                 let Some(k) = all.iter().find(|k| &k.id == id) else {
                     return Err(self.stop(&format!("{sha}: {id} is gone")));
                 };
-                // a red answer about what was tried before ours is none about ours
-                if k.ready == Some(false) && red_about.as_ref() != Some(&k.tried) {
-                    red = Some(id.clone());
+                // Once ours has rolled out, a later commit's red is not ours any more.
+                if holds_ours(&k.revision)? {
                     continue;
                 }
-                let holds_ours = match commit_of(&k.revision) {
-                    Some(applied) => is_ancestor(&self.git, sha, applied).map_err(|e| {
-                        eprintln!("adopt: {e}");
-                        Outcome::Fault
-                    })?,
-                    None => false,
-                };
-                if k.ready != Some(true) || !holds_ours {
-                    waiting.push(id.as_str());
+                // An answer is about ours when it is about the content the folder has now, and that is of a commit that
+                // holds ours. A folder that went to another content and back before Flux looked has nothing to roll out.
+                let ours = holds_ours(&k.origin)?;
+                match k.ready {
+                    Some(true) if ours && k.applied == k.content => {}
+                    Some(false) if ours && k.tried == k.content => red = Some(id.clone()),
+                    _ => waiting.push(id.as_str()),
                 }
             }
             // Check main's statuses before clearing `applying` so a red check wins over a ready rollout.
@@ -564,11 +543,10 @@ impl Run<'_> {
     }
 
     /// Watch `sha` to its end, and take it back if its rollout ends red and its app keeps no data.
-    fn see_through(&self, sha: &str, owners: &[Watched]) -> Result<(), Outcome> {
+    fn see_through(&self, sha: &str, owners: &[String]) -> Result<(), Outcome> {
         let mut sha = sha.to_owned();
-        let mut owners = owners.to_vec();
         loop {
-            let id = match self.watch(&sha, &owners)? {
+            let id = match self.watch(&sha, owners)? {
                 Seen::RolledOut => return Ok(()),
                 Seen::Red(id) => id,
             };
@@ -579,12 +557,9 @@ impl Run<'_> {
                 Err(e) => return Err(self.stop(&format!("{red}, and {e}"))),
             }
             say(&format!("{red}: taking it back"));
-            match self.take_back(&sha, &owners, false) {
-                Ok(Some((back, watched))) => (sha, owners) = (back, watched),
-                Ok(None) => return Ok(()),
-                Err(e) => {
-                    return Err(self.stop(&format!("{red}, and it cannot be taken back: {e}")))
-                }
+            match self.take_back(&sha, owners)? {
+                Some(back) => sha = back,
+                None => return Ok(()),
             }
         }
     }
@@ -630,26 +605,29 @@ impl Run<'_> {
             .map(|s| s.trim().to_owned()))
     }
 
-    /// Put the current main without the changes of `sha` on main. Everything that landed since stays. `None`: main has none
-    /// of them any more, somebody else took them back.
-    ///
-    /// `again`: a former run was cut off in this very step, and `owners` come from the record of its take-back.
+    /// Put the current main without the changes of `sha` on main and give that commit. Everything that landed since stays.
+    /// `None`: main has none of them any more, somebody else took them back.
     ///
     /// The record of a take-back that did not reach main stays until the next one replaces it: it is all that says main
-    /// still carries a red adoption.
-    fn take_back(
-        &self,
-        sha: &str,
-        owners: &[Watched],
-        again: bool,
-    ) -> Result<Option<(String, Vec<Watched>)>, String> {
+    /// still carries a red adoption. So an outage is a fault, and the next run goes on; only what no later run can do
+    /// better stops the program.
+    fn take_back(&self, sha: &str, owners: &[String]) -> Result<Option<String>, Outcome> {
+        let fault = |e: String| {
+            eprintln!("adopt: {e}");
+            Outcome::Fault
+        };
+        let cannot = |e: &str| {
+            self.stop(&format!(
+                "{sha} ended red, and it cannot be taken back: {e}"
+            ))
+        };
         // Main may move while the commit is made; each round starts from the main of that moment.
         loop {
-            if self.switched_off()? {
-                return Err("it is switched off".into());
+            if self.switched_off().map_err(fault)? {
+                return Err(cannot("it is switched off"));
             }
-            let main = self.main()?;
-            self.known_signature(&main)?;
+            let main = self.main().map_err(fault)?;
+            self.known_signature(&main).map_err(|e| cannot(&e))?;
             let base = format!("--merge-base={sha}");
             let before = format!("{sha}^");
             let (rc, tree) = self.git.capture(&[
@@ -661,61 +639,40 @@ impl Run<'_> {
                 &before,
             ]);
             if rc != 0 {
-                return Err("what landed since changed the same lines".into());
+                return Err(cannot("what landed since changed the same lines"));
             }
             let (rc, had) = self
                 .git
                 .capture(&["rev-parse", &format!("{main}^{{tree}}")]);
             if rc != 0 {
-                return Err(format!("{main} cannot be read"));
+                return Err(fault(format!("{main} cannot be read")));
             }
             if had.trim() == tree.trim() {
                 say(&format!("{sha}: somebody took it back already"));
-                self.forget()?;
+                self.forget().map_err(fault)?;
                 return Ok(None);
             }
             let (rc, title) = self.git.capture(&["log", "-1", "--format=%s", sha]);
             if rc != 0 {
-                return Err(format!("{sha} cannot be read"));
+                return Err(fault(format!("{sha} cannot be read")));
             }
             let message = format!(
                 "Take back \"{}\"\n\nIts rollout ended red. The version stays out until a newer one is proposed.\n\n{TAKES_BACK}{sha}\n",
                 title.trim()
             );
-            let back = self.signed(&main, tree.trim(), &message)?;
-            // Asked after the red answer. What an owner still had from before the adoption is what the take-back brings it
-            // again: a red answer about that counts.
-            let all = self.world.kustomizations()?;
-            let watched = owners
-                .iter()
-                .map(|w| {
-                    let now = all.iter().find(|k| k.id == w.id);
-                    let tried = now.map(|k| k.tried.clone()).filter(|t| !t.is_empty());
-                    let red_about = if again {
-                        let red = now.is_some_and(|k| k.ready == Some(false));
-                        w.red_about.clone().or(tried.filter(|_| red))
-                    } else {
-                        tried.filter(|t| w.red_about.as_ref() != Some(t))
-                    };
-                    Watched {
-                        id: w.id.clone(),
-                        red_about,
-                    }
-                })
-                .collect::<Vec<_>>();
-            self.record(&back, &main, &watched)?;
-            match self.push_leased(&back, &main)? {
-                Settled::Landed => return Ok(Some((back, watched))),
-                Settled::Moved => {}
+            let back = self.signed(&main, tree.trim(), &message).map_err(fault)?;
+            self.record(&back, &main, owners).map_err(fault)?;
+            if let Settled::Landed = self.push_leased(&back, &main).map_err(fault)? {
+                return Ok(Some(back));
             }
         }
     }
 
     /// Write the `applying` file.
-    fn record(&self, sha: &str, main: &str, owners: &[Watched]) -> Result<(), String> {
+    fn record(&self, sha: &str, main: &str, owners: &[String]) -> Result<(), String> {
         let mut applying = format!("{sha}\n{main}\n");
-        for w in owners {
-            applying.push_str(&format!("{}\n", w.line()));
+        for id in owners {
+            applying.push_str(&format!("{id}\n"));
         }
         let path = self.file("applying");
         let part = path.with_extension("part");
@@ -748,10 +705,15 @@ impl Run<'_> {
                 let serves = made.get(unit).is_some_and(|m| match m {
                     Ok(m) => {
                         m.main == main
-                            || self
-                                .git
-                                .run_silent(&["diff", "--quiet", &m.main, main, "--", &folder])
-                                == 0
+                            || self.git.run_silent(&[
+                                "diff",
+                                "--quiet",
+                                &m.main,
+                                main,
+                                "--",
+                                &folder,
+                                state::SHARED,
+                            ]) == 0
                     }
                     Err(_) => true,
                 });
@@ -815,12 +777,12 @@ impl Run<'_> {
         let mut lines = text.lines();
         let sha = lines.next().unwrap_or_default().to_owned();
         let base = lines.next().unwrap_or_default().to_owned();
-        let owners: Option<Vec<Watched>> = lines.map(Watched::parse).collect();
-        let owners = owners.filter(|o| is_sha(&sha) && is_sha(&base) && !o.is_empty());
-        let Some(owners) = owners else {
+        let owners: Vec<String> = lines.map(str::to_owned).collect();
+        let whole = |s: &String| !s.is_empty() && !s.contains(char::is_whitespace);
+        if !is_sha(&sha) || !is_sha(&base) || owners.is_empty() || !owners.iter().all(whole) {
             eprintln!("adopt: the applying file is damaged");
             return Err(Outcome::Fault);
-        };
+        }
         let fault = |e: String| {
             eprintln!("adopt: {e}");
             Outcome::Fault
@@ -848,13 +810,17 @@ impl Run<'_> {
         red: &str,
         back: &str,
         base: &str,
-        owners: &[Watched],
+        owners: &[String],
         push: &Push,
     ) -> Result<(), Outcome> {
         let fault = |e: String| {
             eprintln!("adopt: {e}");
             Outcome::Fault
         };
+        // The rules may have changed since: an app now listed with data is no longer taken back.
+        if !self.may_take_back(red).map_err(fault)? {
+            return Err(self.stop(&format!("{red} ended red")));
+        }
         say(&format!("{red}: going on to take it back"));
         if matches!(push, Push::Undecided) {
             self.known_signature(base).map_err(fault)?;
@@ -862,12 +828,9 @@ impl Run<'_> {
                 return self.see_through(back, owners);
             }
         }
-        match self.take_back(red, owners, true) {
-            Ok(Some((back, watched))) => self.see_through(&back, &watched),
-            Ok(None) => Ok(()),
-            Err(e) => Err(self.stop(&format!(
-                "{red} ended red, and it cannot be taken back: {e}"
-            ))),
+        match self.take_back(red, owners)? {
+            Some(back) => self.see_through(&back, owners),
+            None => Ok(()),
         }
     }
 
@@ -947,7 +910,7 @@ impl Run<'_> {
         p: &Proposal,
         main: &str,
         change: &Change,
-        owners: &[Watched],
+        owners: &[String],
         again: Option<&str>,
     ) -> Result<Land, String> {
         let sha = match again {
@@ -1134,19 +1097,13 @@ impl Run<'_> {
                     ));
                     continue;
                 }
-                let watched: Vec<Watched> = owners
-                    .iter()
-                    .map(|k| Watched {
-                        id: k.id.clone(),
-                        red_about: Some(k.tried.clone()).filter(|t| !t.is_empty()),
-                    })
-                    .collect();
+                let watched: Vec<String> = owners.iter().map(|k| k.id.clone()).collect();
                 let again = undecided.as_ref().map(|u| u.sha.as_str());
                 if let Some(u) = &undecided {
                     // Whoever owned the files when the commit was first pushed is watched: other owners now, and the
                     // record would name them while the first push may still arrive.
-                    let same_owners = watched.iter().map(|w| &w.id).collect::<BTreeSet<_>>()
-                        == u.owners.iter().map(|w| &w.id).collect::<BTreeSet<_>>();
+                    let same_owners = watched.iter().collect::<BTreeSet<_>>()
+                        == u.owners.iter().collect::<BTreeSet<_>>();
                     match self.is_commit_of(&u.sha, p, &change) {
                         Ok(true) if same_owners => {}
                         Ok(_) => {

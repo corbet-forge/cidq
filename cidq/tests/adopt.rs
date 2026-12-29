@@ -52,8 +52,10 @@ struct Fake {
     after_back: Cell<Option<bool>>,
     /// Looks at which Flux still tells of the red rollout after the take-back is on main.
     old_red: Cell<u32>,
-    /// Looks at which Flux is red about what it had before the adoption.
+    /// Looks at which Flux is red about a main from before the adoption.
     not_yet: Cell<u32>,
+    /// Flux never took up the adoption, so a take-back brings it nothing new.
+    never_left: Cell<bool>,
     /// Commits that somebody else puts on main while a backup is made, one per backup.
     during: RefCell<Vec<String>>,
     /// The backup units started, and what they do: write this stamp, or fail.
@@ -97,6 +99,10 @@ impl World for Fake {
         }
         self.backed_up.borrow_mut().push(unit.to_owned());
         if let Some(stamp) = self.backup.borrow().clone()? {
+            // A real backup takes longer than the second its stamp counts in.
+            if self.backed_up.borrow().len() > 1 {
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+            }
             let at = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -110,29 +116,32 @@ impl World for Fake {
         let applied = main != self.first_main;
         let back =
             git(&self.origin, &["log", "-1", "--format=%B", "main"]).contains("Takes-Back: ");
+        // Its source still holds what was there before this main: `red`, the adoption's, or `before`.
         let old_red = back && self.old_red.get() > 0;
-        let after = match (back, old_red) {
-            (true, true) => Some(false),
-            (true, false) => self.after_back.get(),
-            (false, _) => self.after.get(),
-        };
-        let tried = if old_red {
-            "red".to_owned()
-        } else {
-            "before".to_owned()
-        };
         let not_yet = applied && !back && self.not_yet.get() > 0;
-        let (tried, after) = if not_yet {
-            ("before".to_owned(), Some(false))
-        } else if applied && !back {
-            ("red".to_owned(), after)
+        let (content, origin, ready) = if !applied {
+            ("before", self.first_main.clone(), self.ready.get())
+        } else if old_red {
+            let red = git(&self.origin, &["rev-parse", "main^"]);
+            ("adopted", red, Some(false))
+        } else if not_yet {
+            ("other", self.first_main.clone(), Some(false))
+        } else if back {
+            ("before", main.clone(), self.after_back.get())
         } else {
-            (tried, after)
+            ("adopted", main.clone(), self.after.get())
         };
-        let applied_sha = if applied && after == Some(true) && self.stale.get() == 0 {
+        let good = ready == Some(true) && self.stale.get() == 0;
+        // A take-back that brings content which never left has nothing to apply: the commit Flux names stays the old one.
+        let applied_sha = if applied && good && !self.never_left.get() {
             main
         } else {
             self.first_main.clone()
+        };
+        let origin = if self.stale.get() > 0 {
+            self.first_main.clone()
+        } else {
+            origin
         };
         Ok(self
             .apps
@@ -140,11 +149,14 @@ impl World for Fake {
             .map(|app| Kustomization {
                 id: format!("ns/{app}"),
                 path: format!("apps/{app}"),
-                ready: if applied { after } else { self.ready.get() },
+                ready,
                 suspended: false,
                 wait: true,
                 revision: format!("green@sha1:{applied_sha}"),
-                tried: tried.clone(),
+                applied: if good { content } else { "before" }.to_owned(),
+                tried: content.to_owned(),
+                content: content.to_owned(),
+                origin: format!("green@sha1:{origin}"),
             })
             .collect())
     }
@@ -286,6 +298,7 @@ fn case_with(extra: &str, change: impl Fn(&Path)) -> Case {
         after_back: Cell::new(Some(true)),
         old_red: Cell::new(0),
         not_yet: Cell::new(0),
+        never_left: Cell::new(false),
         during: RefCell::new(Vec::new()),
         backed_up: RefCell::new(Vec::new()),
         backup: RefCell::new(Ok(None)),
@@ -691,7 +704,7 @@ fn both_switches_and_the_dry_run_change_nothing() {
 #[test]
 fn flux_answers_are_read() {
     let k = cidq::adopt::outside::parse_kustomizations(
-        r#"{"items":[{"metadata":{"namespace":"ns","name":"a"},"spec":{"path":"./apps/a/"},"status":{"lastAppliedRevision":"r","conditions":[{"type":"Ready","status":"Unknown"}]}}]}"#,
+        r#"{"items":[{"kind":"ExternalArtifact","metadata":{"namespace":"other","name":"a"},"status":{"artifact":{"revision":"latest@sha256:ff"}}},{"kind":"ExternalArtifact","metadata":{"namespace":"ns","name":"a"},"status":{"artifact":{"revision":"latest@sha256:ee","metadata":{"org.opencontainers.image.revision":"green@sha1:dd"}}}},{"kind":"Kustomization","metadata":{"namespace":"ns","name":"a"},"spec":{"path":"./apps/a/","sourceRef":{"kind":"ExternalArtifact","name":"a"}},"status":{"lastAppliedRevision":"r","conditions":[{"type":"Ready","status":"Unknown"}]}}]}"#,
     )
     .unwrap();
     assert_eq!(
@@ -702,6 +715,11 @@ fn flux_answers_are_read() {
             k[0].suspended
         ),
         ("ns/a", "apps/a", None, false)
+    );
+    assert_eq!(k.len(), 1, "the artifact is no Kustomization");
+    assert_eq!(
+        (k[0].content.as_str(), k[0].origin.as_str()),
+        ("latest@sha256:ee", "green@sha1:dd")
     );
     assert!(cidq::adopt::outside::parse_kustomizations(r#"{"items":[]}"#).is_err());
 }
@@ -982,7 +1000,7 @@ fn the_keyring_does_not_outlive_the_run() {
 #[test]
 fn flux_waiting_for_another_is_no_red_and_the_origin_commit_counts() {
     let k = cidq::adopt::outside::parse_kustomizations(
-        r#"{"items":[{"metadata":{"namespace":"ns","name":"a.after"},"spec":{"path":"apps/a/after","wait":true},"status":{"lastAppliedRevision":"latest@sha256:aa","lastAppliedOriginRevision":"green@sha1:bb","conditions":[{"type":"Ready","status":"False","reason":"DependencyNotReady"}]}},{"metadata":{"namespace":"ns","name":"b"},"spec":{"path":"apps/b"},"status":{"lastAppliedRevision":"green@sha1:cc","conditions":[{"type":"Ready","status":"False","reason":"HealthCheckFailed"}]}}]}"#,
+        r#"{"items":[{"kind":"Kustomization","metadata":{"namespace":"ns","name":"a.after"},"spec":{"path":"apps/a/after","wait":true},"status":{"lastAppliedRevision":"latest@sha256:aa","lastAppliedOriginRevision":"green@sha1:bb","conditions":[{"type":"Ready","status":"False","reason":"DependencyNotReady"}]}},{"kind":"Kustomization","metadata":{"namespace":"ns","name":"b"},"spec":{"path":"apps/b"},"status":{"lastAppliedRevision":"green@sha1:cc","conditions":[{"type":"Ready","status":"False","reason":"HealthCheckFailed"}]}}]}"#,
     )
     .unwrap();
     assert_eq!(
@@ -994,7 +1012,7 @@ fn flux_waiting_for_another_is_no_red_and_the_origin_commit_counts() {
         (Some(false), false, "green@sha1:cc")
     );
     let k = cidq::adopt::outside::parse_kustomizations(
-        r#"{"items":[{"metadata":{"namespace":"ns","name":"c"},"spec":{"path":"apps/c"},"status":{"lastAttemptedRevision":"latest@sha256:dd","conditions":[{"type":"Ready","status":"False","reason":"ArtifactFailed"}]}}]}"#,
+        r#"{"items":[{"kind":"Kustomization","metadata":{"namespace":"ns","name":"c"},"spec":{"path":"apps/c"},"status":{"lastAttemptedRevision":"latest@sha256:dd","conditions":[{"type":"Ready","status":"False","reason":"ArtifactFailed"}]}}]}"#,
     )
     .unwrap();
     assert_eq!(
@@ -1125,7 +1143,7 @@ fn a_take_back_cut_off_after_its_push_is_watched_to_its_end() {
     let base = git(&c.origin, &["rev-parse", "main^"]);
     std::fs::write(
         c.settings.state.join("applying"),
-        format!("{back}\n{base}\nns/a red\n"),
+        format!("{back}\n{base}\nns/a\n"),
     )
     .unwrap();
     c.fake.old_red.set(1);
@@ -1145,6 +1163,17 @@ fn a_red_answer_about_what_was_there_before_is_none_about_the_adoption() {
     assert_eq!(git(&c.origin, &["rev-list", "--count", "main"]), "2");
 }
 
+#[test]
+fn a_take_back_of_what_flux_never_took_up_ends() {
+    let mut c = case(bump("1.3.0"));
+    listed_without_data(&mut c);
+    c.fake.after.set(Some(false));
+    c.fake.never_left.set(true);
+    assert_eq!(run(&c), Outcome::Done);
+    assert!(git(&c.origin, &["log", "-1", "--format=%s", "main"]).starts_with("Take back"));
+    assert!(!c.settings.state.join("applying").exists());
+}
+
 /// A red adoption on main, and the state a kill leaves between the record of its take-back and the push: the adoption, the
 /// take-back, and the state's text.
 fn cut_off_before_the_take_back() -> (Case, String, String) {
@@ -1157,7 +1186,7 @@ fn cut_off_before_the_take_back() -> (Case, String, String) {
     git(&c.origin, &["update-ref", "refs/heads/main", &red]);
     std::fs::write(
         c.settings.state.join("applying"),
-        format!("{back}\n{red}\nns/a red\n"),
+        format!("{back}\n{red}\nns/a\n"),
     )
     .unwrap();
     (c, red, back)
@@ -1219,6 +1248,32 @@ fn a_take_back_cut_off_before_its_push_is_finished() {
     assert_eq!(main_of(&c), theirs);
     assert!(!c.settings.state.join("applying").exists());
     assert!(!c.settings.state.join("stopped").exists());
+}
+
+#[test]
+fn an_app_listed_with_data_since_is_no_longer_taken_back() {
+    let (mut c, red, _) = cut_off_before_the_take_back();
+    c.settings
+        .rules
+        .apps
+        .insert("a".into(), Backup::Jobs(vec!["a-files".into()]));
+    assert_eq!(run(&c), Outcome::Stopped);
+    assert_eq!(main_of(&c), red);
+}
+
+#[test]
+fn an_outage_during_a_take_back_is_a_fault_and_the_next_run_finishes_it() {
+    let (c, red, back) = cut_off_before_the_take_back();
+    // The forge takes no push now, and says so in no way that settles it.
+    let hook = c.origin.join("hooks/pre-receive");
+    common::exec_file(&hook, "#!/bin/sh\nexit 1\n");
+    assert_eq!(run(&c), Outcome::Fault);
+    assert_eq!(main_of(&c), red);
+    assert!(c.settings.state.join("applying").exists());
+    assert!(!c.settings.state.join("stopped").exists());
+    std::fs::remove_file(&hook).unwrap();
+    assert_eq!(run(&c), Outcome::Done);
+    assert_eq!(main_of(&c), back);
 }
 
 #[test]
@@ -1299,7 +1354,11 @@ fn a_stamp_that_the_backup_did_not_write_does_not_count() {
 
 #[test]
 fn an_app_that_changed_since_its_backup_gets_a_new_one() {
-    for (path, backups) in [("apps/a/more.yaml", 2), ("apps/b/more.yaml", 1)] {
+    for (path, backups) in [
+        ("apps/a/more.yaml", 2),
+        ("components/x/c.yaml", 2),
+        ("apps/b/more.yaml", 1),
+    ] {
         let (c, stamp) = backed_by_a_unit();
         *c.fake.backup.borrow_mut() = Ok(Some(stamp.clone()));
         let other = somebody_adds(&c, &c.fake.first_main, path, "a: 1\n");
@@ -2072,7 +2131,7 @@ fn leased_push_handles_landed_moved_and_undecided_in_land_and_resume() {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 3, "{text}");
         assert_eq!(lines[1], c.fake.first_main);
-        assert_eq!(lines[2], "ns/a before");
+        assert_eq!(lines[2], "ns/a");
         let recorded = lines[0].to_owned();
         (c, block, recorded)
     };

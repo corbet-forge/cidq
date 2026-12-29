@@ -176,7 +176,7 @@ fn manifest(text: &str, accepted: &[&str], patch: bool) -> Option<&'static str> 
 }
 
 /// The folder of the repository's shared parts (classes, priorities): an app that takes them is judged with them.
-const SHARED: &str = "components/";
+pub const SHARED: &str = "components/";
 
 /// The paths a manifest names that lead out of its folder, resolved from the folder `base`. `None`: one leaves the repository.
 fn outside(base: &str, text: &str) -> Option<Vec<String>> {
