@@ -56,6 +56,8 @@ struct Fake {
     not_yet: Cell<u32>,
     /// Flux is content with the first main until the adoption lands, whatever else lands before it.
     lags: Cell<bool>,
+    /// Somebody has suspended the Kustomizations after the adoption landed.
+    suspended: Cell<bool>,
     /// Flux never took up the adoption, so a take-back brings it nothing new.
     never_left: Cell<bool>,
     /// Commits that somebody else puts on main while a backup is made, one per backup.
@@ -117,8 +119,10 @@ impl World for Fake {
         let main = git(&self.origin, &["rev-parse", "main"]);
         let ours = || git(&self.origin, &["log", "--format=%B", "main"]).contains("Adopted-From: ");
         let applied = main != self.first_main && (!self.lags.get() || ours());
-        let back =
-            git(&self.origin, &["log", "-1", "--format=%B", "main"]).contains("Takes-Back: ");
+        let back = git(&self.origin, &["log", "-1", "--format=%B", "main"])
+            .lines()
+            .last()
+            .is_some_and(|l| l.starts_with("Takes-Back: "));
         // Its source still holds what was there before this main: `red`, the adoption's, or `before`.
         let old_red = back && self.old_red.get() > 0;
         let not_yet = applied && !back && self.not_yet.get() > 0;
@@ -153,7 +157,7 @@ impl World for Fake {
                 id: format!("ns/{app}"),
                 path: format!("apps/{app}"),
                 ready,
-                suspended: false,
+                suspended: applied && self.suspended.get(),
                 wait: true,
                 revision: format!("green@sha1:{applied_sha}"),
                 applied: if good { content } else { "before" }.to_owned(),
@@ -302,6 +306,7 @@ fn case_with(extra: &str, change: impl Fn(&Path)) -> Case {
         old_red: Cell::new(0),
         not_yet: Cell::new(0),
         lags: Cell::new(false),
+        suspended: Cell::new(false),
         never_left: Cell::new(false),
         during: RefCell::new(Vec::new()),
         backed_up: RefCell::new(Vec::new()),
@@ -594,13 +599,18 @@ fn an_app_whose_backup_is_not_done_or_that_is_not_listed_stays() {
     let beside =
         |c: &Case, what: &str| c.settings.state.parent().unwrap().join("backup").join(what);
     let mut kept: Vec<(&str, Case)> = Vec::new();
-    for what in ["old", "none", "failed", "running"] {
+    for what in ["old", "future", "a link", "none", "failed", "running"] {
         kept.push((what, case(bump("1.3.0"))));
     }
     for (what, c) in kept {
         let stamp = beside(&c, "verified").join("a");
         match what {
             "old" => std::fs::write(&stamp, "1000\n").unwrap(),
+            "future" => std::fs::write(&stamp, "99999999999\n").unwrap(),
+            "a link" => {
+                std::fs::rename(&stamp, stamp.with_extension("real")).unwrap();
+                std::os::unix::fs::symlink(stamp.with_extension("real"), &stamp).unwrap();
+            }
             "none" => std::fs::remove_file(&stamp).unwrap(),
             _ => {
                 let dir = beside(
@@ -1198,6 +1208,71 @@ fn a_red_that_may_be_another_commits_is_not_taken_back() {
 }
 
 #[test]
+fn one_mixed_red_among_several_stops() {
+    let (mut c, red, _) = cut_off_before_the_take_back();
+    c.fake.apps = vec!["a", "b"];
+    let first = &c.fake.first_main;
+    let applying = c.settings.state.join("applying");
+    std::fs::write(applying, format!("{red}\n{first}\nns/a\nns/b\n")).unwrap();
+    let other = somebody_adds(&c, &red, "apps/a/more.yaml", "a: 1\n");
+    git(&c.origin, &["update-ref", "refs/heads/main", &other]);
+    assert_eq!(run(&c), Outcome::Stopped);
+    assert_eq!(main_of(&c), other);
+    let why = std::fs::read_to_string(c.settings.state.join("stopped")).unwrap();
+    assert!(why.contains("another commit"), "{why}");
+}
+
+#[test]
+fn a_take_back_changes_nothing_outside_the_adoption() {
+    // The file went to another app since: git would change it there.
+    let (c, red, _) = cut_off_before_the_take_back();
+    somebody_adds(&c, &red, "apps/b/more.yaml", "a: 1\n");
+    git(
+        &c.work,
+        &["mv", "apps/a/deployment.yaml", "apps/b/moved.yaml"],
+    );
+    let moved = somebody_adds(&c, "HEAD", "apps/b/more.yaml", "a: 2\n");
+    git(&c.origin, &["update-ref", "refs/heads/main", &moved]);
+    assert_eq!(run(&c), Outcome::Stopped);
+    assert_eq!(main_of(&c), moved);
+}
+
+#[test]
+fn a_take_back_waits_while_main_says_off() {
+    let (c, red, _) = cut_off_before_the_take_back();
+    let off = somebody_adds(&c, &red, "ci/adopt-off", "off\n");
+    git(&c.origin, &["update-ref", "refs/heads/main", &off]);
+    assert_eq!(run(&c), Outcome::Stopped);
+    assert_eq!(main_of(&c), off);
+}
+
+#[test]
+fn a_title_that_reads_like_a_take_back_is_a_title() {
+    let mut c = case(bump("1.3.0"));
+    listed_without_data(&mut c);
+    let first = c.fake.first_main.clone();
+    c.fake.proposals.borrow_mut()[0].title = format!("Takes-Back: {first}");
+    assert_eq!(run(&c), Outcome::Done);
+    let adoption = main_of(&c);
+    assert_ne!(adoption, first);
+    // Its push is recorded, and main went elsewhere: forgotten, and nothing is reverted.
+    let other = somebody_adds(&c, &first, "apps/b/more.yaml", "a: 1\n");
+    git(&c.origin, &["update-ref", "refs/heads/main", &other]);
+    let applying = c.settings.state.join("applying");
+    std::fs::write(applying, format!("{adoption}\n{first}\nns/a\n")).unwrap();
+    assert_eq!(run(&c), Outcome::Done);
+    assert!(!git(&c.origin, &["log", "--format=%s", "main"]).contains("Take back"));
+}
+
+#[test]
+fn a_rollout_somebody_suspends_stops() {
+    let c = case(bump("1.3.0"));
+    c.fake.stale.set(1);
+    c.fake.suspended.set(true);
+    assert_eq!(run(&c), Outcome::Stopped);
+}
+
+#[test]
 fn an_app_whose_last_change_has_not_rolled_out_waits() {
     for (path, waits) in [
         ("apps/a/more.yaml", true),
@@ -1417,6 +1492,15 @@ fn an_app_that_changed_since_its_backup_gets_a_new_one() {
         assert_eq!(git(&c.origin, &["rev-parse", "main^"]), other, "{path}");
         assert_eq!(c.fake.backed_up.borrow().len(), backups, "{path}");
     }
+    // Undone again it looks the same, and it ran in between.
+    let (c, stamp) = backed_by_a_unit();
+    *c.fake.backup.borrow_mut() = Ok(Some(stamp));
+    let other = somebody_adds(&c, &c.fake.first_main, "apps/a/more.yaml", "a: 1\n");
+    git(&c.work, &["revert", "--no-edit", &other]);
+    let undone = somebody_adds(&c, "HEAD", "apps/b/more.yaml", "a: 1\n");
+    c.fake.during.borrow_mut().push(undone);
+    assert_eq!(run(&c), Outcome::Done);
+    assert_eq!(c.fake.backed_up.borrow().len(), 2);
 }
 
 #[test]
@@ -1532,6 +1616,9 @@ fn what_reaches_the_node_or_the_kernel_waits_for_a_person() {
         "host processes",
     );
     held_by("securityContext: { privileged: true }\n", "privileged");
+    held_by("securityContext: {\"privileged\":true}\n", "privileged");
+    held_by("securityContext:\n  privileged: yes\n", "privileged");
+    held_by("securityContext:\n  privileged:\n    true\n", "privileged");
 }
 
 #[test]

@@ -23,6 +23,8 @@ use check::{app_of, Change};
 use outside::{DigestError, Forge, Kustomization, Proposal, World};
 use rules::{Backup, Bot, Job, Rules};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -158,11 +160,24 @@ fn plain(path: &Path) -> Option<std::fs::Metadata> {
     path.symlink_metadata().ok().filter(|m| m.is_file())
 }
 
-/// When a backup last succeeded. A stamp is a regular file: a link is never followed, so a name that someone who may write the
-/// directory pointed elsewhere counts as no backup.
+/// When a backup last succeeded. A stamp is a regular file of root's or our own: a link is never followed, so a name that
+/// someone who may write the directory pointed elsewhere, or put there, counts as no backup. What is looked at is the file
+/// that is read, not the name a second time.
 fn stamped(path: &Path) -> Option<u64> {
-    plain(path)?;
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(path)
+        .ok()?;
+    let about = file.metadata().ok()?;
+    let trusted = [0, rustix::process::geteuid().as_raw()].contains(&about.uid());
+    if !about.is_file() || !trusted {
+        return None;
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    text.trim().parse().ok()
 }
 
 /// Every backup job of the apps a change touches has succeeded since it was last due, none is running or has failed.
@@ -186,6 +201,9 @@ fn backups(rules: &Rules, change: &Change) -> Result<(), String> {
             }
             let done =
                 stamped(path).ok_or_else(|| format!("{app}: no good backup ({name} has none)"))?;
+            if done > now() {
+                return Err(format!("{app}: {name} has a stamp from the future"));
+            }
             if done < last_due(job)? {
                 return Err(format!(
                     "{app}: {name} has not succeeded since it was last due"
@@ -380,6 +398,11 @@ impl Run<'_> {
             .map_err(|e| format!("cannot check the off file: {e}"))
     }
 
+    /// Whether the commit `main` of the repository says so.
+    fn off_on(&self, main: &str) -> bool {
+        self.git.succeeds_quietly(&format!("{main}:{OFF_IN_REPO}"))
+    }
+
     fn metrics(&self, stopped: bool) {
         let Some(path) = &self.settings.metrics else {
             return;
@@ -501,7 +524,7 @@ impl Run<'_> {
                 Outcome::Fault
             })?;
             let mut waiting = Vec::new();
-            let mut red = None;
+            let mut red: Option<(String, bool)> = None;
             let holds_ours = |revision: &str| match commit_of(revision) {
                 Some(commit) => is_ancestor(&self.git, sha, commit).map_err(|e| {
                     eprintln!("adopt: {e}");
@@ -517,6 +540,9 @@ impl Run<'_> {
                 if holds_ours(&k.revision)? {
                     continue;
                 }
+                if k.suspended {
+                    return Err(self.stop(&format!("{sha}: {id} was suspended before it was done")));
+                }
                 // An answer is about ours when it is about the content the folder has now, and that is of a commit that
                 // holds ours. A folder that went to another content and back before Flux looked has nothing to roll out.
                 let ours = holds_ours(&k.origin)?;
@@ -524,7 +550,9 @@ impl Run<'_> {
                     Some(true) if ours && k.applied == k.content => {}
                     Some(false) if ours && k.tried == k.content => {
                         let tried = commit_of(&k.origin).unwrap_or(sha);
-                        red = Some((id.clone(), !unchanged(&self.git, k, sha, tried)));
+                        let mixed = !unchanged(&self.git, k, sha, tried)
+                            || red.as_ref().is_some_and(|(_, mixed)| *mixed);
+                        red = Some((id.clone(), mixed));
                     }
                     _ => waiting.push(id.as_str()),
                 }
@@ -588,42 +616,41 @@ impl Run<'_> {
 
     /// Whether `sha` is an adoption, no take-back, and every app it touches is listed as one without data.
     fn may_take_back(&self, sha: &str) -> Result<bool, String> {
-        let (rc, body) = self.git.capture(&["log", "-1", "--format=%B", sha]);
-        if rc != 0 {
-            return Err(format!("{sha} cannot be read"));
-        }
-        if body.lines().any(|l| l.starts_with(TAKES_BACK)) {
+        if self.takes_back(sha)?.is_some() {
             return Ok(false);
         }
-        let (rc, files) = self.git.capture(&[
-            "diff-tree",
-            "-r",
-            "-z",
-            "--name-only",
-            "--no-commit-id",
-            sha,
-        ]);
-        if rc != 0 {
-            return Err(format!("the files of {sha} cannot be read"));
-        }
         let rules = &self.settings.rules;
-        let mut files = files.split('\0').filter(|f| !f.is_empty()).peekable();
-        Ok(files.peek().is_some()
-            && files.all(|f| {
+        let files = self.files_between(&format!("{sha}^"), sha)?;
+        Ok(!files.is_empty()
+            && files.iter().all(|f| {
                 app_of(&rules.root, f)
                     .is_some_and(|a| matches!(rules.apps.get(a), Some(Backup::None(_))))
             }))
     }
 
-    /// The commit `sha` takes back, if it is a take-back.
+    /// The files that differ between two commits or trees, a moved one by both its names.
+    fn files_between(&self, from: &str, to: &str) -> Result<BTreeSet<String>, String> {
+        let what = ["diff-tree", "-r", "-z", "--name-only", "--no-renames"];
+        let (rc, files) = self.git.capture(&[&what[..], &[from, to]].concat());
+        if rc != 0 {
+            return Err(format!("the files of {to} cannot be read"));
+        }
+        let files = files.split('\0').filter(|f| !f.is_empty());
+        Ok(files.map(str::to_owned).collect())
+    }
+
+    /// The commit `sha` takes back, if it is a take-back. Only the last line of a message says so, which is always written by
+    /// this program: the first one is the proposal's title, and that can say anything.
     fn takes_back(&self, sha: &str) -> Result<Option<String>, String> {
         let (rc, body) = self.git.capture(&["log", "-1", "--format=%B", sha]);
         if rc != 0 {
             return Err(format!("{sha} cannot be read"));
         }
         Ok(body
+            .trim_end()
             .lines()
-            .find_map(|l| l.strip_prefix(TAKES_BACK))
+            .last()
+            .and_then(|l| l.strip_prefix(TAKES_BACK))
             .map(|s| s.trim().to_owned()))
     }
 
@@ -649,6 +676,9 @@ impl Run<'_> {
                 return Err(cannot("it is switched off"));
             }
             let main = self.main().map_err(fault)?;
+            if self.off_on(&main) {
+                return Err(cannot("it is switched off on main"));
+            }
             self.known_signature(&main).map_err(|e| cannot(&e))?;
             let base = format!("--merge-base={sha}");
             let before = format!("{sha}^");
@@ -673,6 +703,12 @@ impl Run<'_> {
                 say(&format!("{sha}: somebody took it back already"));
                 self.forget().map_err(fault)?;
                 return Ok(None);
+            }
+            // Git follows a file that was moved since, also into another app, one with data perhaps.
+            let own = self.files_between(&before, sha).map_err(fault)?;
+            let back = self.files_between(&main, tree.trim()).map_err(fault)?;
+            if !back.is_subset(&own) {
+                return Err(cannot("its files were moved since"));
             }
             let (rc, title) = self.git.capture(&["log", "-1", "--format=%s", sha]);
             if rc != 0 {
@@ -703,6 +739,15 @@ impl Run<'_> {
             .map_err(|e| e.to_string())
     }
 
+    /// Whether no commit between `from` and `to` touched `paths`: one that was undone again has run in the meantime.
+    fn untouched(&self, from: &str, to: &str, paths: &[&str]) -> bool {
+        let range = format!("{from}..{to}");
+        let mut args = vec!["log", "-1", "--format=%H", &range, "--"];
+        args.extend(paths);
+        let (rc, found) = self.git.capture(&args);
+        rc == 0 && found.trim().is_empty()
+    }
+
     /// Make the backups of the apps a change touches that name a unit. `made`: the units this run has started, or why one
     /// failed. One start serves every app that has not changed on main since: it is from before all the run lands on it.
     fn back_up(
@@ -726,16 +771,7 @@ impl Run<'_> {
                 let folder = format!("{}{app}", rules.root);
                 let serves = made.get(unit).is_some_and(|m| match m {
                     Ok(m) => {
-                        m.main == main
-                            || self.git.run_silent(&[
-                                "diff",
-                                "--quiet",
-                                &m.main,
-                                main,
-                                "--",
-                                &folder,
-                                state::SHARED,
-                            ]) == 0
+                        m.main == main || self.untouched(&m.main, main, &[&folder, state::SHARED])
                     }
                     Err(_) => true,
                 });
@@ -844,7 +880,8 @@ impl Run<'_> {
             return Err(self.stop(&format!("{red} ended red")));
         }
         say(&format!("{red}: going on to take it back"));
-        if matches!(push, Push::Undecided) {
+        // Switched off on main, `take_back` stops with the reason.
+        if matches!(push, Push::Undecided) && !self.off_on(base) {
             self.known_signature(base).map_err(fault)?;
             if let Settled::Landed = self.push_leased(back, base).map_err(fault)? {
                 return self.see_through(back, owners);
@@ -1058,7 +1095,7 @@ impl Run<'_> {
             if let Err(e) = self.known_signature(&main) {
                 return fault(e);
             }
-            if self.git.succeeds_quietly(&format!("{main}:{OFF_IN_REPO}")) {
+            if self.off_on(&main) {
                 say(&format!("switched off ({OFF_IN_REPO} is on main)"));
                 return Outcome::Done;
             }

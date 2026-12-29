@@ -38,7 +38,8 @@ fn sign(key: &str, value: &str) -> Option<&'static str> {
         // A certificate's own secret says so in its name; anything else may be the password of a database or a key to a forge.
         "secretName" if !value.ends_with("-tls") => "credential",
         "serviceAccountName" => "account",
-        "privileged" | "hostPID" | "hostIPC" | "hostNetwork" if value == "true" => "node",
+        // YAML has many ways to say yes, and the value can be on the next line: only a plain no is one.
+        "privileged" | "hostPID" | "hostIPC" | "hostNetwork" if value != "false" => "node",
         "helmCharts" | "secretGenerator" => UNREADABLE,
         "kind" => match value {
             "PersistentVolumeClaim" | "StatefulSet" => "volume",
@@ -116,9 +117,10 @@ fn manifest(text: &str, accepted: &[&str], patch: bool) -> Option<&'static str> 
                 .map_or(name, |(_, says)| says)
         })
     };
-    // `key: value` at the start of a line or inside a `{ }` mapping; a quoted key or value is the same one.
+    // `key: value` at the start of a line or inside a `{ }` mapping; a quoted key or value is the same one, and JSON needs no
+    // space after the colon.
     let pair = Regex::new(
-        r#"(?:^\s*(?:-\s+)*|[{,]\s*)["']?([A-Za-z]+)["']?[ \t]*:(?:[ \t]+["']?([^,{}\[\]\s"']*)|$|(?:[ \t]*[{\[]))"#,
+        r#"(?:^\s*(?:-\s+)*|[{,]\s*)["']?([A-Za-z]+)["']?[ \t]*:[ \t]*["']?([^,{}\[\]\s"']*)"#,
     )
     .expect("a fixed expression");
     for doc in documents(text) {

@@ -413,7 +413,7 @@ proposal's changes. It does so only when
 - each app touched is listed under `[apps]`, and each backup job it names has succeeded since it was last due, none is
   running or has failed. A job with a `unit` (a systemd service) is instead made anew: the unit is started when every other
   check has passed, and must have written a new stamp before the push; another app of the same run uses it too, unless
-  something changed that app on main since;
+  a commit touched that app on main since;
 - the Flux Kustomizations of the changed files are ready, have `spec.wait` and say which commit they applied and
   which one their source's content is from, and have rolled out all that main holds for them.
 
