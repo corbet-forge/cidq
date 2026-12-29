@@ -94,6 +94,18 @@ impl Rules {
             .filter(|r| r.ends_with('/') && r.len() > 1)
             .ok_or("rules: root must be a directory ending in /")?
             .to_owned();
+        // A key at the wrong place would switch off what it says without a word.
+        let only = |what: &str, v: Option<&toml::Value>, keys: &[&str]| {
+            let known = |k: &&String| !keys.contains(&k.as_str());
+            match v
+                .and_then(toml::Value::as_table)
+                .and_then(|t| t.keys().find(known))
+            {
+                Some(k) => Err(format!("rules: {what}: unknown key {k}")),
+                None => Ok(()),
+            }
+        };
+        only("bot", table.get("bot"), &["login", "email"])?;
         let bot = |k: &str| {
             table
                 .get("bot")
@@ -206,6 +218,7 @@ impl Rules {
             .map(Vec::as_slice)
             .unwrap_or_default()
         {
+            only("major", Some(m), &["image", "tag"])?;
             let get = |k: &str| {
                 m.get(k)
                     .and_then(toml::Value::as_str)

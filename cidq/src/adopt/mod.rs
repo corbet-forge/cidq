@@ -263,7 +263,12 @@ fn proven(
     Ok(())
 }
 
-/// The open proposal with the app's ordinary updates (`renovate/app-<app>`), when `p` is another one of the same app: a major,
+fn goes_first(first: &Proposal) -> String {
+    let draft = if first.draft { ", a draft," } else { "" };
+    format!("#{}{draft} is of the same app and goes first", first.number)
+}
+
+/// The open proposal with the app's ordinary updates (`renovate/app-<app>`, also as a draft), when `p` is another one of the same app: a major,
 /// or a program that is updated apart from the rest. The ordinary one goes first, so that two steps of one app never meet.
 fn before<'a>(
     p: &Proposal,
@@ -1037,6 +1042,26 @@ impl Run<'_> {
         Ok((change, owners))
     }
 
+    /// Asked once more right before the push, for a backup takes minutes: whether the proposal is still the one that was
+    /// judged, its checks are still green, and nothing of its app that goes first was opened.
+    fn still(&self, p: &Proposal, main: &str, change: &Change) -> Result<(), Hold> {
+        let rules = &self.settings.rules;
+        let open = self.forge.proposals().map_err(Hold::Fault)?;
+        let same = |q: &Proposal| {
+            q.number == p.number && q.branch == p.branch && q.head == p.head && !q.draft
+        };
+        if !open.iter().any(same) {
+            return Err(Hold::Refused("it changed during its backup".into()));
+        }
+        if let Some(first) = before(p, &open, &rules.root, change) {
+            return Err(Hold::Refused(goes_first(first)));
+        }
+        let statuses = self.forge.statuses(&p.head).map_err(Hold::Fault)?;
+        green(&statuses, &rules.proposal_contexts, &rules.ignored_contexts)
+            .and_then(|()| proven(&self.git, rules, change, &statuses, main, &p.head))
+            .map_err(Hold::Refused)
+    }
+
     /// Commit, push and remember what to watch. `again` is the commit of an undecided push, taken as it is.
     fn land(
         &self,
@@ -1198,7 +1223,7 @@ impl Run<'_> {
             let mut landed = false;
             let mut moved = false;
             for p in proposals.iter().filter(|p| !done.contains(&p.number)) {
-                if !p.branch.starts_with("renovate/") {
+                if !p.branch.starts_with("renovate/") || p.draft {
                     continue;
                 }
                 let held = p.branch.starts_with("renovate/data-hold-");
@@ -1215,10 +1240,7 @@ impl Run<'_> {
                     Err(Hold::Fault(e)) => return fault(e),
                 };
                 if let Some(first) = before(p, &proposals, &self.settings.rules.root, &change) {
-                    say(&format!(
-                        "#{} waits: #{} is of the same app and goes first",
-                        p.number, first.number
-                    ));
+                    say(&format!("#{} waits: {}", p.number, goes_first(first)));
                     continue;
                 }
                 // Named is the step to a tag, not what comes after it under the same tag.
@@ -1264,6 +1286,14 @@ impl Run<'_> {
                 if let Err(why) = self.back_up(&change, &main, &mut made) {
                     say(&format!("#{} stays a proposal: {why}", p.number));
                     continue;
+                }
+                match self.still(p, &main, &change) {
+                    Ok(()) => {}
+                    Err(Hold::Refused(why)) => {
+                        say(&format!("#{} stays a proposal: {why}", p.number));
+                        continue;
+                    }
+                    Err(Hold::Fault(e)) => return fault(e),
                 }
                 match self.land(p, &main, &change, &watched, again) {
                     Ok(Land::Pushed(sha)) => {

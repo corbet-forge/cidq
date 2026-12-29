@@ -34,6 +34,8 @@ fn manifest(tag: &str, digest: &str) -> String {
     format!("kind: Deployment\nspec:\n  containers:\n    - name: a\n      image: docker.io/o/a:{tag}@{digest}   # why\n      args: [x]\n")
 }
 
+type Meanwhile = std::rc::Rc<dyn Fn(&Fake)>;
+
 #[derive(Clone)]
 struct Fake {
     origin: PathBuf,
@@ -64,6 +66,8 @@ struct Fake {
     never_left: Cell<bool>,
     /// Commits that somebody else puts on main while a backup is made, one per backup.
     during: RefCell<Vec<String>>,
+    /// What else happens while the first backup is made.
+    meanwhile: RefCell<Option<Meanwhile>>,
     /// The backup units started, and what they do: write this stamp, or fail.
     backed_up: RefCell<Vec<String>>,
     backup: RefCell<Result<Option<PathBuf>, String>>,
@@ -102,6 +106,10 @@ impl World for Fake {
         );
         if let Some(sha) = self.during.borrow_mut().pop() {
             git(&self.origin, &["update-ref", "refs/heads/main", &sha]);
+        }
+        let happens = self.meanwhile.borrow_mut().take();
+        if let Some(happens) = happens {
+            happens(self);
         }
         self.backed_up.borrow_mut().push(unit.to_owned());
         if let Some(stamp) = self.backup.borrow().clone()? {
@@ -276,6 +284,7 @@ fn case_with(extra: &str, change: impl Fn(&Path)) -> Case {
             branch: "renovate/x".into(),
             head: head.clone(),
             author: "bot".into(),
+            draft: false,
         }]),
         statuses: RefCell::new(HashMap::from([(
             head,
@@ -313,6 +322,7 @@ fn case_with(extra: &str, change: impl Fn(&Path)) -> Case {
         suspended: Cell::new(false),
         never_left: Cell::new(false),
         during: RefCell::new(Vec::new()),
+        meanwhile: RefCell::new(None),
         backed_up: RefCell::new(Vec::new()),
         backup: RefCell::new(Ok(None)),
     };
@@ -2130,6 +2140,7 @@ fn an_off_file_created_during_a_rollout_stops_before_the_next_push() {
         branch: "renovate/y".into(),
         head: head2.clone(),
         author: "bot".into(),
+        draft: false,
     });
     let first_head = c.fake.proposals.borrow()[0].head.clone();
     let green = c.fake.statuses.borrow()[&first_head].clone();
@@ -2730,6 +2741,7 @@ fn removing_stopped_after_repair_lets_the_next_run_adopt_afresh() {
         branch: "renovate/y".into(),
         head: head2.clone(),
         author: "bot".into(),
+        draft: false,
     });
     c.fake.statuses.borrow_mut().insert(
         head2,
@@ -2855,7 +2867,10 @@ const PROOF: &str = "check / proof (pull_request)";
 
 /// The case where app `a` has a proof of its own, which says `state` (nothing without one).
 fn proof_case(state: Option<&str>) -> Case {
-    let mut c = case(bump("1.3.0"));
+    with_proof(case(bump("1.3.0")), state)
+}
+
+fn with_proof(mut c: Case, state: Option<&str>) -> Case {
     c.settings.rules.proofs.insert("a".into(), PROOF.into());
     let head = c.fake.proposals.borrow()[0].head.clone();
     if let Some(state) = state {
@@ -2914,6 +2929,7 @@ fn the_ordinary_update_of_an_app_goes_before_its_other_ones() {
             branch: branch.into(),
             head: "0".repeat(40),
             author: "bot".into(),
+            draft: false,
         });
         c
     };
@@ -2921,6 +2937,124 @@ fn the_ordinary_update_of_an_app_goes_before_its_other_ones() {
     let c = other("renovate/app-b");
     assert_eq!(run(&c), Outcome::Done);
     assert_ne!(main_of(&c), c.fake.first_main, "another app holds nothing");
+}
+
+/// The case where app `a` has a proof and a backup made right before the push, during which `happens`.
+fn during_the_backup(happens: impl Fn(&Fake) + 'static) -> Case {
+    let (c, stamp) = backed_by_a_unit();
+    let c = with_proof(c, Some("success"));
+    *c.fake.backup.borrow_mut() = Ok(Some(stamp));
+    *c.fake.meanwhile.borrow_mut() = Some(std::rc::Rc::new(happens));
+    c
+}
+
+#[test]
+fn what_happens_during_the_backup_counts() {
+    fn webmail(draft: bool) -> Proposal {
+        Proposal {
+            number: 9,
+            title: "deps: update a's webmail".into(),
+            branch: "renovate/app-a".into(),
+            head: "0".repeat(40),
+            author: "bot".into(),
+            draft,
+        }
+    }
+    let says = |context: &'static str, state: &'static str| {
+        move |f: &Fake| {
+            let head = f.proposals.borrow()[0].head.clone();
+            let mut all = f.statuses.borrow_mut();
+            let list = all.get_mut(&head).unwrap();
+            list.retain(|(c, _)| c != context);
+            list.push((context.into(), state.into()));
+        }
+    };
+    let c = during_the_backup(|_| {});
+    assert_eq!(run(&c), Outcome::Done);
+    assert_ne!(main_of(&c), c.fake.first_main, "{}", why(&c));
+
+    for (what, c) in [
+        (
+            "the proof runs again",
+            during_the_backup(says(PROOF, "pending")),
+        ),
+        (
+            "the proof is red",
+            during_the_backup(says(PROOF, "failure")),
+        ),
+        (
+            "a check is red",
+            during_the_backup(says("check / lint (pull_request)", "failure")),
+        ),
+        (
+            "the webmail comes",
+            during_the_backup(|f| f.proposals.borrow_mut().push(webmail(false))),
+        ),
+        (
+            "the webmail comes as a draft",
+            during_the_backup(|f| f.proposals.borrow_mut().push(webmail(true))),
+        ),
+        (
+            "it is closed",
+            during_the_backup(|f| f.proposals.borrow_mut().clear()),
+        ),
+        (
+            "it becomes a draft",
+            during_the_backup(|f| f.proposals.borrow_mut()[0].draft = true),
+        ),
+        (
+            "its branch moves",
+            during_the_backup(|f| f.proposals.borrow_mut()[0].head = "1".repeat(40)),
+        ),
+    ] {
+        assert_eq!(run(&c), Outcome::Done, "{what}");
+        assert_eq!(c.fake.backed_up.borrow().len(), 1, "{what}: the backup ran");
+        assert_eq!(main_of(&c), c.fake.first_main, "{what}");
+    }
+}
+
+#[test]
+fn a_draft_does_not_go_and_still_holds_what_waits_for_it() {
+    let c = case(bump("1.3.0"));
+    c.fake.proposals.borrow_mut()[0].draft = true;
+    refused(&c, "a draft");
+    let c = case(bump("1.3.0"));
+    c.fake.proposals.borrow_mut().push(Proposal {
+        number: 9,
+        title: "deps: update a's webmail".into(),
+        branch: "renovate/app-a".into(),
+        head: "0".repeat(40),
+        author: "bot".into(),
+        draft: true,
+    });
+    refused(&c, "the ordinary one is a draft");
+}
+
+#[test]
+fn a_proof_whose_status_is_ignored_elsewhere_must_still_be_green() {
+    for (state, moves) in [
+        (None, false),
+        (Some("pending"), false),
+        (Some("failure"), false),
+        (Some("success"), true),
+    ] {
+        let mut c = proof_case(state);
+        c.settings.rules.ignored_contexts.push(PROOF.into());
+        assert_eq!(run(&c), Outcome::Done);
+        assert_eq!(main_of(&c) != c.fake.first_main, moves, "{state:?}");
+    }
+}
+
+#[test]
+fn a_key_at_the_wrong_place_is_an_error() {
+    let rules = |bot: &str, major: &str| {
+        Rules::parse(&format!(
+            "root = \"apps/\"\nproposal_contexts = [\"l\"]\nignored_contexts = []\nmain_contexts = [\"l\"]\nbot = {{ login = \"bot\", email = \"b@x\"{bot} }}\n[apps]\na = {{ none = \"no data\" }}\n[[major]]\nimage = \"i\"\ntag = \"2\"\n{major}"
+        ))
+    };
+    assert!(rules("", "").is_ok());
+    assert!(rules(", proof = \"p\"", "").is_err());
+    assert!(rules("", "proof = \"p\"\n").is_err());
 }
 
 #[test]

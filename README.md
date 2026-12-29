@@ -406,8 +406,10 @@ proposal's changes. It does so only when
 - an app with a `proof` in its row (the status of a check that tries the update itself, the old program and the new one on
   the same data) has it as `success`, and nothing in the app's folder changed on main since the commit the proposal was made
   from: the proof is then about what is on main. The bot has to bring such a proposal up to date when main moves (`rebaseWhen`);
-- no other open proposal is `renovate/app-<app>`, the app's ordinary updates: they go before a major and before a program of
-  the app that is updated apart from the rest;
+- no other open proposal is `renovate/app-<app>`, the app's ordinary updates, also not as a draft: they go before a major and
+  before a program of the app that is updated apart from the rest;
+- right before the push, after the backups, the forge is asked once more: the proposal has the same head and is still open and
+  no draft, its statuses and its proof are green, and no ordinary proposal of the app was opened;
 - each step is the same image with a newer tag, or the same tag rebuilt (another digest); the same kind of tag; no new
   major, where every number in a suffix is a version of its own (`pg16` to `pg17` is one), unless a `[[major]]` names
   image and tag. A `renovate/data-hold-**` proposal goes only when every step in it is named so;

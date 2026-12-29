@@ -13,6 +13,8 @@ pub struct Proposal {
     pub head: String,
     /// The login of the account that opened it.
     pub author: String,
+    /// Not ready to go itself; it still holds what has to wait for it.
+    pub draft: bool,
 }
 
 /// A Flux Kustomization.
@@ -84,7 +86,6 @@ impl Forge for ForgeApi {
                     .into_iter()
                     .filter(|p| {
                         p.state == PullState::Open
-                            && !p.draft
                             && p.base.branch == "main"
                             && p.head.repo.as_ref() == Some(&self.repo)
                     })
@@ -94,6 +95,7 @@ impl Forge for ForgeApi {
                         branch: p.head.branch,
                         head: p.head.sha,
                         author: p.author,
+                        draft: p.draft,
                     }),
             );
             match found.next {
