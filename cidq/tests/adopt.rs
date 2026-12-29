@@ -56,8 +56,8 @@ struct Fake {
     not_yet: Cell<u32>,
     /// Flux is content with the first main until the adoption lands, whatever else lands before it.
     lags: Cell<bool>,
-    /// One Kustomization applies the folder of all apps.
-    wide: Cell<bool>,
+    /// Beside the apps' own ones, one more Kustomization applies this folder.
+    wide: RefCell<Option<String>>,
     /// Somebody has suspended the Kustomizations after the adoption landed.
     suspended: Cell<bool>,
     /// Flux never took up the adoption, so a take-back brings it nothing new.
@@ -152,15 +152,13 @@ impl World for Fake {
         } else {
             origin
         };
-        Ok(self
-            .apps
-            .iter()
-            .map(|app| Kustomization {
-                id: format!("ns/{app}"),
-                path: match self.wide.get() {
-                    true => "apps".into(),
-                    false => format!("apps/{app}"),
-                },
+        let folders = self.apps.iter().map(|app| (*app, format!("apps/{app}")));
+        let wide = self.wide.borrow().clone().map(|path| ("wide", path));
+        Ok(folders
+            .chain(wide)
+            .map(|(name, path)| Kustomization {
+                id: format!("ns/{name}"),
+                path,
                 ready,
                 suspended: applied && self.suspended.get(),
                 wait: true,
@@ -311,7 +309,7 @@ fn case_with(extra: &str, change: impl Fn(&Path)) -> Case {
         old_red: Cell::new(0),
         not_yet: Cell::new(0),
         lags: Cell::new(false),
-        wide: Cell::new(false),
+        wide: RefCell::new(None),
         suspended: Cell::new(false),
         never_left: Cell::new(false),
         during: RefCell::new(Vec::new()),
@@ -1252,20 +1250,33 @@ fn a_take_back_leaves_an_app_somebody_touched_since() {
 
 #[test]
 fn an_adoption_main_was_set_back_from_is_forgotten() {
-    let (c, _, _) = cut_off_before_the_take_back();
+    // Somebody set main back and put the same image there by hand: theirs, and nothing of ours to undo.
+    let (c, red, _) = cut_off_before_the_take_back();
     let first = c.fake.first_main.clone();
-    git(&c.origin, &["update-ref", "refs/heads/main", &first]);
+    let image = git(
+        &c.origin,
+        &["show", &format!("{red}:apps/a/deployment.yaml")],
+    ) + "\n";
+    let theirs = somebody_adds(&c, &first, "apps/a/deployment.yaml", &image);
+    git(&c.origin, &["update-ref", "refs/heads/main", &theirs]);
     c.fake.after.set(Some(true));
+    c.fake.proposals.borrow_mut().clear();
     assert_eq!(run(&c), Outcome::Done);
     assert!(!c.settings.state.join("applying").exists());
-    assert!(!git(&c.origin, &["log", "--format=%s", "main"]).contains("Take back"));
+    assert_eq!(main_of(&c), theirs);
 }
 
 #[test]
 fn a_kustomization_of_more_than_the_app_stays() {
-    let c = case(bump("1.3.0"));
-    c.fake.wide.set(true);
-    refused(&c, "one Kustomization for all apps");
+    for path in ["apps", ""] {
+        let (c, _) = backed_by_a_unit();
+        *c.fake.wide.borrow_mut() = Some(path.to_owned());
+        refused(&c, "one Kustomization for all apps, beside the app's own");
+        assert!(
+            c.fake.backed_up.borrow().is_empty(),
+            "nothing is backed up for it"
+        );
+    }
 }
 
 #[test]

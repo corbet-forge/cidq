@@ -283,9 +283,14 @@ fn ready_owners(
     let mut owners: Vec<Kustomization> = Vec::new();
     for file in files {
         let k = owner(all, file).ok_or_else(|| format!("no Kustomization applies {file}"))?;
-        // One that applies more than the app can change it from outside the app's folder, where nobody here looks.
+        // One that applies more than the app can change it from outside the app's folder, where nobody here looks, also
+        // beside the app's own one.
         let app = app_of(root, file).ok_or_else(|| format!("{file}: in no app"))?;
-        if !Path::new(&k.path).starts_with(format!("{root}{app}")) {
+        let folder = format!("{root}{app}");
+        let wide = |k: &&Kustomization| {
+            Path::new(file).starts_with(&k.path) && !Path::new(&k.path).starts_with(&folder)
+        };
+        if let Some(k) = all.iter().find(wide) {
             return Err(format!("{} applies more than {app}", k.id));
         }
         if k.suspended {
