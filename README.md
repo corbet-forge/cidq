@@ -403,6 +403,11 @@ proposal's changes. It does so only when
 - every changed file is an existing `.yaml`/`.yml` below `root` in one app only (several apps in one proposal are
   refused), no key, secret or generated file, and every changed line is an `image:` line that differs only in the
   reference, in any number of files of that app; the commit message lists what moved;
+- an app with a `proof` in its row (the status of a check that tries the update itself, the old program and the new one on
+  the same data) has it as `success`, and nothing in the app's folder changed on main since the commit the proposal was made
+  from: the proof is then about what is on main. The bot has to bring such a proposal up to date when main moves (`rebaseWhen`);
+- no other open proposal is `renovate/app-<app>`, the app's ordinary updates: they go before a major and before a program of
+  the app that is updated apart from the rest;
 - each step is the same image with a newer tag, or the same tag rebuilt (another digest); the same kind of tag; no new
   major, where every number in a suffix is a version of its own (`pg16` to `pg17` is one), unless a `[[major]]` names
   image and tag. A `renovate/data-hold-**` proposal goes only when every step in it is named so;

@@ -2850,3 +2850,88 @@ fn zero_indented_kustomize_patches_for_statefulset_and_following_doc() {
     assert!(why(&c).contains("it waits for a person"), "{}", why(&c));
     refused(&c, "real StatefulSet in next doc after zero-indented patch");
 }
+
+const PROOF: &str = "check / proof (pull_request)";
+
+/// The case where app `a` has a proof of its own, which says `state` (nothing without one).
+fn proof_case(state: Option<&str>) -> Case {
+    let mut c = case(bump("1.3.0"));
+    c.settings.rules.proofs.insert("a".into(), PROOF.into());
+    let head = c.fake.proposals.borrow()[0].head.clone();
+    if let Some(state) = state {
+        c.fake
+            .statuses
+            .borrow_mut()
+            .get_mut(&head)
+            .unwrap()
+            .push((PROOF.into(), state.into()));
+    }
+    c
+}
+
+/// Somebody else's commit on main that writes `text` to `path`.
+fn main_moves(c: &mut Case, path: &str, text: &str) {
+    git(&c.work, &["checkout", "-q", "main"]);
+    git(&c.work, &["config", "commit.gpgsign", "true"]);
+    write(&c.work, path, text);
+    git(&c.work, &["add", "-A"]);
+    git(&c.work, &["commit", "-qm", "other"]);
+    git(&c.work, &["push", "-q", c.origin.to_str().unwrap(), "main"]);
+    c.fake.first_main = main_of(c);
+}
+
+#[test]
+fn an_app_with_a_proof_moves_only_when_it_is_green() {
+    for state in [None, Some("pending"), Some("failure")] {
+        refused(&proof_case(state), &format!("the proof is {state:?}"));
+    }
+    let c = proof_case(Some("success"));
+    assert_eq!(run(&c), Outcome::Done);
+    assert_ne!(main_of(&c), c.fake.first_main);
+}
+
+#[test]
+fn a_proof_is_about_the_app_as_it_is_on_main() {
+    let mut c = proof_case(Some("success"));
+    main_moves(&mut c, "apps/a/settings.json", "{}\n");
+    refused(&c, "the app's folder moved after the proof");
+
+    // Another app may move: the proof is still about this one.
+    let mut c = proof_case(Some("success"));
+    main_moves(&mut c, "apps/b/deployment.yaml", "other: 1\n");
+    assert_eq!(run(&c), Outcome::Done);
+    assert_ne!(main_of(&c), c.fake.first_main);
+}
+
+#[test]
+fn the_ordinary_update_of_an_app_goes_before_its_other_ones() {
+    let other = |branch: &str| {
+        let c = case(bump("1.3.0"));
+        // Its checks have not reported, so it cannot go itself.
+        c.fake.proposals.borrow_mut().push(Proposal {
+            number: 9,
+            title: "deps: update a's webmail".into(),
+            branch: branch.into(),
+            head: "0".repeat(40),
+            author: "bot".into(),
+        });
+        c
+    };
+    refused(&other("renovate/app-a"), "the ordinary one waits");
+    let c = other("renovate/app-b");
+    assert_eq!(run(&c), Outcome::Done);
+    assert_ne!(main_of(&c), c.fake.first_main, "another app holds nothing");
+}
+
+#[test]
+fn a_proof_names_a_status() {
+    let rules = |proof: &str| {
+        Rules::parse(&format!(
+            "root = \"apps/\"\nproposal_contexts = [\"l\"]\nignored_contexts = []\nmain_contexts = [\"l\"]\nbot = {{ login = \"bot\", email = \"b@x\" }}\n[apps]\na = {{ none = \"no data\", proof = {proof} }}\n"
+        ))
+    };
+    assert_eq!(rules("\"p\"").unwrap().proofs["a"], "p");
+    for wrong in ["\"\"", "\" \"", "true", "[\"p\"]"] {
+        assert!(rules(wrong).is_err(), "{wrong}");
+    }
+}

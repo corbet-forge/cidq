@@ -231,6 +231,52 @@ fn backups(rules: &Rules, change: &Change) -> Result<(), String> {
     Ok(())
 }
 
+/// An app with a proof of its own: the proof is green, and nothing of the app changed on main since the commit the proposal
+/// was made from, which is what the proof compared it with.
+fn proven(
+    git: &Git,
+    rules: &Rules,
+    change: &Change,
+    statuses: &[(String, String)],
+    main: &str,
+    head: &str,
+) -> Result<(), String> {
+    for file in &change.files {
+        let app = app_of(&rules.root, file).ok_or_else(|| format!("{file}: in no app"))?;
+        let Some(proof) = rules.proofs.get(app) else {
+            continue;
+        };
+        green(
+            statuses,
+            std::slice::from_ref(proof),
+            &rules.ignored_contexts,
+        )?;
+        let (rc, base) = git.capture(&["merge-base", main, head]);
+        if rc != 0 {
+            return Err("cannot tell what the proposal was made from".into());
+        }
+        let folder = format!("{}{app}", rules.root);
+        if git.run_silent(&["diff", "--quiet", base.trim(), main, "--", &folder]) != 0 {
+            return Err(format!("{app} changed on main since {proof} looked at it"));
+        }
+    }
+    Ok(())
+}
+
+/// The open proposal with the app's ordinary updates (`renovate/app-<app>`), when `p` is another one of the same app: a major,
+/// or a program that is updated apart from the rest. The ordinary one goes first, so that two steps of one app never meet.
+fn before<'a>(
+    p: &Proposal,
+    open: &'a [Proposal],
+    root: &str,
+    change: &Change,
+) -> Option<&'a Proposal> {
+    let app = app_of(root, change.files.first()?)?;
+    let ordinary = format!("renovate/app-{app}");
+    open.iter()
+        .find(|q| q.branch == ordinary && q.number != p.number)
+}
+
 fn is_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -968,6 +1014,7 @@ impl Run<'_> {
         }
         own_commits(&self.git, &rules.bot, main, &p.head).map_err(Hold::Refused)?;
         let change = check::check(&self.git, rules, main, &p.head).map_err(Hold::Refused)?;
+        proven(&self.git, rules, &change, &statuses, main, &p.head).map_err(Hold::Refused)?;
         backups(rules, &change).map_err(Hold::Refused)?;
         for (_, _, image) in &change.moved {
             let found = self
@@ -1167,6 +1214,13 @@ impl Run<'_> {
                     }
                     Err(Hold::Fault(e)) => return fault(e),
                 };
+                if let Some(first) = before(p, &proposals, &self.settings.rules.root, &change) {
+                    say(&format!(
+                        "#{} waits: #{} is of the same app and goes first",
+                        p.number, first.number
+                    ));
+                    continue;
+                }
                 // Named is the step to a tag, not what comes after it under the same tag.
                 let named = |old: &rules::Image, new: &rules::Image| {
                     let majors = &self.settings.rules.majors;

@@ -60,6 +60,9 @@ pub struct Rules {
     pub apps: BTreeMap<String, Backup>,
     /// By app, the signs of [`SIGNS`] that do not hold it, beside those its backups answer.
     pub accepts: BTreeMap<String, Vec<String>>,
+    /// By app, the status of a check that tries the update itself (the old program and the new one on the same data). It must
+    /// be `success`, and about the app as it is on main.
+    pub proofs: BTreeMap<String, String>,
     pub majors: Vec<Major>,
 }
 
@@ -146,6 +149,7 @@ impl Rules {
         }
         let mut apps = BTreeMap::new();
         let mut accepts = BTreeMap::new();
+        let mut proofs = BTreeMap::new();
         let listed = table
             .get("apps")
             .and_then(toml::Value::as_table)
@@ -154,7 +158,7 @@ impl Rules {
             if let Some(table) = value.as_table() {
                 if let Some(k) = table
                     .keys()
-                    .find(|k| !["none", "backups", "accepts"].contains(&k.as_str()))
+                    .find(|k| !["none", "backups", "accepts", "proof"].contains(&k.as_str()))
                 {
                     return Err(format!("rules: {name}: unknown key {k}"));
                 }
@@ -167,6 +171,13 @@ impl Rules {
                         return Err(format!("rules: {name}: there is no sign {s}"));
                     }
                     accepts.insert(name.clone(), signs);
+                }
+                if let Some(proof) = table.get("proof") {
+                    let context = proof
+                        .as_str()
+                        .filter(|c| !c.trim().is_empty())
+                        .ok_or_else(|| format!("rules: {name}: proof must name a status"))?;
+                    proofs.insert(name.clone(), context.to_owned());
                 }
             }
             let backup = if let Some(reason) = value.get("none").and_then(toml::Value::as_str) {
@@ -222,6 +233,7 @@ impl Rules {
             jobs,
             apps,
             accepts,
+            proofs,
             majors,
         })
     }
