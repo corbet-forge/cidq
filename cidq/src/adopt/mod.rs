@@ -308,8 +308,8 @@ struct Undecided {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Watched {
     id: String,
-    /// What Flux had tried when a take-back was pushed: a red answer about that is the one being repaired. `None` for an
-    /// adoption, before which everything was ready: there every red answer counts.
+    /// The content Flux had tried before the watched commit reached it: a red answer about that is none about ours. For an
+    /// adoption what it had tried then, for a take-back the content being repaired.
     red_about: Option<String>,
 }
 
@@ -337,6 +337,15 @@ impl Watched {
 
 /// The line of a take-back's message that names the commit it undoes.
 const TAKES_BACK: &str = "Takes-Back: ";
+
+/// One start of a backup unit.
+struct Made {
+    /// The main it was made for: an app that changed on main since needs a new one.
+    main: String,
+    /// The latest moment that can be called the start, and the stamps as they were then.
+    at: u64,
+    before: BTreeMap<String, Option<u64>>,
+}
 
 /// How a watched commit ended.
 enum Seen {
@@ -425,7 +434,7 @@ impl Run<'_> {
     }
 
     /// Decide the fate of a leased push of `sha` onto `base` against a freshly fetched `main`.
-    /// Removes `applying` only when `main` has moved past `base` without taking `sha`.
+    /// Leaves `applying` alone: whether a push that went elsewhere is forgotten is the caller's to say.
     fn settle(&self, sha: &str, base: &str) -> Result<Push, String> {
         let now = self.main()?;
         // A wrong base would make an unmoved main look moved and drop the record of a push that can still land.
@@ -439,11 +448,15 @@ impl Run<'_> {
             return Ok(Push::Landed);
         }
         if now != base {
-            std::fs::remove_file(self.file("applying"))
-                .map_err(|e| format!("cannot remove the applying file: {e}"))?;
             return Ok(Push::Moved);
         }
         Ok(Push::Undecided)
+    }
+
+    /// Nothing is under way any more.
+    fn forget(&self) -> Result<(), String> {
+        std::fs::remove_file(self.file("applying"))
+            .map_err(|e| format!("cannot remove the applying file: {e}"))
     }
 
     /// Push `sha` with a lease on `base` and settle the outcome by the three rules.
@@ -502,7 +515,7 @@ impl Run<'_> {
                 let Some(k) = all.iter().find(|k| &k.id == id) else {
                     return Err(self.stop(&format!("{sha}: {id} is gone")));
                 };
-                // a red answer about an older commit is none about ours: it was ready before the push
+                // a red answer about what was tried before ours is none about ours
                 if k.ready == Some(false) && red_about.as_ref() != Some(&k.tried) {
                     red = Some(id.clone());
                     continue;
@@ -566,8 +579,9 @@ impl Run<'_> {
                 Err(e) => return Err(self.stop(&format!("{red}, and {e}"))),
             }
             say(&format!("{red}: taking it back"));
-            match self.take_back(&sha, &owners) {
-                Ok((back, watched)) => (sha, owners) = (back, watched),
+            match self.take_back(&sha, &owners, false) {
+                Ok(Some((back, watched))) => (sha, owners) = (back, watched),
+                Ok(None) => return Ok(()),
                 Err(e) => {
                     return Err(self.stop(&format!("{red}, and it cannot be taken back: {e}")))
                 }
@@ -604,8 +618,31 @@ impl Run<'_> {
             }))
     }
 
-    /// Put the current main without the changes of `sha` on main. Everything that landed since stays.
-    fn take_back(&self, sha: &str, owners: &[Watched]) -> Result<(String, Vec<Watched>), String> {
+    /// The commit `sha` takes back, if it is a take-back.
+    fn takes_back(&self, sha: &str) -> Result<Option<String>, String> {
+        let (rc, body) = self.git.capture(&["log", "-1", "--format=%B", sha]);
+        if rc != 0 {
+            return Err(format!("{sha} cannot be read"));
+        }
+        Ok(body
+            .lines()
+            .find_map(|l| l.strip_prefix(TAKES_BACK))
+            .map(|s| s.trim().to_owned()))
+    }
+
+    /// Put the current main without the changes of `sha` on main. Everything that landed since stays. `None`: main has none
+    /// of them any more, somebody else took them back.
+    ///
+    /// `again`: a former run was cut off in this very step, and `owners` come from the record of its take-back.
+    ///
+    /// The record of a take-back that did not reach main stays until the next one replaces it: it is all that says main
+    /// still carries a red adoption.
+    fn take_back(
+        &self,
+        sha: &str,
+        owners: &[Watched],
+        again: bool,
+    ) -> Result<Option<(String, Vec<Watched>)>, String> {
         // Main may move while the commit is made; each round starts from the main of that moment.
         loop {
             if self.switched_off()? {
@@ -626,6 +663,17 @@ impl Run<'_> {
             if rc != 0 {
                 return Err("what landed since changed the same lines".into());
             }
+            let (rc, had) = self
+                .git
+                .capture(&["rev-parse", &format!("{main}^{{tree}}")]);
+            if rc != 0 {
+                return Err(format!("{main} cannot be read"));
+            }
+            if had.trim() == tree.trim() {
+                say(&format!("{sha}: somebody took it back already"));
+                self.forget()?;
+                return Ok(None);
+            }
             let (rc, title) = self.git.capture(&["log", "-1", "--format=%s", sha]);
             if rc != 0 {
                 return Err(format!("{sha} cannot be read"));
@@ -635,21 +683,29 @@ impl Run<'_> {
                 title.trim()
             );
             let back = self.signed(&main, tree.trim(), &message)?;
-            // Asked after the red answer, so this is what the red is about.
+            // Asked after the red answer. What an owner still had from before the adoption is what the take-back brings it
+            // again: a red answer about that counts.
             let all = self.world.kustomizations()?;
             let watched = owners
                 .iter()
                 .map(|w| {
-                    let tried = all.iter().find(|k| k.id == w.id).map(|k| k.tried.clone());
+                    let now = all.iter().find(|k| k.id == w.id);
+                    let tried = now.map(|k| k.tried.clone()).filter(|t| !t.is_empty());
+                    let red_about = if again {
+                        let red = now.is_some_and(|k| k.ready == Some(false));
+                        w.red_about.clone().or(tried.filter(|_| red))
+                    } else {
+                        tried.filter(|t| w.red_about.as_ref() != Some(t))
+                    };
                     Watched {
                         id: w.id.clone(),
-                        red_about: tried.filter(|t| !t.is_empty()),
+                        red_about,
                     }
                 })
                 .collect::<Vec<_>>();
             self.record(&back, &main, &watched)?;
             match self.push_leased(&back, &main)? {
-                Settled::Landed => return Ok((back, watched)),
+                Settled::Landed => return Ok(Some((back, watched))),
                 Settled::Moved => {}
             }
         }
@@ -668,12 +724,13 @@ impl Run<'_> {
             .map_err(|e| e.to_string())
     }
 
-    /// Make the backups of the apps a change touches that name a unit. `made`: the units this run has started, with the time
-    /// or why it failed; one start in a run is enough, it is from before everything the run lands on that app.
+    /// Make the backups of the apps a change touches that name a unit. `made`: the units this run has started, or why one
+    /// failed. One start serves every app that has not changed on main since: it is from before all the run lands on it.
     fn back_up(
         &self,
         change: &Change,
-        made: &mut BTreeMap<String, Result<u64, String>>,
+        main: &str,
+        made: &mut BTreeMap<String, Result<Made, String>>,
     ) -> Result<(), String> {
         let rules = &self.settings.rules;
         for file in &change.files {
@@ -687,16 +744,40 @@ impl Run<'_> {
                     .get(name)
                     .ok_or_else(|| format!("{app}: no backup {name}"))?;
                 let Some(unit) = &job.unit else { continue };
-                if !made.contains_key(unit) {
+                let folder = format!("{}{app}", rules.root);
+                let serves = made.get(unit).is_some_and(|m| match m {
+                    Ok(m) => {
+                        m.main == main
+                            || self
+                                .git
+                                .run_silent(&["diff", "--quiet", &m.main, main, "--", &folder])
+                                == 0
+                    }
+                    Err(_) => true,
+                });
+                if !serves {
                     say(&format!("{app}: backing up first ({unit})"));
-                    let at = now();
-                    made.insert(unit.clone(), self.world.back_up(unit).map(|()| at));
+                    let start = Made {
+                        main: main.to_owned(),
+                        at: now(),
+                        before: rules
+                            .jobs
+                            .values()
+                            .filter(|j| j.unit.as_ref() == Some(unit))
+                            .map(|j| (j.stamp.clone(), stamped(Path::new(&j.stamp))))
+                            .collect(),
+                    };
+                    made.insert(unit.clone(), self.world.back_up(unit).map(|()| start));
                 }
-                let since = made[unit]
-                    .clone()
+                let start = made[unit]
+                    .as_ref()
                     .map_err(|e| format!("{app}: the backup {name} failed: {e}"))?;
-                // A unit can end well without having made this backup; only its stamp says so.
-                if stamped(Path::new(&job.stamp)).is_none_or(|done| done < since) {
+                // A unit can end well without having made this backup; only its stamp says so: another one than before, and
+                // from between the start and now.
+                let stamp = stamped(Path::new(&job.stamp));
+                let new = stamp.is_some_and(|done| (start.at..=now()).contains(&done))
+                    && start.before.get(&job.stamp) != Some(&stamp);
+                if !new {
                     return Err(format!(
                         "{app}: {unit} ran and left no new stamp for {name}"
                     ));
@@ -740,14 +821,53 @@ impl Run<'_> {
             eprintln!("adopt: the applying file is damaged");
             return Err(Outcome::Fault);
         };
-        match self.settle(&sha, &base) {
-            Ok(Push::Landed) => self.see_through(&sha, &owners).map(|()| None),
-            Ok(Push::Moved) => Ok(None),
-            Ok(Push::Undecided) => Ok(Some(Undecided { sha, base, owners })),
-            Err(e) => {
-                eprintln!("adopt: {e}");
-                Err(Outcome::Fault)
+        let fault = |e: String| {
+            eprintln!("adopt: {e}");
+            Outcome::Fault
+        };
+        let push = self.settle(&sha, &base).map_err(fault)?;
+        // A take-back that is not on main yet: main still carries the red adoption, and no proposal comes before that.
+        if !matches!(push, Push::Landed) {
+            if let Some(red) = self.takes_back(&sha).map_err(fault)? {
+                return self
+                    .finish_taking_back(&red, &sha, &base, &owners, &push)
+                    .map(|()| None);
             }
+        }
+        match push {
+            Push::Landed => self.see_through(&sha, &owners).map(|()| None),
+            Push::Moved => self.forget().map(|()| None).map_err(fault),
+            Push::Undecided => Ok(Some(Undecided { sha, base, owners })),
+        }
+    }
+
+    /// Go on where a run was cut off between a red adoption `red` and its take-back `back` on main. As long as main has not
+    /// moved, that push may still arrive, so the very same commit is pushed again; afterwards a new one is made.
+    fn finish_taking_back(
+        &self,
+        red: &str,
+        back: &str,
+        base: &str,
+        owners: &[Watched],
+        push: &Push,
+    ) -> Result<(), Outcome> {
+        let fault = |e: String| {
+            eprintln!("adopt: {e}");
+            Outcome::Fault
+        };
+        say(&format!("{red}: going on to take it back"));
+        if matches!(push, Push::Undecided) {
+            self.known_signature(base).map_err(fault)?;
+            if let Settled::Landed = self.push_leased(back, base).map_err(fault)? {
+                return self.see_through(back, owners);
+            }
+        }
+        match self.take_back(red, owners, true) {
+            Ok(Some((back, watched))) => self.see_through(&back, &watched),
+            Ok(None) => Ok(()),
+            Err(e) => Err(self.stop(&format!(
+                "{red} ended red, and it cannot be taken back: {e}"
+            ))),
         }
     }
 
@@ -847,7 +967,10 @@ impl Run<'_> {
                 ));
                 Ok(Land::Pushed(sha))
             }
-            Settled::Moved => Ok(Land::Moved),
+            Settled::Moved => {
+                self.forget()?;
+                Ok(Land::Moved)
+            }
         }
     }
 
@@ -1015,15 +1138,15 @@ impl Run<'_> {
                     .iter()
                     .map(|k| Watched {
                         id: k.id.clone(),
-                        red_about: None,
+                        red_about: Some(k.tried.clone()).filter(|t| !t.is_empty()),
                     })
                     .collect();
                 let again = undecided.as_ref().map(|u| u.sha.as_str());
                 if let Some(u) = &undecided {
                     // Whoever owned the files when the commit was first pushed is watched: other owners now, and the
                     // record would name them while the first push may still arrive.
-                    let same_owners = watched.iter().collect::<BTreeSet<_>>()
-                        == u.owners.iter().collect::<BTreeSet<_>>();
+                    let same_owners = watched.iter().map(|w| &w.id).collect::<BTreeSet<_>>()
+                        == u.owners.iter().map(|w| &w.id).collect::<BTreeSet<_>>();
                     match self.is_commit_of(&u.sha, p, &change) {
                         Ok(true) if same_owners => {}
                         Ok(_) => {
@@ -1037,7 +1160,7 @@ impl Run<'_> {
                     }
                 }
                 // After every check that can refuse it: a backup is work.
-                if let Err(why) = self.back_up(&change, &mut made) {
+                if let Err(why) = self.back_up(&change, &main, &mut made) {
                     say(&format!("#{} stays a proposal: {why}", p.number));
                     continue;
                 }

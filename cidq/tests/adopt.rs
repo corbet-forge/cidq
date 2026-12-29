@@ -52,6 +52,10 @@ struct Fake {
     after_back: Cell<Option<bool>>,
     /// Looks at which Flux still tells of the red rollout after the take-back is on main.
     old_red: Cell<u32>,
+    /// Looks at which Flux is red about what it had before the adoption.
+    not_yet: Cell<u32>,
+    /// Commits that somebody else puts on main while a backup is made, one per backup.
+    during: RefCell<Vec<String>>,
     /// The backup units started, and what they do: write this stamp, or fail.
     backed_up: RefCell<Vec<String>>,
     backup: RefCell<Result<Option<PathBuf>, String>>,
@@ -84,11 +88,13 @@ impl World for Fake {
             .ok_or_else(|| DigestError::Missing("no such tag".into()))
     }
     fn back_up(&self, unit: &str) -> Result<(), String> {
-        assert_eq!(
-            git(&self.origin, &["rev-parse", "main"]),
-            self.first_main,
+        assert!(
+            !git(&self.origin, &["log", "--format=%B", "main"]).contains("Adopted-From: "),
             "the backup is from before the update"
         );
+        if let Some(sha) = self.during.borrow_mut().pop() {
+            git(&self.origin, &["update-ref", "refs/heads/main", &sha]);
+        }
         self.backed_up.borrow_mut().push(unit.to_owned());
         if let Some(stamp) = self.backup.borrow().clone()? {
             let at = std::time::SystemTime::now()
@@ -113,12 +119,15 @@ impl World for Fake {
         let tried = if old_red {
             "red".to_owned()
         } else {
-            format!("tried-{back}")
+            "before".to_owned()
         };
-        let tried = if applied && !back {
-            "red".to_owned()
+        let not_yet = applied && !back && self.not_yet.get() > 0;
+        let (tried, after) = if not_yet {
+            ("before".to_owned(), Some(false))
+        } else if applied && !back {
+            ("red".to_owned(), after)
         } else {
-            tried
+            (tried, after)
         };
         let applied_sha = if applied && after == Some(true) && self.stale.get() == 0 {
             main
@@ -140,6 +149,11 @@ impl World for Fake {
             .collect())
     }
     fn pause(&self) {
+        if self.not_yet.get() > 0 {
+            self.not_yet.set(self.not_yet.get() - 1);
+            self.waited.set(self.waited.get() + 1);
+            return;
+        }
         if self.old_red.get() > 0 {
             self.old_red.set(self.old_red.get() - 1);
             self.waited.set(self.waited.get() + 1);
@@ -271,6 +285,8 @@ fn case_with(extra: &str, change: impl Fn(&Path)) -> Case {
         waited: Cell::new(0),
         after_back: Cell::new(Some(true)),
         old_red: Cell::new(0),
+        not_yet: Cell::new(0),
+        during: RefCell::new(Vec::new()),
         backed_up: RefCell::new(Vec::new()),
         backup: RefCell::new(Ok(None)),
     };
@@ -1119,6 +1135,123 @@ fn a_take_back_cut_off_after_its_push_is_watched_to_its_end() {
     assert_eq!(main_of(&c), back);
 }
 
+#[test]
+fn a_red_answer_about_what_was_there_before_is_none_about_the_adoption() {
+    let mut c = case(bump("1.3.0"));
+    listed_without_data(&mut c);
+    c.fake.not_yet.set(2);
+    assert_eq!(run(&c), Outcome::Done);
+    assert_eq!(c.fake.waited.get(), 2);
+    assert_eq!(git(&c.origin, &["rev-list", "--count", "main"]), "2");
+}
+
+/// A red adoption on main, and the state a kill leaves between the record of its take-back and the push: the adoption, the
+/// take-back, and the state's text.
+fn cut_off_before_the_take_back() -> (Case, String, String) {
+    let mut c = case(bump("1.3.0"));
+    listed_without_data(&mut c);
+    c.fake.after.set(Some(false));
+    assert_eq!(run(&c), Outcome::Done);
+    let back = main_of(&c);
+    let red = git(&c.origin, &["rev-parse", "main^"]);
+    git(&c.origin, &["update-ref", "refs/heads/main", &red]);
+    std::fs::write(
+        c.settings.state.join("applying"),
+        format!("{back}\n{red}\nns/a red\n"),
+    )
+    .unwrap();
+    (c, red, back)
+}
+
+/// One more signed commit on top of `on`, made in the work folder and put on main.
+fn somebody_adds(c: &Case, on: &str, path: &str, text: &str) -> String {
+    git(
+        &c.work,
+        &["fetch", "-q", c.origin.to_str().unwrap(), "main"],
+    );
+    git(&c.work, &["checkout", "-q", "--detach", on]);
+    git(&c.work, &["config", "commit.gpgsign", "true"]);
+    write(&c.work, path, text);
+    git(&c.work, &["add", "-A"]);
+    git(&c.work, &["commit", "-qm", "somebody else"]);
+    let sha = git(&c.work, &["rev-parse", "HEAD"]);
+    git(
+        &c.work,
+        &[
+            "push",
+            "-q",
+            c.origin.to_str().unwrap(),
+            "HEAD:refs/heads/other",
+        ],
+    );
+    sha
+}
+
+#[test]
+fn a_take_back_cut_off_before_its_push_is_finished() {
+    // Main has not moved: the first push may still arrive, so the same commit goes out.
+    let (c, _, back) = cut_off_before_the_take_back();
+    c.fake.old_red.set(1);
+    assert_eq!(run(&c), Outcome::Done);
+    assert_eq!(main_of(&c), back);
+    assert!(!c.settings.state.join("applying").exists());
+
+    // Something else landed in between: the red adoption is still taken back, and the other change stays.
+    let (c, red, _) = cut_off_before_the_take_back();
+    let other = somebody_adds(&c, &red, "apps/b/more.yaml", "a: 1\n");
+    git(&c.origin, &["update-ref", "refs/heads/main", &other]);
+    assert_eq!(run(&c), Outcome::Done);
+    assert_eq!(git(&c.origin, &["rev-parse", "main^"]), other);
+    assert!(git(&c.origin, &["log", "-1", "--format=%B", "main"])
+        .contains(&format!("Takes-Back: {red}")));
+    assert_eq!(
+        git(&c.origin, &["show", "main:apps/a/deployment.yaml"]),
+        manifest("1.2.0", OLD).trim()
+    );
+    assert_eq!(git(&c.origin, &["show", "main:apps/b/more.yaml"]), "a: 1");
+    assert!(!c.settings.state.join("applying").exists());
+
+    // Somebody took it back in the meantime: no empty commit on top.
+    let (c, red, _) = cut_off_before_the_take_back();
+    let theirs = somebody_adds(&c, &red, "apps/a/deployment.yaml", &manifest("1.2.0", OLD));
+    git(&c.origin, &["update-ref", "refs/heads/main", &theirs]);
+    assert_eq!(run(&c), Outcome::Done);
+    assert_eq!(main_of(&c), theirs);
+    assert!(!c.settings.state.join("applying").exists());
+    assert!(!c.settings.state.join("stopped").exists());
+}
+
+#[test]
+fn a_version_taken_back_stays_out_also_beside_a_container_that_has_it() {
+    let two = |tag: &str, digest: &str| {
+        manifest("1.3.0", NEW)
+            + &format!("    - name: b\n      image: docker.io/o/a:{tag}@{digest}\n")
+    };
+    let mut c = case_with("apps/a/pair.yaml", |w| {
+        write(w, "apps/a/pair.yaml", &two("1.3.0", NEW));
+    });
+    listed_without_data(&mut c);
+    // The proposal's branch starts from a main whose second container is one behind.
+    main_gets(&mut c, "apps/a/pair.yaml", &two("1.2.0", OLD));
+    git(&c.work, &["checkout", "-qB", "renovate/x", "main"]);
+    git(&c.work, &["config", "commit.gpgsign", "false"]);
+    write(&c.work, "apps/a/pair.yaml", &two("1.3.0", NEW));
+    git(&c.work, &["commit", "-qam", "deps: update a"]);
+    git(
+        &c.work,
+        &["push", "-qf", c.origin.to_str().unwrap(), "renovate/x"],
+    );
+    let head = git(&c.work, &["rev-parse", "HEAD"]);
+    let green = c.fake.statuses.borrow().values().next().unwrap().clone();
+    c.fake.statuses.borrow_mut().insert(head.clone(), green);
+    c.fake.proposals.borrow_mut()[0].head = head;
+    c.fake.after.set(Some(false));
+    assert_eq!(why(&c), "");
+    assert_eq!(run(&c), Outcome::Done);
+    assert!(git(&c.origin, &["log", "-1", "--format=%s", "main"]).starts_with("Take back"));
+    assert!(why(&c).contains("was taken back"), "{}", why(&c));
+}
+
 /// The app `a` with a backup that a unit makes, whose stamp is old.
 fn backed_by_a_unit() -> (Case, PathBuf) {
     let mut c = case(bump("1.3.0"));
@@ -1147,6 +1280,49 @@ fn without_its_backup_nothing_lands() {
     assert_eq!(c.fake.backed_up.borrow().len(), 1);
     let (c, _) = backed_by_a_unit();
     refused(&c, "the unit ended well and made no backup");
+}
+
+#[test]
+fn a_stamp_that_the_backup_did_not_write_does_not_count() {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // One from the future, as a wrong clock leaves it, and one that was already there.
+    for ahead in [1000, 1] {
+        let (c, stamp) = backed_by_a_unit();
+        std::fs::write(&stamp, format!("{}\n", at + ahead)).unwrap();
+        refused(&c, "an old stamp");
+        assert_eq!(c.fake.backed_up.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn an_app_that_changed_since_its_backup_gets_a_new_one() {
+    for (path, backups) in [("apps/a/more.yaml", 2), ("apps/b/more.yaml", 1)] {
+        let (c, stamp) = backed_by_a_unit();
+        *c.fake.backup.borrow_mut() = Ok(Some(stamp.clone()));
+        let other = somebody_adds(&c, &c.fake.first_main, path, "a: 1\n");
+        c.fake.during.borrow_mut().push(other.clone());
+        assert_eq!(run(&c), Outcome::Done);
+        assert_eq!(git(&c.origin, &["rev-parse", "main^"]), other, "{path}");
+        assert_eq!(c.fake.backed_up.borrow().len(), backups, "{path}");
+    }
+}
+
+#[test]
+fn a_volume_of_the_node_is_no_data_of_the_app() {
+    let mut c = case(bump("1.3.0"));
+    main_gets(
+        &mut c,
+        "apps/a/more.yaml",
+        "kind: PersistentVolume\nspec:\n  local: { path: /srv/x }\n",
+    );
+    assert!(
+        why(&c).contains("reaches storage outside its pod"),
+        "{}",
+        why(&c)
+    );
 }
 
 #[test]
@@ -1896,7 +2072,7 @@ fn leased_push_handles_landed_moved_and_undecided_in_land_and_resume() {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 3, "{text}");
         assert_eq!(lines[1], c.fake.first_main);
-        assert_eq!(lines[2], "ns/a");
+        assert_eq!(lines[2], "ns/a before");
         let recorded = lines[0].to_owned();
         (c, block, recorded)
     };

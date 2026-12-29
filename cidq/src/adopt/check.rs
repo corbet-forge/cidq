@@ -119,7 +119,8 @@ fn changed_kinds(path: &str, old: &str, new: &str) -> Result<BTreeSet<String>, S
     Ok(kinds)
 }
 
-/// Whether `reference` was in this file on main before and is not now: a person took it back. The update bot's merge step
+/// Whether this file on main held `reference` more often before than now: it was taken back. Counted, because the same image
+/// can stand in a file twice, at two versions. The update bot's merge step
 /// (merge-green) holds circles by the whole blob, because it sees any file; here every changed line is an image line, so the
 /// image reference is compared, which also holds when other lines changed since.
 fn taken_back(
@@ -129,15 +130,20 @@ fn taken_back(
     now: &str,
     reference: &str,
 ) -> Result<bool, String> {
-    if now.contains(reference) {
-        return Ok(false);
-    }
     let pick = format!("-S{reference}");
     let (rc, found) = git.capture(&["log", "--format=%H", &pick, main, "--", path]);
     if rc != 0 {
         return Err(format!("{path}: cannot read the history"));
     }
-    Ok(!found.trim().is_empty())
+    let count = |text: &str| text.matches(reference).count();
+    for sha in found.lines() {
+        // The file may not be there after the commit that removed it.
+        let (rc, then) = git.capture(&["cat-file", "blob", &format!("{sha}:{path}")]);
+        if rc == 0 && count(&then) > count(now) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Merge `head` into `main` without a working tree and judge the result against `main`.

@@ -41,7 +41,9 @@ fn sign(key: &str, value: &str) -> Option<&'static str> {
         "privileged" | "hostPID" | "hostIPC" | "hostNetwork" if value == "true" => "node",
         "helmCharts" | "secretGenerator" => UNREADABLE,
         "kind" => match value {
-            "PersistentVolume" | "PersistentVolumeClaim" | "StatefulSet" => "volume",
+            "PersistentVolumeClaim" | "StatefulSet" => "volume",
+            // A disk of the node or a store of its own, whatever kind it names.
+            "PersistentVolume" => "outside-storage",
             "Secret" | "ExternalSecret" | "SealedSecret" | "SecretProviderClass" => "credential",
             "Role" | "ClusterRole" | "RoleBinding" | "ClusterRoleBinding" => "rights",
             "CustomResourceDefinition"
