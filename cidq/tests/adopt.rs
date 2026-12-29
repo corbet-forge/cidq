@@ -1223,7 +1223,14 @@ fn one_mixed_red_among_several_stops() {
 }
 
 #[test]
-fn a_take_back_changes_nothing_outside_the_adoption() {
+fn a_take_back_leaves_an_app_somebody_touched_since() {
+    // It keeps data now, beside the image that would go back.
+    let (c, red, _) = cut_off_before_the_take_back();
+    let data = somebody_adds(&c, &red, "apps/a/pvc.yaml", "kind: PersistentVolumeClaim\n");
+    git(&c.origin, &["update-ref", "refs/heads/main", &data]);
+    assert_eq!(run(&c), Outcome::Stopped);
+    assert_eq!(main_of(&c), data);
+
     // The file went to another app since: git would change it there.
     let (c, red, _) = cut_off_before_the_take_back();
     somebody_adds(&c, &red, "apps/b/more.yaml", "a: 1\n");
@@ -1501,6 +1508,21 @@ fn an_app_that_changed_since_its_backup_gets_a_new_one() {
     c.fake.during.borrow_mut().push(undone);
     assert_eq!(run(&c), Outcome::Done);
     assert_eq!(c.fake.backed_up.borrow().len(), 2);
+
+    // The same on a branch whose merge hides it.
+    let (c, stamp) = backed_by_a_unit();
+    *c.fake.backup.borrow_mut() = Ok(Some(stamp));
+    let first = c.fake.first_main.clone();
+    let side = somebody_adds(&c, &first, "apps/a/more.yaml", "a: 1\n");
+    git(&c.work, &["revert", "--no-edit", &side]);
+    let side = git(&c.work, &["rev-parse", "HEAD"]);
+    git(&c.origin, &["update-ref", "-d", "refs/heads/other"]);
+    somebody_adds(&c, &first, "apps/b/more.yaml", "a: 1\n");
+    git(&c.work, &["merge", "-q", "--no-edit", &side]);
+    let merged = somebody_adds(&c, "HEAD", "apps/b/more.yaml", "a: 2\n");
+    c.fake.during.borrow_mut().push(merged);
+    assert_eq!(run(&c), Outcome::Done);
+    assert_eq!(c.fake.backed_up.borrow().len(), 2);
 }
 
 #[test]
@@ -1617,6 +1639,10 @@ fn what_reaches_the_node_or_the_kernel_waits_for_a_person() {
     );
     held_by("securityContext: { privileged: true }\n", "privileged");
     held_by("securityContext: {\"privileged\":true}\n", "privileged");
+    held_by(
+        "metadata: {\"note\":\"issue #4\",\"x\":{\"privileged\":true}}\n",
+        "privileged",
+    );
     held_by("securityContext:\n  privileged: yes\n", "privileged");
     held_by("securityContext:\n  privileged:\n    true\n", "privileged");
 }

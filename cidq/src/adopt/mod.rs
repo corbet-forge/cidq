@@ -359,8 +359,8 @@ struct Made {
 enum Seen {
     RolledOut,
     /// Flux could not make this Kustomization ready with it.
-    /// The Kustomization that is red, and whether what it tried has another commit's changes in it too.
-    Red(String, bool),
+    /// The Kustomization that is red.
+    Red(String),
 }
 
 enum Land {
@@ -399,8 +399,14 @@ impl Run<'_> {
     }
 
     /// Whether the commit `main` of the repository says so.
-    fn off_on(&self, main: &str) -> bool {
-        self.git.succeeds_quietly(&format!("{main}:{OFF_IN_REPO}"))
+    fn off_on(&self, main: &str) -> Result<bool, String> {
+        let (rc, found) = self
+            .git
+            .capture(&["ls-tree", "--name-only", main, "--", OFF_IN_REPO]);
+        if rc != 0 {
+            return Err(format!("cannot tell whether {OFF_IN_REPO} is on {main}"));
+        }
+        Ok(!found.trim().is_empty())
     }
 
     fn metrics(&self, stopped: bool) {
@@ -524,7 +530,7 @@ impl Run<'_> {
                 Outcome::Fault
             })?;
             let mut waiting = Vec::new();
-            let mut red: Option<(String, bool)> = None;
+            let mut red = None;
             let holds_ours = |revision: &str| match commit_of(revision) {
                 Some(commit) => is_ancestor(&self.git, sha, commit).map_err(|e| {
                     eprintln!("adopt: {e}");
@@ -548,12 +554,7 @@ impl Run<'_> {
                 let ours = holds_ours(&k.origin)?;
                 match k.ready {
                     Some(true) if ours && k.applied == k.content => {}
-                    Some(false) if ours && k.tried == k.content => {
-                        let tried = commit_of(&k.origin).unwrap_or(sha);
-                        let mixed = !unchanged(&self.git, k, sha, tried)
-                            || red.as_ref().is_some_and(|(_, mixed)| *mixed);
-                        red = Some((id.clone(), mixed));
-                    }
+                    Some(false) if ours && k.tried == k.content => red = Some(id.clone()),
                     _ => waiting.push(id.as_str()),
                 }
             }
@@ -572,8 +573,8 @@ impl Run<'_> {
                     )));
                 }
             }
-            if let Some((id, mixed)) = red {
-                return Ok(Seen::Red(id, mixed));
+            if let Some(id) = red {
+                return Ok(Seen::Red(id));
             }
             if waiting.is_empty() {
                 say(&format!("{sha} is applied and rolled out"));
@@ -593,14 +594,11 @@ impl Run<'_> {
     fn see_through(&self, sha: &str, owners: &[String]) -> Result<(), Outcome> {
         let mut sha = sha.to_owned();
         loop {
-            let (id, mixed) = match self.watch(&sha, owners)? {
+            let id = match self.watch(&sha, owners)? {
                 Seen::RolledOut => return Ok(()),
-                Seen::Red(id, mixed) => (id, mixed),
+                Seen::Red(id) => id,
             };
             let red = format!("{sha}: {id} is not ready after it");
-            if mixed {
-                return Err(self.stop(&format!("{red}, and another commit changed it since")));
-            }
             match self.may_take_back(&sha) {
                 Ok(true) => {}
                 Ok(false) => return Err(self.stop(&red)),
@@ -676,7 +674,7 @@ impl Run<'_> {
                 return Err(cannot("it is switched off"));
             }
             let main = self.main().map_err(fault)?;
-            if self.off_on(&main) {
+            if self.off_on(&main).map_err(fault)? {
                 return Err(cannot("it is switched off on main"));
             }
             self.known_signature(&main).map_err(|e| cannot(&e))?;
@@ -704,11 +702,18 @@ impl Run<'_> {
                 self.forget().map_err(fault)?;
                 return Ok(None);
             }
-            // Git follows a file that was moved since, also into another app, one with data perhaps.
-            let own = self.files_between(&before, sha).map_err(fault)?;
-            let back = self.files_between(&main, tree.trim()).map_err(fault)?;
-            if !back.is_subset(&own) {
-                return Err(cannot("its files were moved since"));
+            // Another commit in the app may be what is red, may have put data beside the new image, or may have moved the
+            // files. So it goes back only as long as nobody else touched it.
+            let rules = &self.settings.rules;
+            let mut folders = vec![state::SHARED.to_owned()];
+            for file in self.files_between(&before, sha).map_err(fault)? {
+                let app = app_of(&rules.root, &file)
+                    .ok_or_else(|| cannot(&format!("{file} is in no app")))?;
+                folders.push(format!("{}{app}", rules.root));
+            }
+            let folders: Vec<&str> = folders.iter().map(String::as_str).collect();
+            if !self.untouched(sha, &main, &folders) {
+                return Err(cannot("another commit changed the app since"));
             }
             let (rc, title) = self.git.capture(&["log", "-1", "--format=%s", sha]);
             if rc != 0 {
@@ -742,7 +747,8 @@ impl Run<'_> {
     /// Whether no commit between `from` and `to` touched `paths`: one that was undone again has run in the meantime.
     fn untouched(&self, from: &str, to: &str, paths: &[&str]) -> bool {
         let range = format!("{from}..{to}");
-        let mut args = vec!["log", "-1", "--format=%H", &range, "--"];
+        // `--full-history`: also what a merge has hidden again.
+        let mut args = vec!["log", "-1", "--full-history", "--format=%H", &range, "--"];
         args.extend(paths);
         let (rc, found) = self.git.capture(&args);
         rc == 0 && found.trim().is_empty()
@@ -881,7 +887,7 @@ impl Run<'_> {
         }
         say(&format!("{red}: going on to take it back"));
         // Switched off on main, `take_back` stops with the reason.
-        if matches!(push, Push::Undecided) && !self.off_on(base) {
+        if matches!(push, Push::Undecided) && !self.off_on(base).map_err(fault)? {
             self.known_signature(base).map_err(fault)?;
             if let Settled::Landed = self.push_leased(back, base).map_err(fault)? {
                 return self.see_through(back, owners);
@@ -1095,9 +1101,13 @@ impl Run<'_> {
             if let Err(e) = self.known_signature(&main) {
                 return fault(e);
             }
-            if self.off_on(&main) {
-                say(&format!("switched off ({OFF_IN_REPO} is on main)"));
-                return Outcome::Done;
+            match self.off_on(&main) {
+                Ok(true) => {
+                    say(&format!("switched off ({OFF_IN_REPO} is on main)"));
+                    return Outcome::Done;
+                }
+                Ok(false) => {}
+                Err(e) => return fault(e),
             }
             let statuses = match self.forge.statuses(&main) {
                 Ok(s) => s,

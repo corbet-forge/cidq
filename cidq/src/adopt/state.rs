@@ -127,7 +127,11 @@ fn manifest(text: &str, accepted: &[&str], patch: bool) -> Option<&'static str> 
         let lines: Vec<&str> = doc
             .into_iter()
             .filter(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty())
-            .map(|l| l.split(" #").next().unwrap_or(l))
+            // A `#` inside quotes starts no comment; a line with quotes is read whole.
+            .map(|l| match l.contains(['"', '\'']) {
+                true => l,
+                false => l.split(" #").next().unwrap_or(l),
+            })
             .collect();
         // In YAML a sequence item at column 0 continues the current mapping key.
         let continues =
