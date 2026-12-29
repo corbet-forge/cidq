@@ -4,37 +4,50 @@
 //! the forge's writers, backup and storage programs, operators and CRDs all show one of these signs; an app that grows one is
 //! held from then on without anybody remembering to say so.
 //!
+//! An app whose backups the rules name may keep data and hold credentials: the way back is the backup made right before its
+//! update. Every other sign holds it all the same, no backup brings that back, unless the rules accept that one sign for that
+//! one app by name: somebody has looked at what it is there (a helper job with rights to scale the app, for example).
+//!
 //! The manifests are read line by line, like the image lines ([`super::check`]). Whatever cannot be read holds.
 use crate::gitproc::Git;
 use regex::Regex;
 
-/// The sign a key of a manifest is, if it is one.
+/// The signs, by the name the rules accept them by, and what each says about an app.
+pub const SIGNS: [(&str, &str); 7] = [
+    ("volume", "keeps data on a volume"),
+    ("credential", "holds a credential"),
+    ("outside-storage", "reaches storage outside its pod"),
+    ("account", "has an account in the cluster"),
+    ("rights", "has rights in the cluster"),
+    ("node", "reaches into its node"),
+    ("cluster", "changes what the cluster itself does"),
+];
+
+/// What the backup made right before the update answers.
+pub const ANSWERED_BY_BACKUP: [&str; 2] = ["volume", "credential"];
+
+/// Not in [`SIGNS`]: what cannot be read cannot be accepted.
+const UNREADABLE: &str = "has parts that cannot be read here";
+
+/// The sign a key of a manifest is, if it is one, by its name in [`SIGNS`].
 fn sign(key: &str, value: &str) -> Option<&'static str> {
     Some(match key {
-        "persistentVolumeClaim" | "volumeClaimTemplates" => "keeps data on a volume",
-        "hostPath" | "nfs" | "csi" | "iscsi" => "reaches storage outside its pod",
-        "secretKeyRef" | "secretRef" | "secretProviderClass" => "holds a credential",
+        "persistentVolumeClaim" | "volumeClaimTemplates" => "volume",
+        "hostPath" | "nfs" | "csi" | "iscsi" => "outside-storage",
+        "secretKeyRef" | "secretRef" | "secretProviderClass" => "credential",
         // A certificate's own secret says so in its name; anything else may be the password of a database or a key to a forge.
-        "secretName" if !value.ends_with("-tls") => "holds a credential",
-        "serviceAccountName" => "has an account in the cluster",
-        "privileged" | "hostPID" | "hostIPC" | "hostNetwork" if value == "true" => {
-            "reaches into its node"
-        }
-        "helmCharts" | "secretGenerator" => "has parts that cannot be read here",
+        "secretName" if !value.ends_with("-tls") => "credential",
+        "serviceAccountName" => "account",
+        "privileged" | "hostPID" | "hostIPC" | "hostNetwork" if value == "true" => "node",
+        "helmCharts" | "secretGenerator" => UNREADABLE,
         "kind" => match value {
-            "PersistentVolume" | "PersistentVolumeClaim" | "StatefulSet" => {
-                "keeps data on a volume"
-            }
-            "Secret" | "ExternalSecret" | "SealedSecret" | "SecretProviderClass" => {
-                "holds a credential"
-            }
-            "Role" | "ClusterRole" | "RoleBinding" | "ClusterRoleBinding" => {
-                "has rights in the cluster"
-            }
+            "PersistentVolume" | "PersistentVolumeClaim" | "StatefulSet" => "volume",
+            "Secret" | "ExternalSecret" | "SealedSecret" | "SecretProviderClass" => "credential",
+            "Role" | "ClusterRole" | "RoleBinding" | "ClusterRoleBinding" => "rights",
             "CustomResourceDefinition"
             | "MutatingWebhookConfiguration"
             | "ValidatingWebhookConfiguration"
-            | "APIService" => "changes what the cluster itself does",
+            | "APIService" => "cluster",
             _ => return None,
         },
         _ => return None,
@@ -53,8 +66,16 @@ fn documents(text: &str) -> Vec<Vec<&str>> {
     docs
 }
 
-/// Why one manifest holds its app.
-fn manifest(text: &str) -> Option<&'static str> {
+/// Why one manifest holds its app; `accepted`: the signs that do not.
+fn manifest(text: &str, accepted: &[&str]) -> Option<&'static str> {
+    let held = |name: &'static str| {
+        (!accepted.contains(&name)).then(|| {
+            SIGNS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map_or(name, |(_, says)| says)
+        })
+    };
     // `key: value` at the start of a line or inside a `{ }` mapping; a quoted key or value is the same one.
     let pair = Regex::new(
         r#"(?:^\s*(?:-\s+)*|[{,]\s*)["']?([A-Za-z]+)["']?[ \t]*:(?:[ \t]+["']?([^,{}\[\]\s"']*)|$|(?:[ \t]*[{\[]))"#,
@@ -95,7 +116,7 @@ fn manifest(text: &str) -> Option<&'static str> {
                 if kustomize && in_patches && key == "kind" && value == "StatefulSet" {
                     continue;
                 }
-                if let Some(why) = sign(key, value) {
+                if let Some(why) = sign(key, value).and_then(held) {
                     return Some(why);
                 }
                 // A volume from a secret names it here or on the next line.
@@ -103,7 +124,9 @@ fn manifest(text: &str) -> Option<&'static str> {
                     let named =
                         |l: &str| l.contains("secretName") || l.trim_end().ends_with("-tls");
                     if !named(line) && !lines.get(n + 1).is_some_and(|l| named(l)) {
-                        return Some("holds a credential");
+                        if let Some(why) = held("credential") {
+                            return Some(why);
+                        }
                     }
                 }
             }
@@ -138,7 +161,12 @@ fn outside(base: &str, text: &str) -> Option<Vec<String>> {
 }
 
 /// Why the app in `directory` of `tree` waits for a person, if it does.
-pub fn held(git: &Git, tree: &str, directory: &str) -> Result<Option<String>, String> {
+pub fn held(
+    git: &Git,
+    tree: &str,
+    directory: &str,
+    accepted: &[&str],
+) -> Result<Option<String>, String> {
     let mut folders = vec![directory.to_owned()];
     let mut next = 0;
     while let Some(folder) = folders.get(next).cloned() {
@@ -165,7 +193,7 @@ pub fn held(git: &Git, tree: &str, directory: &str) -> Result<Option<String>, St
             if rc != 0 {
                 return Err(format!("{path}: cannot be read"));
             }
-            if let Some(why) = manifest(&text) {
+            if let Some(why) = manifest(&text, accepted) {
                 return Ok(Some(format!("{path}: the app {why}")));
             }
             let base = path.rsplit_once('/').map_or("", |(dir, _)| dir);

@@ -48,6 +48,13 @@ struct Fake {
     /// Looks at which Flux still has an older main applied.
     stale: Cell<u32>,
     waited: Cell<u32>,
+    /// How a rollout ends after a take-back.
+    after_back: Cell<Option<bool>>,
+    /// Looks at which Flux still tells of the red rollout after the take-back is on main.
+    old_red: Cell<u32>,
+    /// The backup units started, and what they do: write this stamp, or fail.
+    backed_up: RefCell<Vec<String>>,
+    backup: RefCell<Result<Option<PathBuf>, String>>,
 }
 
 impl Forge for Fake {
@@ -76,10 +83,44 @@ impl World for Fake {
             .cloned()
             .ok_or_else(|| DigestError::Missing("no such tag".into()))
     }
+    fn back_up(&self, unit: &str) -> Result<(), String> {
+        assert_eq!(
+            git(&self.origin, &["rev-parse", "main"]),
+            self.first_main,
+            "the backup is from before the update"
+        );
+        self.backed_up.borrow_mut().push(unit.to_owned());
+        if let Some(stamp) = self.backup.borrow().clone()? {
+            let at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            std::fs::write(stamp, format!("{at}\n")).unwrap();
+        }
+        Ok(())
+    }
     fn kustomizations(&self) -> Result<Vec<Kustomization>, String> {
         let main = git(&self.origin, &["rev-parse", "main"]);
         let applied = main != self.first_main;
-        let applied_sha = if applied && self.after.get() == Some(true) && self.stale.get() == 0 {
+        let back =
+            git(&self.origin, &["log", "-1", "--format=%B", "main"]).contains("Takes-Back: ");
+        let old_red = back && self.old_red.get() > 0;
+        let after = match (back, old_red) {
+            (true, true) => Some(false),
+            (true, false) => self.after_back.get(),
+            (false, _) => self.after.get(),
+        };
+        let tried = if old_red {
+            "red".to_owned()
+        } else {
+            format!("tried-{back}")
+        };
+        let tried = if applied && !back {
+            "red".to_owned()
+        } else {
+            tried
+        };
+        let applied_sha = if applied && after == Some(true) && self.stale.get() == 0 {
             main
         } else {
             self.first_main.clone()
@@ -90,18 +131,20 @@ impl World for Fake {
             .map(|app| Kustomization {
                 id: format!("ns/{app}"),
                 path: format!("apps/{app}"),
-                ready: if applied {
-                    self.after.get()
-                } else {
-                    self.ready.get()
-                },
+                ready: if applied { after } else { self.ready.get() },
                 suspended: false,
                 wait: true,
                 revision: format!("green@sha1:{applied_sha}"),
+                tried: tried.clone(),
             })
             .collect())
     }
     fn pause(&self) {
+        if self.old_red.get() > 0 {
+            self.old_red.set(self.old_red.get() - 1);
+            self.waited.set(self.waited.get() + 1);
+            return;
+        }
         let left = self.stale.get();
         assert!(left > 0, "the run waits: {:?}", self.after.get());
         self.stale.set(left - 1);
@@ -226,6 +269,10 @@ fn case_with(extra: &str, change: impl Fn(&Path)) -> Case {
         apps: vec!["a"],
         stale: Cell::new(0),
         waited: Cell::new(0),
+        after_back: Cell::new(Some(true)),
+        old_red: Cell::new(0),
+        backed_up: RefCell::new(Vec::new()),
+        backup: RefCell::new(Ok(None)),
     };
     let settings = Settings {
         rules,
@@ -560,7 +607,7 @@ fn flux_must_be_ready_before() {
 }
 
 #[test]
-fn a_red_reconcile_stops_and_stays_stopped_and_takes_nothing_back() {
+fn a_red_rollout_of_an_app_with_data_stops_and_is_not_taken_back() {
     let c = case(bump("1.3.0"));
     c.fake.after.set(Some(false));
     assert_eq!(run(&c), Outcome::Stopped);
@@ -930,6 +977,14 @@ fn flux_waiting_for_another_is_no_red_and_the_origin_commit_counts() {
         (k[1].ready, k[1].wait, k[1].revision.as_str()),
         (Some(false), false, "green@sha1:cc")
     );
+    let k = cidq::adopt::outside::parse_kustomizations(
+        r#"{"items":[{"metadata":{"namespace":"ns","name":"c"},"spec":{"path":"apps/c"},"status":{"lastAttemptedRevision":"latest@sha256:dd","conditions":[{"type":"Ready","status":"False","reason":"ArtifactFailed"}]}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        (k[0].ready, k[0].tried.as_str()),
+        (None, "latest@sha256:dd")
+    );
 }
 
 #[test]
@@ -979,30 +1034,200 @@ fn held_by(manifest: &str, what: &str) {
     refused(&c, what);
 }
 
+/// As [`held_by`], for what a backup answers: held in an app listed as one without data, let through in an app with backups.
+fn held_without_backup_by(manifest: &str, what: &str) {
+    let mut c = case(bump("1.3.0"));
+    main_gets(&mut c, "apps/a/more.yaml", manifest);
+    assert_eq!(why(&c), "", "{what}, with a backup");
+    listed_without_data(&mut c);
+    let why = why(&c);
+    assert!(why.contains("it waits for a person"), "{what}: {why}");
+    refused(&c, what);
+}
+
+fn listed_without_data(c: &mut Case) {
+    c.settings
+        .rules
+        .apps
+        .insert("a".into(), Backup::None("stateless".into()));
+}
+
+#[test]
+fn a_red_rollout_of_an_app_without_data_is_taken_back() {
+    let mut c = case(bump("1.3.0"));
+    listed_without_data(&mut c);
+    c.fake.after.set(Some(false));
+    // Flux still tells of the red rollout for a while after the take-back is pushed.
+    c.fake.old_red.set(2);
+    assert_eq!(run(&c), Outcome::Done);
+    assert_eq!(c.fake.waited.get(), 2);
+    let log = git(&c.origin, &["log", "--format=%s", "main"]);
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        ["Take back \"deps: update a\"", "deps: update a", "base"]
+    );
+    let trees = git(&c.origin, &["log", "--format=%T", "main"]);
+    let trees: Vec<_> = trees.lines().collect();
+    assert_eq!(trees[0], trees[2], "main is as before");
+    assert!(git(&c.origin, &["cat-file", "commit", "main"]).contains("gpgsig"));
+    assert!(!c.settings.state.join("applying").exists());
+    assert!(!c.settings.state.join("stopped").exists());
+    // The version stays out, also when the program looks again.
+    let main = main_of(&c);
+    c.fake.first_main = main.clone();
+    c.fake.after.set(Some(true));
+    assert!(why(&c).contains("was taken back"), "{}", why(&c));
+    assert_eq!(run(&c), Outcome::Done);
+    assert_eq!(main_of(&c), main);
+}
+
+#[test]
+fn a_take_back_that_ends_red_too_stops() {
+    let mut c = case(bump("1.3.0"));
+    listed_without_data(&mut c);
+    c.fake.after.set(Some(false));
+    c.fake.after_back.set(Some(false));
+    assert_eq!(run(&c), Outcome::Stopped);
+    assert_eq!(
+        git(&c.origin, &["rev-list", "--count", "main"]),
+        "3",
+        "one take-back, not another"
+    );
+    assert!(c.settings.state.join("stopped").exists());
+}
+
+#[test]
+fn a_take_back_cut_off_after_its_push_is_watched_to_its_end() {
+    let mut c = case(bump("1.3.0"));
+    listed_without_data(&mut c);
+    c.fake.after.set(Some(false));
+    c.fake.after_back.set(Some(false));
+    assert_eq!(run(&c), Outcome::Stopped);
+    // The state a kill between that push and Flux's answer leaves.
+    std::fs::remove_file(c.settings.state.join("stopped")).unwrap();
+    let back = main_of(&c);
+    let base = git(&c.origin, &["rev-parse", "main^"]);
+    std::fs::write(
+        c.settings.state.join("applying"),
+        format!("{back}\n{base}\nns/a red\n"),
+    )
+    .unwrap();
+    c.fake.old_red.set(1);
+    c.fake.after_back.set(Some(true));
+    assert_eq!(run(&c), Outcome::Done);
+    assert!(!c.settings.state.join("applying").exists());
+    assert_eq!(main_of(&c), back);
+}
+
+/// The app `a` with a backup that a unit makes, whose stamp is old.
+fn backed_by_a_unit() -> (Case, PathBuf) {
+    let mut c = case(bump("1.3.0"));
+    let job = c.settings.rules.jobs.get_mut("a-files").unwrap();
+    job.unit = Some("dump.service".into());
+    let stamp = PathBuf::from(&job.stamp);
+    std::fs::write(&stamp, "1\n").unwrap();
+    (c, stamp)
+}
+
+#[test]
+fn an_app_with_data_is_backed_up_right_before_its_update() {
+    let (mut c, stamp) = backed_by_a_unit();
+    main_gets(&mut c, "apps/a/more.yaml", "kind: StatefulSet\n");
+    *c.fake.backup.borrow_mut() = Ok(Some(stamp));
+    assert_eq!(run(&c), Outcome::Done);
+    assert_ne!(main_of(&c), c.fake.first_main);
+    assert_eq!(*c.fake.backed_up.borrow(), ["dump.service"]);
+}
+
+#[test]
+fn without_its_backup_nothing_lands() {
+    let (c, _) = backed_by_a_unit();
+    *c.fake.backup.borrow_mut() = Err("it failed".into());
+    refused(&c, "the unit failed");
+    assert_eq!(c.fake.backed_up.borrow().len(), 1);
+    let (c, _) = backed_by_a_unit();
+    refused(&c, "the unit ended well and made no backup");
+}
+
+#[test]
+fn a_sign_the_rules_accept_by_name_does_not_hold_that_app() {
+    let rights = "kind: Role\n---\nspec: { serviceAccountName: x }\n";
+    let mut c = case(bump("1.3.0"));
+    main_gets(&mut c, "apps/a/more.yaml", rights);
+    let accept = |c: &mut Case, signs: &[&str]| {
+        let signs = signs.iter().map(|s| (*s).to_string()).collect();
+        c.settings.rules.accepts.insert("a".into(), signs);
+    };
+    accept(&mut c, &["rights"]);
+    assert!(why(&c).contains("has an account"), "{}", why(&c));
+    accept(&mut c, &["rights", "account"]);
+    assert_eq!(why(&c), "");
+    // Without data and with a password: only the password is accepted.
+    main_gets(&mut c, "apps/a/more.yaml", "secretKeyRef: { name: x }\n");
+    listed_without_data(&mut c);
+    assert!(why(&c).contains("holds a credential"), "{}", why(&c));
+    accept(&mut c, &["credential"]);
+    assert_eq!(why(&c), "");
+    // What cannot be read is no sign to accept.
+    main_gets(&mut c, "apps/a/more.yaml", "helmCharts:\n  - name: x\n");
+    assert!(why(&c).contains("cannot be read"), "{}", why(&c));
+}
+
+#[test]
+fn the_rules_of_an_app_are_read_whole() {
+    let rules = |apps: &str| {
+        Rules::parse(&format!("root = \"apps/\"\nproposal_contexts = [\"a\"]\nignored_contexts = []\nmain_contexts = [\"b\"]\n[backup.db]\nstamp = \"/s\"\ndue = \"00:00\"\nzone = \"UTC\"\nunit = \"dump.service\"\n[bot]\nlogin = \"b\"\nemail = \"b\"\n[apps]\n{apps}\n"))
+    };
+    let r = rules("a = { backups = [\"db\"], accepts = [\"rights\"] }\nb = { none = \"x\", accepts = [\"credential\"] }\nc = [\"db\"]").unwrap();
+    assert_eq!(r.apps["a"], Backup::Jobs(vec!["db".into()]));
+    assert_eq!(r.apps["b"], Backup::None("x".into()));
+    assert_eq!(r.apps["c"], r.apps["a"]);
+    assert_eq!(r.accepts["a"], ["rights"]);
+    assert_eq!(r.jobs["db"].unit.as_deref(), Some("dump.service"));
+    for bad in [
+        "a = { backups = [\"db\"], accepts = [\"everything\"] }",
+        "a = { backups = [\"db\"], none = \"x\" }",
+        "a = { backup = [\"db\"] }",
+        "a = { accepts = [\"rights\"] }",
+        "a = { backups = [] }",
+    ] {
+        assert!(rules(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_refused_proposal_starts_no_backup() {
+    let (c, stamp) = backed_by_a_unit();
+    *c.fake.backup.borrow_mut() = Ok(Some(stamp));
+    c.fake.digests.borrow_mut().clear();
+    refused(&c, "no such tag at the registry");
+    assert!(c.fake.backed_up.borrow().is_empty());
+}
+
 #[test]
 fn the_forge_and_what_writes_to_it_wait_for_a_person() {
     held_by("kind: Deployment\nspec:\n  volumes:\n    - name: d\n      hostPath: { path: /srv/forgejo/data }\n", "forgejo");
-    held_by("env:\n  - name: T\n    valueFrom: { secretKeyRef: { name: forge-bridge-renovate, key: t } }\n", "a forge token");
+    held_without_backup_by("env:\n  - name: T\n    valueFrom: { secretKeyRef: { name: forge-bridge-renovate, key: t } }\n", "a forge token");
 }
 
 #[test]
 fn databases_and_stores_wait_for_a_person() {
-    held_by("kind: StatefulSet\n", "MariaDB, mongo");
-    held_by(
+    held_without_backup_by("kind: StatefulSet\n", "MariaDB, mongo");
+    held_without_backup_by(
         "volumes:\n  - persistentVolumeClaim:\n      claimName: valkey\n",
         "valkey, tuwunel",
     );
-    held_by("kind: PersistentVolumeClaim\n", "a claim");
-    held_by(
+    held_without_backup_by("kind: PersistentVolumeClaim\n", "a claim");
+    held_without_backup_by(
         "envFrom:\n  - secretRef:\n      name: planka-env\n",
         "a database behind a password",
     );
-    held_by("kind: ExternalSecret\n", "mail and its stores");
-    held_by(
+    held_without_backup_by("kind: ExternalSecret\n", "mail and its stores");
+    held_without_backup_by(
         "volumes:\n  - name: c\n    secret:\n      secretName: stalwart\n",
         "a mounted credential",
     );
-    held_by("volumes:\n  - name: c\n    projected:\n      sources:\n        - secret:\n            name: overleaf-env\n", "a projected credential");
+    held_without_backup_by("volumes:\n  - name: c\n    projected:\n      sources:\n        - secret:\n            name: overleaf-env\n", "a projected credential");
 }
 
 #[test]
@@ -1012,7 +1237,7 @@ fn backup_and_storage_programs_wait_for_a_person() {
         "a mounted store",
     );
     held_by("volumes:\n  - nfs:\n      server: s\n", "nfs");
-    held_by("secretName: \"app-backup-push\"\n", "a backup program");
+    held_without_backup_by("secretName: \"app-backup-push\"\n", "a backup program");
 }
 
 #[test]
@@ -1050,6 +1275,7 @@ fn a_real_statefulset_is_held_and_a_patch_naming_one_is_not() {
     let patch = "kind: Component\npatches:\n  - target:\n      kind: StatefulSet\n    patch: |\n      - op: add\n        path: /spec/template/spec/priorityClassName\n        value: low\n";
     // A component patch targeting StatefulSet on an app without one goes through.
     let mut c = case(bump("1.3.0"));
+    listed_without_data(&mut c);
     main_gets(&mut c, "components/x/c.yaml", patch);
     main_gets(
         &mut c,
@@ -1061,6 +1287,7 @@ fn a_real_statefulset_is_held_and_a_patch_naming_one_is_not() {
 
     // A kustomize patch in the app's own folder targeting StatefulSet on an app without one goes through.
     let mut c = case(bump("1.3.0"));
+    listed_without_data(&mut c);
     main_gets(
         &mut c,
         "apps/a/kustomization.yaml",
@@ -1071,6 +1298,7 @@ fn a_real_statefulset_is_held_and_a_patch_naming_one_is_not() {
 
     // An app whose own manifests contain a real StatefulSet is held even alongside the patch.
     let mut c = case(bump("1.3.0"));
+    listed_without_data(&mut c);
     main_gets(&mut c, "components/x/c.yaml", patch);
     main_gets(
         &mut c,
@@ -1083,6 +1311,7 @@ fn a_real_statefulset_is_held_and_a_patch_naming_one_is_not() {
 
     // A real StatefulSet document inside a shared component is also held.
     let mut c = case(bump("1.3.0"));
+    listed_without_data(&mut c);
     main_gets(
         &mut c,
         "components/x/c.yaml",
@@ -1309,6 +1538,9 @@ fn a_second_run_while_one_holds_the_lock_exits_zero_at_once() {
         second_calls: Cell<u32>,
     }
     impl World for Concurrent<'_> {
+        fn back_up(&self, unit: &str) -> Result<(), String> {
+            Err(format!("no backup is asked for here: {unit}"))
+        }
         fn digest(&self, name: &str, tag: &str) -> Result<String, DigestError> {
             self.inner.digest(name, tag)
         }
@@ -1385,6 +1617,9 @@ fn an_off_file_created_during_a_rollout_stops_before_the_next_push() {
         off: PathBuf,
     }
     impl World for OffOnPause<'_> {
+        fn back_up(&self, unit: &str) -> Result<(), String> {
+            Err(format!("no backup is asked for here: {unit}"))
+        }
         fn digest(&self, name: &str, tag: &str) -> Result<String, DigestError> {
             self.inner.digest(name, tag)
         }
@@ -1417,6 +1652,9 @@ fn an_off_file_created_during_a_rollout_stops_before_the_next_push() {
         off: PathBuf,
     }
     impl World for OffOnKustomizations<'_> {
+        fn back_up(&self, unit: &str) -> Result<(), String> {
+            Err(format!("no backup is asked for here: {unit}"))
+        }
         fn digest(&self, name: &str, tag: &str) -> Result<String, DigestError> {
             self.inner.digest(name, tag)
         }
@@ -1478,6 +1716,9 @@ fn git_merge_base_error_keeps_applying_and_faults() {
     let c = case(bump("1.3.0"));
     struct UnknownRevision<'a>(&'a Fake);
     impl World for UnknownRevision<'_> {
+        fn back_up(&self, unit: &str) -> Result<(), String> {
+            Err(format!("no backup is asked for here: {unit}"))
+        }
         fn digest(&self, name: &str, tag: &str) -> Result<String, DigestError> {
             self.0.digest(name, tag)
         }
@@ -1829,6 +2070,9 @@ fn branch_fetch_and_registry_outages_fault_while_missing_refuses() {
     let c = case(bump("1.3.0"));
     struct RegistryOutage<'a>(&'a Fake);
     impl World for RegistryOutage<'_> {
+        fn back_up(&self, unit: &str) -> Result<(), String> {
+            Err(format!("no backup is asked for here: {unit}"))
+        }
         fn digest(&self, _: &str, _: &str) -> Result<String, DigestError> {
             Err(DigestError::Fault(
                 "skopeo: context deadline exceeded".into(),
@@ -2000,6 +2244,9 @@ fn removing_stopped_after_repair_lets_the_next_run_adopt_afresh() {
         stopped: PathBuf,
     }
     impl World for BlockStopped<'_> {
+        fn back_up(&self, unit: &str) -> Result<(), String> {
+            Err(format!("no backup is asked for here: {unit}"))
+        }
         fn digest(&self, name: &str, tag: &str) -> Result<String, DigestError> {
             self.inner.digest(name, tag)
         }
@@ -2052,6 +2299,7 @@ fn zero_indented_kustomize_patches_for_statefulset_and_following_doc() {
         ("unindented inline", unindented_inline),
     ] {
         let mut c = case(bump("1.3.0"));
+        listed_without_data(&mut c);
         main_gets(&mut c, "components/x/c.yaml", patch);
         main_gets(
             &mut c,
@@ -2064,6 +2312,7 @@ fn zero_indented_kustomize_patches_for_statefulset_and_following_doc() {
 
     // A real StatefulSet in the next document after a zero-indented patch still holds.
     let mut c = case(bump("1.3.0"));
+    listed_without_data(&mut c);
     main_gets(
         &mut c,
         "components/x/c.yaml",

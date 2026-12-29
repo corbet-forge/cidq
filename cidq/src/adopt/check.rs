@@ -1,6 +1,6 @@
 //! The strict look at what a proposal would put on main: the difference between main and the merged tree, which is exactly
 //! what gets committed.
-use super::rules::{step, Image, Rules};
+use super::rules::{step, Backup, Image, Rules};
 use super::state;
 use crate::gitproc::Git;
 use regex::Regex;
@@ -197,7 +197,15 @@ pub fn check(git: &Git, rules: &Rules, main: &str, head: &str) -> Result<Change,
         } else {
             touched = Some(app.clone());
         }
-        if let Some(why) = state::held(git, main, &format!("{}{app}", rules.root))? {
+        let mut accepted: Vec<&str> = rules
+            .accepts
+            .get(&app)
+            .map(|signs| signs.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        if matches!(rules.apps.get(&app), Some(Backup::Jobs(_))) {
+            accepted.extend(state::ANSWERED_BY_BACKUP);
+        }
+        if let Some(why) = state::held(git, main, &format!("{}{app}", rules.root), &accepted)? {
             return Err(format!("{path}: it waits for a person: {why}"));
         }
         for (a, b) in image_lines(path, &old, &new)? {

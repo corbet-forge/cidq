@@ -4,9 +4,13 @@
 //! new commit on the current main, signed with the key it is handed, whose tree is main with the proposal's changes, after
 //! it has checked itself that the bot made the proposal and every commit of it, that nothing but image lines changes
 //! ([`check`]), that no app it touches is one for a person ([`state`]), that the digests are the registry's, that the
-//! proposal and main are green, that the backups of the apps it touches are good, and that Flux has the apps ready. Then
-//! it watches Flux apply it. A red answer stops it for good until a person removes the stop file; it never takes a commit
-//! back.
+//! proposal and main are green, that the backups of the apps it touches are good, and that Flux has the apps ready. An app
+//! that keeps data is backed up right before the push. Then it watches Flux apply it.
+//!
+//! A rollout that ends red is taken back by one more signed commit when the app keeps no data, and the version stays out
+//! until a newer one is proposed. An app that keeps data is not taken back: the new program may have changed the data already,
+//! and the old one on changed data can do more harm than an app that stands still. That, a red check on main and a take-back
+//! that ends red itself stop the program until the stop file is removed.
 //!
 //! Exit codes: 0 done (or nothing to do, or switched off), 1 it could not look or could not write, 2 stopped.
 pub mod check;
@@ -18,7 +22,7 @@ use crate::gitproc::Git;
 use check::{app_of, Change};
 use outside::{DigestError, Forge, Kustomization, Proposal, World};
 use rules::{Backup, Bot, Job, Rules};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -154,6 +158,13 @@ fn plain(path: &Path) -> Option<std::fs::Metadata> {
     path.symlink_metadata().ok().filter(|m| m.is_file())
 }
 
+/// When a backup last succeeded. A stamp is a regular file: a link is never followed, so a name that someone who may write the
+/// directory pointed elsewhere counts as no backup.
+fn stamped(path: &Path) -> Option<u64> {
+    plain(path)?;
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
 /// Every backup job of the apps a change touches has succeeded since it was last due, none is running or has failed.
 fn backups(rules: &Rules, change: &Change) -> Result<(), String> {
     for file in &change.files {
@@ -169,12 +180,12 @@ fn backups(rules: &Rules, change: &Change) -> Result<(), String> {
                 .get(name)
                 .ok_or_else(|| format!("{app}: no backup {name}"))?;
             let path = Path::new(&job.stamp);
-            // A stamp is a regular file: a link is never followed, so a name that someone who may write the directory
-            // pointed elsewhere counts as no backup.
-            let done: u64 = plain(path)
-                .and_then(|_| std::fs::read_to_string(path).ok())
-                .and_then(|t| t.trim().parse().ok())
-                .ok_or_else(|| format!("{app}: no good backup ({name} has none)"))?;
+            // Made anew right before the push instead.
+            if job.unit.is_some() {
+                continue;
+            }
+            let done =
+                stamped(path).ok_or_else(|| format!("{app}: no good backup ({name} has none)"))?;
             if done < last_due(job)? {
                 return Err(format!(
                     "{app}: {name} has not succeeded since it was last due"
@@ -290,7 +301,48 @@ struct Undecided {
     /// The main it was pushed on.
     base: String,
     /// The Kustomizations to watch once it is on main.
-    owners: Vec<String>,
+    owners: Vec<Watched>,
+}
+
+/// A Kustomization to watch.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Watched {
+    id: String,
+    /// What Flux had tried when a take-back was pushed: a red answer about that is the one being repaired. `None` for an
+    /// adoption, before which everything was ready: there every red answer counts.
+    red_about: Option<String>,
+}
+
+impl Watched {
+    /// One line of the `applying` file: the id, and after a space what the known red is about.
+    fn line(&self) -> String {
+        match &self.red_about {
+            None => self.id.clone(),
+            Some(tried) => format!("{} {tried}", self.id),
+        }
+    }
+
+    fn parse(line: &str) -> Option<Self> {
+        let (id, red_about) = match line.split_once(' ') {
+            None => (line, None),
+            Some((id, tried)) => (id, Some(tried)),
+        };
+        let whole = |s: &str| !s.is_empty() && !s.contains(char::is_whitespace);
+        (whole(id) && red_about.is_none_or(whole)).then(|| Self {
+            id: id.to_owned(),
+            red_about: red_about.map(str::to_owned),
+        })
+    }
+}
+
+/// The line of a take-back's message that names the commit it undoes.
+const TAKES_BACK: &str = "Takes-Back: ";
+
+/// How a watched commit ended.
+enum Seen {
+    RolledOut,
+    /// Flux could not make this Kustomization ready with it.
+    Red(String),
 }
 
 enum Land {
@@ -350,7 +402,7 @@ impl Run<'_> {
         let stopped = self.file("stopped");
         let part = stopped.with_extension("part");
         eprintln!(
-            "adopt: STOPPED: {why}. Nothing is taken back. Remove {} to go on.",
+            "adopt: STOPPED: {why}. Remove {} to go on.",
             stopped.display()
         );
         // The record itself becomes the stop file: one rename, so no kill leaves both, and removing `stopped` never
@@ -434,7 +486,7 @@ impl Run<'_> {
     /// Watch Flux until every Kustomization of the pending adoption has applied a commit that holds ours and is ready,
     /// which with `spec.wait` means rolled out. No time limit of this program: a red answer, of Flux or of main's checks, is
     /// what ends the wait early.
-    fn watch(&self, sha: &str, owners: &[String]) -> Result<(), Outcome> {
+    fn watch(&self, sha: &str, owners: &[Watched]) -> Result<Seen, Outcome> {
         loop {
             let all = self.world.kustomizations().map_err(|e| {
                 eprintln!("adopt: cannot ask Flux: {e}");
@@ -445,13 +497,15 @@ impl Run<'_> {
                 Outcome::Fault
             })?;
             let mut waiting = Vec::new();
-            for id in owners {
+            let mut red = None;
+            for Watched { id, red_about } in owners {
                 let Some(k) = all.iter().find(|k| &k.id == id) else {
                     return Err(self.stop(&format!("{sha}: {id} is gone")));
                 };
                 // a red answer about an older commit is none about ours: it was ready before the push
-                if k.ready == Some(false) {
-                    return Err(self.stop(&format!("{sha}: {id} is not ready after it")));
+                if k.ready == Some(false) && red_about.as_ref() != Some(&k.tried) {
+                    red = Some(id.clone());
+                    continue;
                 }
                 let holds_ours = match commit_of(&k.revision) {
                     Some(applied) => is_ancestor(&self.git, sha, applied).map_err(|e| {
@@ -479,16 +533,177 @@ impl Run<'_> {
                     )));
                 }
             }
+            if let Some(id) = red {
+                return Ok(Seen::Red(id));
+            }
             if waiting.is_empty() {
                 say(&format!("{sha} is applied and rolled out"));
-                return std::fs::remove_file(self.file("applying")).map_err(|e| {
-                    eprintln!("adopt: cannot remove the applying file: {e}");
-                    Outcome::Fault
-                });
+                return std::fs::remove_file(self.file("applying"))
+                    .map(|()| Seen::RolledOut)
+                    .map_err(|e| {
+                        eprintln!("adopt: cannot remove the applying file: {e}");
+                        Outcome::Fault
+                    });
             }
             say(&format!("{sha}: waiting for {}", waiting.join(", ")));
             self.world.pause();
         }
+    }
+
+    /// Watch `sha` to its end, and take it back if its rollout ends red and its app keeps no data.
+    fn see_through(&self, sha: &str, owners: &[Watched]) -> Result<(), Outcome> {
+        let mut sha = sha.to_owned();
+        let mut owners = owners.to_vec();
+        loop {
+            let id = match self.watch(&sha, &owners)? {
+                Seen::RolledOut => return Ok(()),
+                Seen::Red(id) => id,
+            };
+            let red = format!("{sha}: {id} is not ready after it");
+            match self.may_take_back(&sha) {
+                Ok(true) => {}
+                Ok(false) => return Err(self.stop(&red)),
+                Err(e) => return Err(self.stop(&format!("{red}, and {e}"))),
+            }
+            say(&format!("{red}: taking it back"));
+            match self.take_back(&sha, &owners) {
+                Ok((back, watched)) => (sha, owners) = (back, watched),
+                Err(e) => {
+                    return Err(self.stop(&format!("{red}, and it cannot be taken back: {e}")))
+                }
+            }
+        }
+    }
+
+    /// Whether `sha` is an adoption, no take-back, and every app it touches is listed as one without data.
+    fn may_take_back(&self, sha: &str) -> Result<bool, String> {
+        let (rc, body) = self.git.capture(&["log", "-1", "--format=%B", sha]);
+        if rc != 0 {
+            return Err(format!("{sha} cannot be read"));
+        }
+        if body.lines().any(|l| l.starts_with(TAKES_BACK)) {
+            return Ok(false);
+        }
+        let (rc, files) = self.git.capture(&[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "--no-commit-id",
+            sha,
+        ]);
+        if rc != 0 {
+            return Err(format!("the files of {sha} cannot be read"));
+        }
+        let rules = &self.settings.rules;
+        let mut files = files.split('\0').filter(|f| !f.is_empty()).peekable();
+        Ok(files.peek().is_some()
+            && files.all(|f| {
+                app_of(&rules.root, f)
+                    .is_some_and(|a| matches!(rules.apps.get(a), Some(Backup::None(_))))
+            }))
+    }
+
+    /// Put the current main without the changes of `sha` on main. Everything that landed since stays.
+    fn take_back(&self, sha: &str, owners: &[Watched]) -> Result<(String, Vec<Watched>), String> {
+        // Main may move while the commit is made; each round starts from the main of that moment.
+        loop {
+            if self.switched_off()? {
+                return Err("it is switched off".into());
+            }
+            let main = self.main()?;
+            self.known_signature(&main)?;
+            let base = format!("--merge-base={sha}");
+            let before = format!("{sha}^");
+            let (rc, tree) = self.git.capture(&[
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                &base,
+                &main,
+                &before,
+            ]);
+            if rc != 0 {
+                return Err("what landed since changed the same lines".into());
+            }
+            let (rc, title) = self.git.capture(&["log", "-1", "--format=%s", sha]);
+            if rc != 0 {
+                return Err(format!("{sha} cannot be read"));
+            }
+            let message = format!(
+                "Take back \"{}\"\n\nIts rollout ended red. The version stays out until a newer one is proposed.\n\n{TAKES_BACK}{sha}\n",
+                title.trim()
+            );
+            let back = self.signed(&main, tree.trim(), &message)?;
+            // Asked after the red answer, so this is what the red is about.
+            let all = self.world.kustomizations()?;
+            let watched = owners
+                .iter()
+                .map(|w| {
+                    let tried = all.iter().find(|k| k.id == w.id).map(|k| k.tried.clone());
+                    Watched {
+                        id: w.id.clone(),
+                        red_about: tried.filter(|t| !t.is_empty()),
+                    }
+                })
+                .collect::<Vec<_>>();
+            self.record(&back, &main, &watched)?;
+            match self.push_leased(&back, &main)? {
+                Settled::Landed => return Ok((back, watched)),
+                Settled::Moved => {}
+            }
+        }
+    }
+
+    /// Write the `applying` file.
+    fn record(&self, sha: &str, main: &str, owners: &[Watched]) -> Result<(), String> {
+        let mut applying = format!("{sha}\n{main}\n");
+        for w in owners {
+            applying.push_str(&format!("{}\n", w.line()));
+        }
+        let path = self.file("applying");
+        let part = path.with_extension("part");
+        std::fs::write(&part, applying)
+            .and_then(|()| std::fs::rename(&part, &path))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Make the backups of the apps a change touches that name a unit. `made`: the units this run has started, with the time
+    /// or why it failed; one start in a run is enough, it is from before everything the run lands on that app.
+    fn back_up(
+        &self,
+        change: &Change,
+        made: &mut BTreeMap<String, Result<u64, String>>,
+    ) -> Result<(), String> {
+        let rules = &self.settings.rules;
+        for file in &change.files {
+            let app = app_of(&rules.root, file).ok_or_else(|| format!("{file}: in no app"))?;
+            let Some(Backup::Jobs(names)) = rules.apps.get(app) else {
+                continue;
+            };
+            for name in names {
+                let job = rules
+                    .jobs
+                    .get(name)
+                    .ok_or_else(|| format!("{app}: no backup {name}"))?;
+                let Some(unit) = &job.unit else { continue };
+                if !made.contains_key(unit) {
+                    say(&format!("{app}: backing up first ({unit})"));
+                    let at = now();
+                    made.insert(unit.clone(), self.world.back_up(unit).map(|()| at));
+                }
+                let since = made[unit]
+                    .clone()
+                    .map_err(|e| format!("{app}: the backup {name} failed: {e}"))?;
+                // A unit can end well without having made this backup; only its stamp says so.
+                if stamped(Path::new(&job.stamp)).is_none_or(|done| done < since) {
+                    return Err(format!(
+                        "{app}: {unit} ran and left no new stamp for {name}"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The adoption a former run left unfinished: watched to its end if its commit reached main, forgotten if main went
@@ -519,17 +734,14 @@ impl Run<'_> {
         let mut lines = text.lines();
         let sha = lines.next().unwrap_or_default().to_owned();
         let base = lines.next().unwrap_or_default().to_owned();
-        let owners: Vec<String> = lines.map(str::to_owned).collect();
-        if !is_sha(&sha)
-            || !is_sha(&base)
-            || owners.is_empty()
-            || owners.iter().any(|o| o.trim().is_empty() || o.trim() != o)
-        {
+        let owners: Option<Vec<Watched>> = lines.map(Watched::parse).collect();
+        let owners = owners.filter(|o| is_sha(&sha) && is_sha(&base) && !o.is_empty());
+        let Some(owners) = owners else {
             eprintln!("adopt: the applying file is damaged");
             return Err(Outcome::Fault);
-        }
+        };
         match self.settle(&sha, &base) {
-            Ok(Push::Landed) => self.watch(&sha, &owners).map(|()| None),
+            Ok(Push::Landed) => self.see_through(&sha, &owners).map(|()| None),
             Ok(Push::Moved) => Ok(None),
             Ok(Push::Undecided) => Ok(Some(Undecided { sha, base, owners })),
             Err(e) => {
@@ -615,7 +827,7 @@ impl Run<'_> {
         p: &Proposal,
         main: &str,
         change: &Change,
-        owners: &[Kustomization],
+        owners: &[Watched],
         again: Option<&str>,
     ) -> Result<Land, String> {
         let sha = match again {
@@ -625,15 +837,7 @@ impl Run<'_> {
         if self.switched_off()? {
             return Ok(Land::Off);
         }
-        let mut applying = format!("{sha}\n{main}\n");
-        for k in owners {
-            applying.push_str(&format!("{}\n", k.id));
-        }
-        let path = self.file("applying");
-        let part = path.with_extension("part");
-        std::fs::write(&part, applying)
-            .and_then(|()| std::fs::rename(&part, &path))
-            .map_err(|e| e.to_string())?;
+        self.record(&sha, main, owners)?;
         match self.push_leased(&sha, main)? {
             Settled::Landed => {
                 say(&format!(
@@ -649,7 +853,28 @@ impl Run<'_> {
 
     /// The proposal's tree as one signed commit on `main`, not pushed yet.
     fn commit(&self, p: &Proposal, main: &str, change: &Change) -> Result<String, String> {
-        let message = message(p, change);
+        self.signed(main, &change.tree, &message(p, change))
+    }
+
+    /// A signature on top of a commit nobody signed would make that commit's content deployable.
+    fn known_signature(&self, main: &str) -> Result<(), String> {
+        let program = format!("gpg.program={}", self.settings.gpg);
+        let rc = self.git.run(&[
+            "-c",
+            "gpg.format=openpgp",
+            "-c",
+            &program,
+            "verify-commit",
+            main,
+        ]);
+        if rc != 0 {
+            return Err(format!("{main} on main is not signed by a known key"));
+        }
+        Ok(())
+    }
+
+    /// One signed commit of `tree` on `main`.
+    fn signed(&self, main: &str, tree: &str, message: &str) -> Result<String, String> {
         let gpg = format!("gpg.program={}", self.settings.gpg);
         let key = format!("-S{}", self.settings.signing_key);
         let (rc, sha) = self.git.capture(&[
@@ -662,8 +887,8 @@ impl Run<'_> {
             "-p",
             main,
             "-m",
-            &message,
-            &change.tree,
+            message,
+            tree,
         ]);
         let sha = sha.trim().to_owned();
         if rc != 0 || sha.is_empty() {
@@ -701,6 +926,7 @@ impl Run<'_> {
         }
         self.metrics(false);
         let mut done: Vec<u64> = Vec::new();
+        let mut made = BTreeMap::new();
         loop {
             match self.switched_off() {
                 Ok(true) => {
@@ -721,18 +947,8 @@ impl Run<'_> {
             if undecided.as_ref().is_some_and(|u| u.base != main) {
                 continue;
             }
-            // A signature on top of a commit nobody signed would make that commit's content deployable.
-            let program = format!("gpg.program={}", self.settings.gpg);
-            if self.git.run(&[
-                "-c",
-                "gpg.format=openpgp",
-                "-c",
-                &program,
-                "verify-commit",
-                &main,
-            ]) != 0
-            {
-                return fault(format!("{main} on main is not signed by a known key"));
+            if let Err(e) = self.known_signature(&main) {
+                return fault(e);
             }
             if self.git.succeeds_quietly(&format!("{main}:{OFF_IN_REPO}")) {
                 say(&format!("switched off ({OFF_IN_REPO} is on main)"));
@@ -795,12 +1011,18 @@ impl Run<'_> {
                     ));
                     continue;
                 }
-                let ids: Vec<String> = owners.iter().map(|k| k.id.clone()).collect();
+                let watched: Vec<Watched> = owners
+                    .iter()
+                    .map(|k| Watched {
+                        id: k.id.clone(),
+                        red_about: None,
+                    })
+                    .collect();
                 let again = undecided.as_ref().map(|u| u.sha.as_str());
                 if let Some(u) = &undecided {
                     // Whoever owned the files when the commit was first pushed is watched: other owners now, and the
                     // record would name them while the first push may still arrive.
-                    let same_owners = ids.iter().collect::<BTreeSet<_>>()
+                    let same_owners = watched.iter().collect::<BTreeSet<_>>()
                         == u.owners.iter().collect::<BTreeSet<_>>();
                     match self.is_commit_of(&u.sha, p, &change) {
                         Ok(true) if same_owners => {}
@@ -814,7 +1036,12 @@ impl Run<'_> {
                         Err(e) => return fault(e),
                     }
                 }
-                match self.land(p, &main, &change, &owners, again) {
+                // After every check that can refuse it: a backup is work.
+                if let Err(why) = self.back_up(&change, &mut made) {
+                    say(&format!("#{} stays a proposal: {why}", p.number));
+                    continue;
+                }
+                match self.land(p, &main, &change, &watched, again) {
                     Ok(Land::Pushed(sha)) => {
                         for file in &change.cronjobs {
                             say(&format!(
@@ -823,7 +1050,7 @@ impl Run<'_> {
                         }
                         done.push(p.number);
                         landed = true;
-                        if let Err(outcome) = self.watch(&sha, &ids) {
+                        if let Err(outcome) = self.see_through(&sha, &watched) {
                             return outcome;
                         }
                     }

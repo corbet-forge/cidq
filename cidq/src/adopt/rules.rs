@@ -1,5 +1,6 @@
 //! The rules of `cidq adopt`: a file of the infra repository, deployed with the unit, never read from the proposal or from
 //! the repository it changes.
+use super::state::SIGNS;
 use regex::Regex;
 use std::collections::BTreeMap;
 
@@ -13,12 +14,15 @@ pub struct Job {
     pub due: String,
     /// The time zone of `due`.
     pub zone: String,
+    /// The systemd unit that makes this backup. Named, it is started right before the push and must have written a new stamp;
+    /// `due` is not looked at then.
+    pub unit: Option<String>,
 }
 
 /// What an app holds that wants a backup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Backup {
-    /// No backup by decision, with the reason.
+    /// No backup by decision, with the reason: the app keeps no data, and an update of it that ends red is taken back.
     None(String),
     /// The names of its backup jobs.
     Jobs(Vec<String>),
@@ -54,6 +58,8 @@ pub struct Rules {
     pub jobs: BTreeMap<String, Job>,
     /// Every directory below `root` whose images may move by themselves. A directory that is not listed never does.
     pub apps: BTreeMap<String, Backup>,
+    /// By app, the signs of [`SIGNS`] that do not hold it, beside those its backups answer.
+    pub accepts: BTreeMap<String, Vec<String>>,
     pub majors: Vec<Major>,
 }
 
@@ -116,6 +122,17 @@ impl Rules {
                 stamp: get("stamp")?,
                 due: get("due")?,
                 zone: get("zone")?,
+                unit: match job.get("unit") {
+                    None => None,
+                    Some(u) => Some(
+                        u.as_str()
+                            .filter(|u| u.ends_with(".service") && !u.starts_with('-'))
+                            .map(str::to_owned)
+                            .ok_or_else(|| {
+                                format!("rules: backup {name}: unit must name a service")
+                            })?,
+                    ),
+                },
             };
             if !clock.is_match(&job.due) {
                 return Err(format!("rules: backup {name}: due must be HH:MM"));
@@ -123,18 +140,37 @@ impl Rules {
             jobs.insert(name.clone(), job);
         }
         let mut apps = BTreeMap::new();
+        let mut accepts = BTreeMap::new();
         let listed = table
             .get("apps")
             .and_then(toml::Value::as_table)
             .ok_or("rules: apps must be a table")?;
         for (name, value) in listed {
+            if let Some(table) = value.as_table() {
+                if let Some(k) = table
+                    .keys()
+                    .find(|k| !["none", "backups", "accepts"].contains(&k.as_str()))
+                {
+                    return Err(format!("rules: {name}: unknown key {k}"));
+                }
+                if table.contains_key("none") && table.contains_key("backups") {
+                    return Err(format!("rules: {name}: none, or its backups, not both"));
+                }
+                if let Some(signs) = table.get("accepts") {
+                    let signs = strings(Some(signs), &format!("{name}: accepts"))?;
+                    if let Some(s) = signs.iter().find(|s| SIGNS.iter().all(|(n, _)| n != s)) {
+                        return Err(format!("rules: {name}: there is no sign {s}"));
+                    }
+                    accepts.insert(name.clone(), signs);
+                }
+            }
             let backup = if let Some(reason) = value.get("none").and_then(toml::Value::as_str) {
                 if reason.trim().is_empty() {
                     return Err(format!("rules: {name}: no backup needs its reason"));
                 }
                 Backup::None(reason.to_owned())
             } else {
-                let names = strings(Some(value), name)?;
+                let names = strings(Some(value.get("backups").unwrap_or(value)), name)?;
                 if names.is_empty() {
                     return Err(format!(
                         "rules: {name}: say none with a reason, or name its backups"
@@ -180,6 +216,7 @@ impl Rules {
             main_contexts,
             jobs,
             apps,
+            accepts,
             majors,
         })
     }

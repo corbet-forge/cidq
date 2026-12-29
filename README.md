@@ -394,7 +394,10 @@ proposal's changes. It does so only when
 - no app it touches shows on main one of these signs: a volume claim or a StatefulSet; storage outside its pod (`hostPath`,
   `nfs`, `csi`); a secret other than a certificate's (`*-tls`), so a database behind a password or a key to a forge; a
   service account, a Role or a binding; a CRD or a webhook; a privileged or host-namespace pod; manifests from outside its
-  folder other than the repository's `components/`, which are read with the app. These are read from the app, not from a list of names;
+  folder other than the repository's `components/`, which are read with the app. These are read from the app, not from a list of names.
+  An app that names its backups under `[apps]` may keep data on a volume and hold credentials (`volume`, `credential`); the
+  other signs hold it all the same, unless its row accepts one by name: `accepts` takes `volume`, `credential`,
+  `outside-storage`, `account`, `rights`, `node` and `cluster`. What cannot be read (`helmCharts`, `secretGenerator`) is never accepted;
 - main's head is signed by a key of `ADOPT_TRUSTED_KEYS` and holds every status of `main_contexts`;
 - the proposal's head holds every status of `proposal_contexts` and nothing else but `ignored_contexts` is short of green;
 - every changed file is an existing `.yaml`/`.yml` below `root` in one app only (several apps in one proposal are
@@ -408,17 +411,25 @@ proposal's changes. It does so only when
   compares whole files instead, because it sees any file);
 - each image sits in a Deployment, StatefulSet, DaemonSet, CronJob or Job;
 - each app touched is listed under `[apps]`, and each backup job it names has succeeded since it was last due, none is
-  running or has failed;
+  running or has failed. A job with a `unit` (a systemd service) is instead made anew: the unit is started when every other
+  check has passed, once in a run, and must have written a new stamp before the push;
 - the Flux Kustomizations of the changed files are ready, have `spec.wait` and say which commit they applied.
 
 Before pushing, it records the new commit, the main it is leased on, and the Kustomizations to watch in `applying` in the
 state directory so an interrupted or undecided push can be settled and watched without making a new commit; once rolled
 out it removes `applying`. After the push it watches until those Kustomizations have applied a commit that holds the new
 one and are ready, which with `spec.wait` means the Deployments, StatefulSets and DaemonSets have rolled out. A CronJob
-counts when it is accepted; the log says its first run is still to come. A red answer of Flux, or of main's checks, writes
-the reason into `stopped`, removes `applying` once `stopped` is written, and writes the metric `cidq_adopt_stopped 1`.
-Nothing further is adopted until a person deals with main and removes `stopped`, after which the next run starts afresh.
-Nothing is ever taken back. The program sets no time limit on the wait. A pod that starts to crash after it was ready once
+counts when it is accepted; the log says its first run is still to come.
+
+A rollout that ends red is taken back when the app is listed with `none` (it keeps no data): one more signed commit puts
+the current main without that change on main, with `Takes-Back: <sha>` in its message, and is watched like an adoption. A
+red answer about what Flux had tried before that commit does not count. The version stays out until a newer one is
+proposed, and the run goes on with the next proposal.
+
+An app with backups is not taken back: the new program may have changed the data already, and the old one on changed data
+can do more harm than an app that stands still. That red answer, one of main's checks, and one after a take-back write the
+reason into `stopped`, which takes the place of `applying`, and the metric `cidq_adopt_stopped 1`. Nothing further is
+adopted until main is dealt with and `stopped` removed, after which the next run starts afresh. The program sets no time limit on the wait. A pod that starts to crash after it was ready once
 is not seen here: that is the monitoring's to report.
 
 Switched off by the file `off` in the state directory, or by `ci/adopt-off` on the repository's main.
@@ -429,7 +440,7 @@ signs and pushes nothing.
 The environment: `ADOPT_RULES` (the rules file, never one of the repository it changes), `ADOPT_STATE`, `ADOPT_FORGE`,
 `ADOPT_KEYRING` (a directory for the run's gpg keyring, to be on memory that goes with the unit), `ADOPT_REPO`, `ADOPT_TOKEN` (reads), `ADOPT_URL` (fetch and push), `ADOPT_DEPLOY_KEY_FILE` and `ADOPT_KNOWN_HOSTS` (ssh),
 `ADOPT_SIGNING_KEY_FILE`, `ADOPT_TRUSTED_KEYS` (public keys), `ADOPT_KUBECONFIG` (reads Kustomizations),
-`ADOPT_METRICS` (optional), and `GIT_AUTHOR_*`/`GIT_COMMITTER_*`. It runs `git`, `gpg`, `gpgconf`, `ssh`, `date`, `skopeo` and `kubectl`
+`ADOPT_METRICS` (optional), and `GIT_AUTHOR_*`/`GIT_COMMITTER_*`. It runs `git`, `gpg`, `gpgconf`, `ssh`, `date`, `skopeo`, `kubectl`, and `systemctl start --wait` when a backup names its unit
 from `PATH`.
 
 ```toml

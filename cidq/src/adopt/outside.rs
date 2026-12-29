@@ -26,7 +26,10 @@ pub struct Kustomization {
     pub suspended: bool,
     /// `spec.wait`: Ready means that what it applied has rolled out.
     pub wait: bool,
+    /// The commit whose rollout ended well last.
     pub revision: String,
+    /// The commit Flux tried last: a red answer is about this one.
+    pub tried: String,
 }
 
 pub trait Forge {
@@ -48,6 +51,8 @@ pub trait World {
     /// The digest the registry names for `name:tag` (the index of a multi-platform image).
     fn digest(&self, name: &str, tag: &str) -> Result<String, DigestError>;
     fn kustomizations(&self) -> Result<Vec<Kustomization>, String>;
+    /// Run a backup job now and wait for its end.
+    fn back_up(&self, unit: &str) -> Result<(), String>;
     /// Between two looks at Flux.
     fn pause(&self);
 }
@@ -149,10 +154,21 @@ pub fn parse_kustomizations(text: &str) -> Result<Vec<Kustomization>, String> {
                 .and_then(|c| c.iter().find(|c| c["type"] == "Ready"))
                 .and_then(|c| match c["status"].as_str() {
                     Some("True") => Some(true),
-                    // waiting for another Kustomization is no answer about this one
-                    Some("False") if c["reason"] != "DependencyNotReady" => Some(false),
+                    // Waiting for another Kustomization, or for the folder's content to arrive, is no answer about this one.
+                    Some("False")
+                        if c["reason"] != "DependencyNotReady"
+                            && c["reason"] != "ArtifactFailed" =>
+                    {
+                        Some(false)
+                    }
                     _ => None,
                 });
+            // of an artifact cut out of a repository, the commit it was cut from
+            let commit = |origin: &str, own: &str| {
+                Some(s(&k["status"][origin]))
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or_else(|| s(&k["status"][own]))
+            };
             Kustomization {
                 id: format!(
                     "{}/{}",
@@ -166,10 +182,8 @@ pub fn parse_kustomizations(text: &str) -> Result<Vec<Kustomization>, String> {
                 ready,
                 suspended: k["spec"]["suspend"].as_bool().unwrap_or(false),
                 wait: k["spec"]["wait"].as_bool().unwrap_or(false),
-                // of an artifact cut out of a repository, the commit it was cut from
-                revision: Some(s(&k["status"]["lastAppliedOriginRevision"]))
-                    .filter(|r| !r.is_empty())
-                    .unwrap_or_else(|| s(&k["status"]["lastAppliedRevision"])),
+                revision: commit("lastAppliedOriginRevision", "lastAppliedRevision"),
+                tried: s(&k["status"]["lastAttemptedRevision"]),
             }
         })
         .collect())
@@ -213,6 +227,10 @@ impl World for Programs {
                 "json",
             ],
         )?)
+    }
+
+    fn back_up(&self, unit: &str) -> Result<(), String> {
+        output("systemctl", &["start", "--wait", unit]).map(|_| ())
     }
 
     fn pause(&self) {
