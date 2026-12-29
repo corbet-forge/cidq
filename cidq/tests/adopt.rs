@@ -54,6 +54,8 @@ struct Fake {
     old_red: Cell<u32>,
     /// Looks at which Flux is red about a main from before the adoption.
     not_yet: Cell<u32>,
+    /// Flux is content with the first main until the adoption lands, whatever else lands before it.
+    lags: Cell<bool>,
     /// Flux never took up the adoption, so a take-back brings it nothing new.
     never_left: Cell<bool>,
     /// Commits that somebody else puts on main while a backup is made, one per backup.
@@ -113,7 +115,8 @@ impl World for Fake {
     }
     fn kustomizations(&self) -> Result<Vec<Kustomization>, String> {
         let main = git(&self.origin, &["rev-parse", "main"]);
-        let applied = main != self.first_main;
+        let ours = || git(&self.origin, &["log", "--format=%B", "main"]).contains("Adopted-From: ");
+        let applied = main != self.first_main && (!self.lags.get() || ours());
         let back =
             git(&self.origin, &["log", "-1", "--format=%B", "main"]).contains("Takes-Back: ");
         // Its source still holds what was there before this main: `red`, the adoption's, or `before`.
@@ -298,6 +301,7 @@ fn case_with(extra: &str, change: impl Fn(&Path)) -> Case {
         after_back: Cell::new(Some(true)),
         old_red: Cell::new(0),
         not_yet: Cell::new(0),
+        lags: Cell::new(false),
         never_left: Cell::new(false),
         during: RefCell::new(Vec::new()),
         backed_up: RefCell::new(Vec::new()),
@@ -736,6 +740,10 @@ fn the_rules_refuse_what_they_do_not_know() {
         ("none = \"stateless\"", "none = \"\""),
         ("proposal_contexts = [\"l\"]", "proposal_contexts = []"),
         ("root = \"m/\"", "root = \"m/\"\nsurprise = 1"),
+        (
+            "zone = \"UTC\"",
+            "zone = \"UTC\"\nservice = \"dump.service\"",
+        ),
     ] {
         let text = base.replace(from, to);
         assert_ne!(text, base);
@@ -1161,6 +1169,48 @@ fn a_red_answer_about_what_was_there_before_is_none_about_the_adoption() {
     assert_eq!(run(&c), Outcome::Done);
     assert_eq!(c.fake.waited.get(), 2);
     assert_eq!(git(&c.origin, &["rev-list", "--count", "main"]), "2");
+}
+
+#[test]
+fn a_red_that_may_be_another_commits_is_not_taken_back() {
+    for (path, stops) in [
+        ("apps/a/more.yaml", true),
+        ("components/x/c.yaml", true),
+        ("apps/b/more.yaml", false),
+    ] {
+        let (c, red, back) = cut_off_before_the_take_back();
+        std::fs::write(
+            c.settings.state.join("applying"),
+            format!("{red}\n{}\nns/a\n", c.fake.first_main),
+        )
+        .unwrap();
+        let other = somebody_adds(&c, &red, path, "a: 1\n");
+        git(&c.origin, &["update-ref", "refs/heads/main", &other]);
+        if stops {
+            assert_eq!(run(&c), Outcome::Stopped, "{path}");
+            assert_eq!(main_of(&c), other, "{path}");
+        } else {
+            assert_eq!(run(&c), Outcome::Done, "{path}");
+            assert_eq!(git(&c.origin, &["rev-parse", "main^"]), other, "{path}");
+            assert_ne!(main_of(&c), back);
+        }
+    }
+}
+
+#[test]
+fn an_app_whose_last_change_has_not_rolled_out_waits() {
+    for (path, waits) in [
+        ("apps/a/more.yaml", true),
+        ("components/x/c.yaml", true),
+        ("apps/b/more.yaml", false),
+    ] {
+        let c = case(bump("1.3.0"));
+        c.fake.lags.set(true);
+        let other = somebody_adds(&c, &c.fake.first_main.clone(), path, "a: 1\n");
+        git(&c.origin, &["update-ref", "refs/heads/main", &other]);
+        assert_eq!(run(&c), Outcome::Done, "{path}");
+        assert_eq!(main_of(&c) == other, waits, "{path}");
+    }
 }
 
 #[test]

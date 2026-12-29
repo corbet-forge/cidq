@@ -415,7 +415,7 @@ proposal's changes. It does so only when
   check has passed, and must have written a new stamp before the push; another app of the same run uses it too, unless
   something changed that app on main since;
 - the Flux Kustomizations of the changed files are ready, have `spec.wait` and say which commit they applied and
-  which one their source's content is from.
+  which one their source's content is from, and have rolled out all that main holds for them.
 
 Before pushing, it records the new commit, the main it is leased on, and the Kustomizations to watch in `applying` in the
 state directory so an interrupted or undecided push can be settled and watched without making a new commit; once rolled
@@ -426,7 +426,8 @@ counts when it is accepted; the log says its first run is still to come.
 A rollout that ends red is taken back when the app is listed with `none` (it keeps no data): one more signed commit puts
 the current main without that change on main, with `Takes-Back: <sha>` in its message, and is watched like an adoption. Flux's
 answer counts for a commit only when it is about the content its source holds now, and that content is from a main that
-holds the commit. A run cut off or without a connection in the middle leaves the record, and the next one finishes. The version stays out until a newer one is
+holds the commit. When
+another commit changed the app in between, nobody can tell whose fault the red is: the program stops, as below. A run cut off or without a connection in the middle leaves the record, and the next one finishes. The version stays out until a newer one is
 proposed, and the run goes on with the next proposal.
 
 An app with backups is not taken back: the new program may have changed the data already, and the old one on changed data

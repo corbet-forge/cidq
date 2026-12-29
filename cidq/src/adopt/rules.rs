@@ -112,6 +112,11 @@ impl Rules {
             .into_iter()
             .flatten()
         {
+            const KEYS: [&str; 4] = ["stamp", "due", "zone", "unit"];
+            let unknown = |t: &toml::Table| t.keys().find(|k| !KEYS.contains(&k.as_str())).cloned();
+            if let Some(k) = job.as_table().and_then(unknown) {
+                return Err(format!("rules: backup {name}: unknown key {k}"));
+            }
             let get = |k: &str| {
                 job.get(k)
                     .and_then(toml::Value::as_str)

@@ -247,8 +247,20 @@ fn owner<'a>(all: &'a [Kustomization], file: &str) -> Option<&'a Kustomization> 
         .max_by_key(|k| k.path.len())
 }
 
-/// The Kustomizations of the files of a change, each ready now.
-fn ready_owners(all: &[Kustomization], files: &[String]) -> Result<Vec<Kustomization>, String> {
+/// Whether `to` holds the same as `from` in what `k` applies: its folder and the shared parts.
+fn unchanged(git: &Git, k: &Kustomization, from: &str, to: &str) -> bool {
+    let what = ["diff", "--quiet", from, to, "--", &k.path, state::SHARED];
+    git.run_silent(&what) == 0
+}
+
+/// The Kustomizations of the files of a change, each ready now and with all of `main` rolled out: a red answer after the
+/// change is then not about something that was already waiting there.
+fn ready_owners(
+    git: &Git,
+    main: &str,
+    all: &[Kustomization],
+    files: &[String],
+) -> Result<Vec<Kustomization>, String> {
     let mut owners: Vec<Kustomization> = Vec::new();
     for file in files {
         let k = owner(all, file).ok_or_else(|| format!("no Kustomization applies {file}"))?;
@@ -264,11 +276,14 @@ fn ready_owners(all: &[Kustomization], files: &[String]) -> Result<Vec<Kustomiza
         if commit_of(&k.revision).is_none() {
             return Err(format!("{} does not say which commit it has applied", k.id));
         }
-        if commit_of(&k.origin).is_none() {
+        let Some(origin) = commit_of(&k.origin) else {
             return Err(format!(
                 "{} does not say which commit its content is from",
                 k.id
             ));
+        };
+        if k.applied != k.content || !unchanged(git, k, origin, main) {
+            return Err(format!("{} has not rolled out what main holds yet", k.id));
         }
         if !owners.iter().any(|o| o.id == k.id) {
             owners.push(k.clone());
@@ -326,7 +341,8 @@ struct Made {
 enum Seen {
     RolledOut,
     /// Flux could not make this Kustomization ready with it.
-    Red(String),
+    /// The Kustomization that is red, and whether what it tried has another commit's changes in it too.
+    Red(String, bool),
 }
 
 enum Land {
@@ -506,7 +522,10 @@ impl Run<'_> {
                 let ours = holds_ours(&k.origin)?;
                 match k.ready {
                     Some(true) if ours && k.applied == k.content => {}
-                    Some(false) if ours && k.tried == k.content => red = Some(id.clone()),
+                    Some(false) if ours && k.tried == k.content => {
+                        let tried = commit_of(&k.origin).unwrap_or(sha);
+                        red = Some((id.clone(), !unchanged(&self.git, k, sha, tried)));
+                    }
                     _ => waiting.push(id.as_str()),
                 }
             }
@@ -525,8 +544,8 @@ impl Run<'_> {
                     )));
                 }
             }
-            if let Some(id) = red {
-                return Ok(Seen::Red(id));
+            if let Some((id, mixed)) = red {
+                return Ok(Seen::Red(id, mixed));
             }
             if waiting.is_empty() {
                 say(&format!("{sha} is applied and rolled out"));
@@ -546,11 +565,14 @@ impl Run<'_> {
     fn see_through(&self, sha: &str, owners: &[String]) -> Result<(), Outcome> {
         let mut sha = sha.to_owned();
         loop {
-            let id = match self.watch(&sha, owners)? {
+            let (id, mixed) = match self.watch(&sha, owners)? {
                 Seen::RolledOut => return Ok(()),
-                Seen::Red(id) => id,
+                Seen::Red(id, mixed) => (id, mixed),
             };
             let red = format!("{sha}: {id} is not ready after it");
+            if mixed {
+                return Err(self.stop(&format!("{red}, and another commit changed it since")));
+            }
             match self.may_take_back(&sha) {
                 Ok(true) => {}
                 Ok(false) => return Err(self.stop(&red)),
@@ -900,7 +922,7 @@ impl Run<'_> {
             }
         }
         let all = self.world.kustomizations().map_err(Hold::Fault)?;
-        let owners = ready_owners(&all, &change.files).map_err(Hold::Refused)?;
+        let owners = ready_owners(&self.git, main, &all, &change.files).map_err(Hold::Refused)?;
         Ok((change, owners))
     }
 
