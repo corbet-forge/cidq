@@ -57,6 +57,30 @@ fn sign(key: &str, value: &str) -> Option<&'static str> {
     })
 }
 
+/// A line without its comment. A `#` starts one at the start or after a space, and not inside quotes; a quote opens where a
+/// key or a value begins (the one in `it's` does not).
+fn uncommented(line: &str) -> &str {
+    let (mut quote, mut before, mut escaped) = (None, ' ', false);
+    for (at, c) in line.char_indices() {
+        match quote {
+            Some('"') if escaped => escaped = false,
+            Some('"') if c == '\\' => escaped = true,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '#' && before.is_whitespace() => return &line[..at],
+            // `''` inside single quotes is one of them: closed and opened again.
+            None if matches!(c, '"' | '\'')
+                && (before.is_whitespace() || ":,{[".contains(before) || before == c) =>
+            {
+                quote = Some(c);
+            }
+            None => {}
+        }
+        before = c;
+    }
+    line
+}
+
 fn documents(text: &str) -> Vec<Vec<&str>> {
     let mut docs = vec![Vec::new()];
     for line in text.lines() {
@@ -84,7 +108,7 @@ fn patch_files(files: &[(String, String)]) -> Vec<String> {
         let lines: Vec<&str> = text
             .lines()
             .filter(|l| !l.trim_start().starts_with('#'))
-            .map(|l| l.split(" #").next().unwrap_or(l))
+            .map(uncommented)
             .collect();
         let resources: Vec<&str> = lines
             .iter()
@@ -127,11 +151,7 @@ fn manifest(text: &str, accepted: &[&str], patch: bool) -> Option<&'static str> 
         let lines: Vec<&str> = doc
             .into_iter()
             .filter(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty())
-            // A `#` inside quotes starts no comment; a line with quotes is read whole.
-            .map(|l| match l.contains(['"', '\'']) {
-                true => l,
-                false => l.split(" #").next().unwrap_or(l),
-            })
+            .map(uncommented)
             .collect();
         // In YAML a sequence item at column 0 continues the current mapping key.
         let continues =
@@ -189,7 +209,7 @@ fn outside(base: &str, text: &str) -> Option<Vec<String>> {
     let named = Regex::new(r#"[^\s"'\[\],]*\.\./[^\s"'\[\],]*"#).expect("a fixed expression");
     text.lines()
         .filter(|l| !l.trim_start().starts_with('#'))
-        .flat_map(|l| named.find_iter(l.split(" #").next().unwrap_or(l)))
+        .flat_map(|l| named.find_iter(uncommented(l)))
         .map(|found| {
             let mut at: Vec<&str> = base.split('/').collect();
             for part in found.as_str().split('/') {

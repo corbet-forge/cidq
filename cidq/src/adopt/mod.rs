@@ -276,12 +276,18 @@ fn unchanged(git: &Git, k: &Kustomization, from: &str, to: &str) -> bool {
 fn ready_owners(
     git: &Git,
     main: &str,
+    root: &str,
     all: &[Kustomization],
     files: &[String],
 ) -> Result<Vec<Kustomization>, String> {
     let mut owners: Vec<Kustomization> = Vec::new();
     for file in files {
         let k = owner(all, file).ok_or_else(|| format!("no Kustomization applies {file}"))?;
+        // One that applies more than the app can change it from outside the app's folder, where nobody here looks.
+        let app = app_of(root, file).ok_or_else(|| format!("{file}: in no app"))?;
+        if !Path::new(&k.path).starts_with(format!("{root}{app}")) {
+            return Err(format!("{} applies more than {app}", k.id));
+        }
         if k.suspended {
             return Err(format!("{} is suspended", k.id));
         }
@@ -678,6 +684,11 @@ impl Run<'_> {
                 return Err(cannot("it is switched off on main"));
             }
             self.known_signature(&main).map_err(|e| cannot(&e))?;
+            if !is_ancestor(&self.git, sha, &main).map_err(fault)? {
+                say(&format!("{sha}: main was set back to before it"));
+                self.forget().map_err(fault)?;
+                return Ok(None);
+            }
             let base = format!("--merge-base={sha}");
             let before = format!("{sha}^");
             let (rc, tree) = self.git.capture(&[
@@ -744,8 +755,12 @@ impl Run<'_> {
             .map_err(|e| e.to_string())
     }
 
-    /// Whether no commit between `from` and `to` touched `paths`: one that was undone again has run in the meantime.
+    /// Whether `to` came after `from` and no commit between them touched `paths`: one that was undone again has run in the
+    /// meantime.
     fn untouched(&self, from: &str, to: &str, paths: &[&str]) -> bool {
+        if is_ancestor(&self.git, from, to) != Ok(true) {
+            return false;
+        }
         let range = format!("{from}..{to}");
         // `--full-history`: also what a merge has hidden again.
         let mut args = vec!["log", "-1", "--full-history", "--format=%H", &range, "--"];
@@ -965,7 +980,8 @@ impl Run<'_> {
             }
         }
         let all = self.world.kustomizations().map_err(Hold::Fault)?;
-        let owners = ready_owners(&self.git, main, &all, &change.files).map_err(Hold::Refused)?;
+        let owners = ready_owners(&self.git, main, &rules.root, &all, &change.files)
+            .map_err(Hold::Refused)?;
         Ok((change, owners))
     }
 
