@@ -1267,6 +1267,27 @@ fn an_adoption_main_was_set_back_from_is_forgotten() {
 }
 
 #[test]
+fn the_path_of_a_kustomization_is_read_without_dots() {
+    for (written, read) in [
+        (".", ""),
+        ("./", ""),
+        ("", ""),
+        ("/", ""),
+        ("./apps/./a//", "apps/a"),
+        ("apps/a", "apps/a"),
+    ] {
+        let text = format!(
+            r#"{{"items":[{{"kind":"Kustomization","metadata":{{"namespace":"ns","name":"a"}},"spec":{{"path":"{written}"}}}}]}}"#
+        );
+        assert_eq!(
+            cidq::adopt::outside::parse_kustomizations(&text).unwrap()[0].path,
+            read,
+            "{written}"
+        );
+    }
+}
+
+#[test]
 fn a_kustomization_of_more_than_the_app_stays() {
     for path in ["apps", ""] {
         let (c, _) = backed_by_a_unit();

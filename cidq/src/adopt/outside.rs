@@ -1,5 +1,6 @@
 //! What `cidq adopt` asks of the world beside git: the forge, the image registry and Flux.
 use cidf::{Api, PageRequest, PullFilter, PullState, RepoId};
+use std::path::{Component, Path};
 use std::process::Command;
 use std::time::Duration;
 
@@ -195,10 +196,15 @@ pub fn parse_kustomizations(text: &str) -> Result<Vec<Kustomization>, String> {
                     s(&k["metadata"]["namespace"]),
                     s(&k["metadata"]["name"])
                 ),
-                path: s(&k["spec"]["path"])
-                    .trim_start_matches("./")
-                    .trim_end_matches('/')
-                    .to_owned(),
+                // without any `.` or doubled `/`: the root of the repository is the empty path
+                path: Path::new(&s(&k["spec"]["path"]))
+                    .components()
+                    .filter_map(|c| match c {
+                        Component::Normal(part) => part.to_str(),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/"),
                 ready,
                 suspended: k["spec"]["suspend"].as_bool().unwrap_or(false),
                 wait: k["spec"]["wait"].as_bool().unwrap_or(false),
